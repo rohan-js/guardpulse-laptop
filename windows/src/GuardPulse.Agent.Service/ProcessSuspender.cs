@@ -51,9 +51,13 @@ internal sealed class ProcessSuspender
     private static readonly Dictionary<string, string[]> BypassExeNames = new(StringComparer.Ordinal)
     {
         [PolicyConstants.WINDOWS_TASK_MANAGER_PACKAGE] = ["taskmgr.exe"],
-        [PolicyConstants.WINDOWS_COMMAND_LINE_PACKAGE] = ["cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe"],
+        [PolicyConstants.WINDOWS_COMMAND_LINE_PACKAGE] = [
+            "cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe",
+            "wt.exe", "windowsterminal.exe", "conhost.exe", "openconsole.exe",
+            "wsl.exe", "wscript.exe", "cscript.exe", "mshta.exe"
+        ],
         [PolicyConstants.WINDOWS_REGISTRY_EDITOR_PACKAGE] = ["regedit.exe", "regedt32.exe"],
-        [PolicyConstants.WINDOWS_SETTINGS_PACKAGE] = ["systemsettings.exe"],
+        [PolicyConstants.WINDOWS_SETTINGS_PACKAGE] = ["systemsettings.exe", "mmc.exe"],
         [PolicyConstants.WINDOWS_INSTALLERS_PACKAGE] = ["msiexec.exe"]
     };
 
@@ -90,7 +94,7 @@ internal sealed class ProcessSuspender
         }
     }
 
-    /// <summary>Suspends every interactive process belonging to the app. Returns the suspended count.</summary>
+    /// <summary>Suspends every interactive process belonging to the app and its descendants. Returns the suspended count.</summary>
     public int SuspendProcessesForApp(string appKey)
     {
         if (string.IsNullOrEmpty(appKey))
@@ -98,8 +102,69 @@ internal sealed class ProcessSuspender
             return 0;
         }
 
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var parentMap = NativeMethods.GetParentPidMap();
+        var allProcesses = Process.GetProcesses();
+        var matchedPids = new HashSet<int>();
+
+        // First pass: identify root processes directly matching appKey.
+        foreach (var process in allProcesses)
+        {
+            try
+            {
+                if (MatchesApp(process, appKey))
+                {
+                    matchedPids.Add(process.Id);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Suspend match failed for pid {Pid}", TryGetId(process));
+            }
+        }
+
+        // Collect descendant PIDs whose ParentProcessId traces back to a matched PID.
+        var targetPids = new HashSet<int>(matchedPids);
+        if (matchedPids.Count > 0 && parentMap.Count > 0)
+        {
+            var childrenByParent = new Dictionary<int, List<int>>();
+            foreach (var (pid, parentPid) in parentMap)
+            {
+                if (pid <= 0 || parentPid <= 0 || pid == parentPid)
+                {
+                    continue;
+                }
+
+                if (!childrenByParent.TryGetValue(parentPid, out var list))
+                {
+                    list = [];
+                    childrenByParent[parentPid] = list;
+                }
+
+                list.Add(pid);
+            }
+
+            var queue = new Queue<int>(matchedPids);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                if (!childrenByParent.TryGetValue(current, out var children))
+                {
+                    continue;
+                }
+
+                foreach (var childPid in children)
+                {
+                    if (targetPids.Add(childPid))
+                    {
+                        queue.Enqueue(childPid);
+                    }
+                }
+            }
+        }
+
         var suspended = 0;
-        foreach (var process in Process.GetProcesses())
+        foreach (var process in allProcesses)
         {
             // TrySuspend TRANSFERS ownership of `process` to the suspend table when it
             // stores it; only unowned objects may be disposed here. Disposing a stored
@@ -108,20 +173,26 @@ internal sealed class ProcessSuspender
             var stored = false;
             try
             {
-                if (!MatchesApp(process, appKey))
+                var pid = process.Id;
+                if (!targetPids.Contains(pid))
+                {
+                    continue;
+                }
+
+                if (!matchedPids.Contains(pid) && !IsSafeToSuspendDescendant(process, windowsDir))
                 {
                     continue;
                 }
 
                 lock (_gate)
                 {
-                    if (_suspendedByPid.TryGetValue(process.Id, out var existing))
+                    if (_suspendedByPid.TryGetValue(pid, out var existing))
                     {
                         // Already suspended (e.g. by the lockdown): retag as app-suspended
                         // so a later ExitLockdown does not resume it while still locked.
                         if (!string.Equals(existing.AppKey, appKey, StringComparison.OrdinalIgnoreCase))
                         {
-                            _suspendedByPid[process.Id] = existing with { AppKey = appKey };
+                            _suspendedByPid[pid] = existing with { AppKey = appKey };
                         }
 
                         suspended++;
@@ -145,6 +216,38 @@ internal sealed class ProcessSuspender
 
         PurgeExited();
         return suspended;
+    }
+
+    private static bool IsSafeToSuspendDescendant(Process process, string windowsDir)
+    {
+        if (process.SessionId == 0)
+        {
+            return false;
+        }
+
+        var exeName = process.ProcessName + ".exe";
+        if (NeverSuspendNames.Contains(exeName)
+            || exeName.StartsWith("GuardPulse.Agent", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            var modulePath = process.MainModule?.FileName;
+            if (!string.IsNullOrEmpty(modulePath)
+                && !string.IsNullOrEmpty(windowsDir)
+                && modulePath.StartsWith(windowsDir, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            // access denied or exited: fall through
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -338,7 +441,8 @@ internal sealed class ProcessSuspender
         List<SuspendedProcess> snapshot;
         lock (_gate)
         {
-            snapshot = [.. _suspendedByPid.Values.Where(e => MatchesApp(e.Process, appKey))];
+            snapshot = [.. _suspendedByPid.Values.Where(e =>
+                string.Equals(e.AppKey, appKey, StringComparison.OrdinalIgnoreCase) || MatchesApp(e.Process, appKey))];
         }
 
         var (ok, failed) = ResumeEntriesWithResult(snapshot);
@@ -457,6 +561,25 @@ internal sealed class ProcessSuspender
                 if (bypassExes.Contains(filePart, StringComparer.OrdinalIgnoreCase))
                 {
                     return true;
+                }
+
+                // Copied/renamed bypass binaries (e.g., powershell.exe copied to foo.exe)
+                // still carry the original PE OriginalFilename version resource.
+                if (!string.IsNullOrEmpty(modulePath))
+                {
+                    try
+                    {
+                        var origName = FileVersionInfo.GetVersionInfo(modulePath).OriginalFilename;
+                        if (!string.IsNullOrWhiteSpace(origName) &&
+                            bypassExes.Contains(Path.GetFileName(origName.Trim()), StringComparer.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+                    catch
+                    {
+                        // unreadable version info or exited process
+                    }
                 }
             }
 

@@ -50,10 +50,10 @@ class ParentFeatureReducersTest {
             name = "Study",
             appPolicies = mapOf(
                 "com.video" to ParentPolicy(manualBlocked = true),
-                "com.game" to ParentPolicy(dailyLimitMinutes = 30)
+                "com.game" to ParentPolicy(dailyLimitMinutes = 30, sessionLimitMinutes = 15)
             )
         )
-        assertEquals(ModeRuleSummary(1, 1), modeRuleSummary(mode))
+        assertEquals(ModeRuleSummary(1, 1, 1), modeRuleSummary(mode))
         assertTrue(
             isPendingUnlock(
                 UnlockRequest(

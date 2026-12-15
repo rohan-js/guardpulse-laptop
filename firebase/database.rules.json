@@ -7,7 +7,7 @@
         ".read": "auth != null && auth.uid == $uid",
         "devices": {
           "$deviceId": {
-            ".write": "auth != null && (auth.uid == $uid || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == $uid))",
+            ".write": "auth != null && (auth.uid == $uid || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == $uid) || (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && root.child('devices').child($deviceId).child('coOwners').child($uid).val() == true))",
             ".validate": "!newData.exists() || (newData.hasChildren(['deviceId']) && newData.child('deviceId').val() == $deviceId && (!newData.child('label').exists() || newData.child('label').isString()) && (!newData.child('pairedAt').exists() || newData.child('pairedAt').isNumber()) && (!newData.child('lastSeen').exists() || newData.child('lastSeen').isNumber()) && (!newData.child('online').exists() || newData.child('online').isBoolean()) && (!newData.child('enforcementMode').exists() || newData.child('enforcementMode').isString()) && (!newData.child('protectionHealthy').exists() || newData.child('protectionHealthy').isBoolean()))",
             "deviceId": {},
             "label": {},
@@ -25,7 +25,59 @@
     },
     "devices": {
       "$deviceId": {
-        ".read": "auth != null && (data.child('meta').child('ownerUid').val() == auth.uid || data.child('meta').child('tvUid').val() == auth.uid)",
+        ".read": "auth != null && (data.child('meta').child('ownerUid').val() == auth.uid || data.child('coOwners').child(auth.uid).val() == true || data.child('meta').child('tvUid').val() == auth.uid)",
+        "coOwners": {
+          "$uid": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid || $uid == auth.uid)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+            ".validate": "!newData.exists() || newData.isBoolean()"
+          }
+        },
+        "diagnostics": {
+          "logs": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
+            ".validate": "!newData.exists() || (newData.hasChildren(['logs', 'updatedAt']) && newData.child('logs').isString() && newData.child('logs').val().length <= 65536 && newData.child('updatedAt').isNumber())",
+            "logs": {},
+            "updatedAt": {},
+            "$other": {
+              ".validate": false
+            }
+          },
+          "hardening": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
+            ".validate": "!newData.exists() || (newData.hasChildren(['updatedAt']) && (!newData.child('bitlocker').exists() || newData.child('bitlocker').isBoolean()) && (!newData.child('secureBoot').exists() || newData.child('secureBoot').isBoolean()) && (!newData.child('uacEnabled').exists() || newData.child('uacEnabled').isBoolean()) && (!newData.child('standardAccount').exists() || newData.child('standardAccount').isBoolean()) && (!newData.child('vpnAdapters').exists() || newData.child('vpnAdapters').isNumber() || newData.child('vpnAdapters').isString() || newData.child('vpnAdapters').hasChildren()) && (!newData.child('score').exists() || (newData.child('score').isNumber() && newData.child('score').val() >= 0 && newData.child('score').val() <= 100)) && newData.child('updatedAt').isNumber())",
+            "bitlocker": {},
+            "secureBoot": {},
+            "uacEnabled": {},
+            "standardAccount": {},
+            "vpnAdapters": {},
+            "score": {},
+            "updatedAt": {},
+            "$other": {
+              ".validate": false
+            }
+          },
+          "snapshot": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid || ((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true) && data.exists() && !newData.exists()))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['imageBase64', 'capturedAt', 'expiresAt']) && newData.child('imageBase64').isString() && newData.child('imageBase64').val().length <= 262144 && newData.child('capturedAt').isNumber() && newData.child('expiresAt').isNumber() && newData.child('expiresAt').val() >= newData.child('capturedAt').val())",
+            "imageBase64": {},
+            "capturedAt": {},
+            "expiresAt": {},
+            "$other": {
+              ".validate": false
+            }
+          },
+          "dnsQueries": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
+            "$entryId": {
+              ".validate": "!newData.exists() || newData.hasChildren() || newData.isNumber() || newData.isString()"
+            }
+          }
+        },
         "meta": {
           ".write": "auth != null && ((!data.exists() && newData.child('tvUid').val() == auth.uid) || (data.child('tvUid').val() == auth.uid && (newData.child('ownerUid').val() == data.child('ownerUid').val() || (!data.child('ownerUid').exists() && newData.child('ownerUid').isString()) || (data.child('ownerUid').exists() && !newData.child('ownerUid').exists()))) || (data.child('ownerUid').val() == auth.uid && newData.child('ownerUid').isString() && newData.child('ownerUid').val() != data.child('ownerUid').val() && newData.child('tvUid').val() == data.child('tvUid').val()))",
           ".validate": "newData.hasChildren(['deviceId', 'tvUid']) && newData.child('deviceId').val() == $deviceId && newData.child('tvUid').isString() && (!newData.child('ownerUid').exists() || newData.child('ownerUid').isString()) && (!newData.child('platform').exists() || (newData.child('platform').isString() && newData.child('platform').val().length <= 32)) && (!newData.child('label').exists() || newData.child('label').isString()) && (!newData.child('manufacturer').exists() || newData.child('manufacturer').isString()) && (!newData.child('model').exists() || newData.child('model').isString()) && (!newData.child('androidSdk').exists() || newData.child('androidSdk').isNumber()) && (!newData.child('appVersion').exists() || newData.child('appVersion').isString()) && (!newData.child('lastRegisteredAt').exists() || newData.child('lastRegisteredAt').isNumber()) && (!newData.child('pairedAt').exists() || newData.child('pairedAt').isNumber())",
@@ -202,9 +254,9 @@
           }
         },
         "security": {
-          ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid)",
+          ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid)",
           "pin": {
-            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
             ".validate": "newData.hasChildren(['salt', 'hash']) && newData.child('salt').isString() && newData.child('hash').isString() && newData.child('salt').val().matches(/^[-_A-Za-z0-9]{22}$/) && newData.child('hash').val().matches(/^[-_A-Za-z0-9]{43}$/) && (!newData.child('version').exists() || newData.child('version').val() == 1 || newData.child('version').val() == 2) && (!newData.child('version').exists() || newData.child('version').val() != 2 || (newData.child('algorithm').val() == 'PBKDF2WithHmacSHA256' && newData.child('iterations').isNumber() && newData.child('iterations').val() >= 210000 && newData.child('iterations').val() <= 1000000)) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid)",
             "salt": {},
             "hash": {},
@@ -243,6 +295,7 @@
             "budgetMinutesToday": {},
             "contentFilterActive": {},
             "allowlistActive": {},
+            "customBlockedDomainsActive": {},
             "lastSyncError": {},
             "updatedAt": {},
             "platform": {},
@@ -251,7 +304,7 @@
             }
           },
           "safeMode": {
-            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
             ".validate": "newData.hasChildren(['enabled', 'until']) && newData.child('enabled').isBoolean() && newData.child('until').isNumber() && ((newData.child('enabled').val() == false && newData.child('until').val() == 0) || (newData.child('enabled').val() == true && newData.child('startedAt').isNumber() && newData.child('until').val() > newData.child('startedAt').val() && newData.child('until').val() - newData.child('startedAt').val() <= 86400000)) && (!newData.child('startedAt').exists() || newData.child('startedAt').isNumber()) && (!newData.child('startedBy').exists() || newData.child('startedBy').val() == auth.uid) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid)",
             "enabled": {},
             "until": {},
@@ -262,12 +315,17 @@
             "$other": {
               ".validate": false
             }
+          },
+          "recoveryHashes": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
+            ".validate": "!newData.exists() || newData.hasChildren()"
           }
         },
         "policy": {
           "apps": {
             "$packageKey": {
-              ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+              ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
               ".validate": "newData.hasChildren(['packageName', 'manualBlocked']) && newData.child('packageName').isString() && newData.child('manualBlocked').isBoolean() && (!newData.child('dailyLimitMinutes').exists() || (newData.child('dailyLimitMinutes').isNumber() && newData.child('dailyLimitMinutes').val() > 0 && newData.child('dailyLimitMinutes').val() <= 1440)) && (!newData.child('sessionLimitMinutes').exists() || (newData.child('sessionLimitMinutes').isNumber() && newData.child('sessionLimitMinutes').val() > 0 && newData.child('sessionLimitMinutes').val() <= 1440)) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('packageKey').exists() || (newData.child('packageKey').isString() && newData.child('packageKey').val() == $packageKey))",
               "packageName": {},
               "manualBlocked": {},
@@ -282,7 +340,7 @@
           },
           "modes": {
             "$modeId": {
-              ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+              ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
               ".validate": "!newData.exists() || (newData.hasChildren(['modeId', 'name']) && newData.child('modeId').val() == $modeId && newData.child('name').isString() && (!newData.child('createdAt').exists() || newData.child('createdAt').isNumber()) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid))",
               "modeId": {},
               "name": {},
@@ -309,7 +367,7 @@
             }
           },
           "activeMode": {
-            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
             ".validate": "!newData.exists() || (newData.hasChildren(['modeId']) && newData.child('modeId').isString() && (!newData.child('modeName').exists() || newData.child('modeName').isString()) && (!newData.child('activatedAt').exists() || newData.child('activatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid))",
             "modeId": {},
             "modeName": {},
@@ -318,12 +376,17 @@
             "$other": {
               ".validate": false
             }
+          },
+          "recoveryHashes": {
+            ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid)",
+            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
+            ".validate": "!newData.exists() || newData.hasChildren()"
           }
         },
         "control": {
           "v2": {
-            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
-            ".validate": "newData.hasChildren(['schemaVersion', 'revisionId', 'safeMode']) && newData.child('schemaVersion').val() == 2 && newData.child('revisionId').isString() && newData.child('revisionId').val().length > 0 && (!data.exists() || newData.child('revisionId').val() != data.child('revisionId').val()) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid) && newData.child('safeMode').hasChildren(['enabled', 'until']) && newData.child('safeMode').child('enabled').isBoolean() && newData.child('safeMode').child('until').isNumber() && ((newData.child('safeMode').child('enabled').val() == false && newData.child('safeMode').child('until').val() == 0) || (newData.child('safeMode').child('enabled').val() == true && newData.child('safeMode').child('startedAt').isNumber() && newData.child('safeMode').child('until').val() > newData.child('safeMode').child('startedAt').val() && newData.child('safeMode').child('until').val() - newData.child('safeMode').child('startedAt').val() <= 86400000)) && (!newData.child('activeMode').exists() || (newData.child('activeMode').child('modeId').isString() && newData.child('modes').child(newData.child('activeMode').child('modeId').val()).exists())) && (!newData.child('pin').exists() || (newData.child('pin').hasChildren(['salt', 'hash']) && newData.child('pin').child('salt').val().matches(/^[-_A-Za-z0-9]{22}$/) && newData.child('pin').child('hash').val().matches(/^[-_A-Za-z0-9]{43}$/) && (!newData.child('pin').child('version').exists() || newData.child('pin').child('version').val() == 1 || newData.child('pin').child('version').val() == 2) && (!newData.child('pin').child('version').exists() || newData.child('pin').child('version').val() != 2 || (newData.child('pin').child('algorithm').val() == 'PBKDF2WithHmacSHA256' && newData.child('pin').child('iterations').val() >= 210000 && newData.child('pin').child('iterations').val() <= 1000000))))",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".validate": "newData.hasChildren(['schemaVersion', 'revisionId', 'safeMode']) && newData.child('schemaVersion').val() == 2 && newData.child('revisionId').isString() && newData.child('revisionId').val().length > 0 && (!data.exists() || newData.child('revisionId').val() != data.child('revisionId').val()) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid) && newData.child('safeMode').hasChildren(['enabled', 'until']) && newData.child('safeMode').child('enabled').isBoolean() && newData.child('safeMode').child('until').isNumber() && ((newData.child('safeMode').child('enabled').val() == false && newData.child('safeMode').child('until').val() == 0) || (newData.child('safeMode').child('enabled').val() == true && newData.child('safeMode').child('startedAt').isNumber() && newData.child('safeMode').child('until').val() > newData.child('safeMode').child('startedAt').val() && newData.child('safeMode').child('until').val() - newData.child('safeMode').child('startedAt').val() <= 86400000)) && (!newData.child('activeMode').exists() || (newData.child('activeMode').child('modeId').isString() && newData.child('modes').child(newData.child('activeMode').child('modeId').val()).exists())) && (!newData.child('pin').exists() || (newData.child('pin').hasChildren(['salt', 'hash']) && newData.child('pin').child('salt').val().matches(/^[-_A-Za-z0-9]{22}$/) && newData.child('pin').child('hash').val().matches(/^[-_A-Za-z0-9]{43}$/) && (!newData.child('pin').child('version').exists() || newData.child('pin').child('version').val() == 1 || newData.child('pin').child('version').val() == 2) && (!newData.child('pin').child('version').exists() || newData.child('pin').child('version').val() != 2 || (newData.child('pin').child('algorithm').val() == 'PBKDF2WithHmacSHA256' && newData.child('pin').child('iterations').val() >= 210000 && newData.child('pin').child('iterations').val() <= 1000000)) && (!newData.child('pin').child('updatedBy').exists() || newData.child('pin').child('updatedBy').val() == auth.uid)))",
             "schemaVersion": {},
             "revisionId": {},
             "updatedAt": {},
@@ -406,6 +469,68 @@
               "enabled": {},
               "startMinute": {},
               "endMinute": {},
+              "weeklyWindows": {
+                ".validate": "!newData.exists() || newData.hasChildren()",
+                "mon": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "tue": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "wed": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "thu": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "fri": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "sat": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "sun": {
+                  "$idx": {
+                    ".validate": "newData.hasChildren(['startMinute', 'endMinute']) && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                    "startMinute": {},
+                    "endMinute": {},
+                    "$other": { ".validate": false }
+                  }
+                },
+                "$other": {
+                  ".validate": false
+                }
+              },
               "$other": {
                 ".validate": false
               }
@@ -437,7 +562,85 @@
             "customBlockedDomains": {
               ".validate": "!newData.exists() || newData.hasChildren()",
               "$idx": {
-                ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9]([A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}(\\/[A-Za-z0-9\\-_\\.\\?\\=\\&\\/\\%]*)?$/) && newData.val().length <= 253"
+                ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9]([A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}(\\/[A-Za-z0-9\\-_\\.\\?\\=\\&\\/]*)?$/) && !newData.val().contains('..') && newData.val().length <= 253"
+              }
+            },
+            "exemptAdmins": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['enabled']) && newData.child('enabled').isBoolean())",
+              "enabled": {},
+              "$other": {
+                ".validate": false
+              }
+            },
+            "disableTaskManager": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['enabled']) && newData.child('enabled').isBoolean())",
+              "enabled": {},
+              "$other": {
+                ".validate": false
+              }
+            },
+            "autoModes": {
+              ".validate": "!newData.exists() || newData.hasChildren()",
+              "$idx": {
+                ".validate": "newData.hasChildren(['modeId', 'days', 'startMinute', 'endMinute']) && newData.child('modeId').isString() && newData.child('modeId').val().length > 0 && newData.child('days').hasChildren() && newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439 && newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439",
+                "modeId": {},
+                "days": {
+                  "$dayIdx": {
+                    ".validate": "newData.isNumber() || newData.isString()"
+                  }
+                },
+                "startMinute": {},
+                "endMinute": {},
+                "$other": {
+                  ".validate": false
+                }
+              }
+            },
+            "siteRules": {
+              ".validate": "!newData.exists() || newData.hasChildren()",
+              "$siteKey": {
+                ".validate": "newData.hasChildren(['domain']) && newData.child('domain').isString() && newData.child('domain').val().length > 0 && newData.child('domain').val().length <= 253 && (!newData.child('blocked').exists() || newData.child('blocked').isBoolean()) && (!newData.child('dailyLimitMinutes').exists() || (newData.child('dailyLimitMinutes').isNumber() && newData.child('dailyLimitMinutes').val() >= 1 && newData.child('dailyLimitMinutes').val() <= 1440)) && (!newData.child('startMinute').exists() || (newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439)) && (!newData.child('endMinute').exists() || (newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439))",
+                "domain": {},
+                "blocked": {},
+                "dailyLimitMinutes": {},
+                "startMinute": {},
+                "endMinute": {},
+                "$other": {
+                  ".validate": false
+                }
+              }
+            },
+            "strictFocus": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['enabled', 'until']) && newData.child('enabled').isBoolean() && newData.child('until').isNumber() && newData.child('until').val() >= 0 && (!newData.child('challengeRequired').exists() || newData.child('challengeRequired').isBoolean()))",
+              "enabled": {},
+              "until": {},
+              "challengeRequired": {},
+              "$other": {
+                ".validate": false
+              }
+            },
+            "guardFlags": {
+              ".validate": "!newData.exists() || ((!newData.child('safeSearch').exists() || newData.child('safeSearch').isBoolean()) && (!newData.child('blockPortableApps').exists() || newData.child('blockPortableApps').isBoolean()) && (!newData.child('blockUsbExecution').exists() || newData.child('blockUsbExecution').isBoolean()) && (!newData.child('dnsProxy').exists() || newData.child('dnsProxy').isBoolean()) && (!newData.child('pomodoroMinutes').exists() || (newData.child('pomodoroMinutes').isNumber() && newData.child('pomodoroMinutes').val() >= 0 && newData.child('pomodoroMinutes').val() <= 240)))",
+              "safeSearch": {},
+              "blockPortableApps": {},
+              "blockUsbExecution": {},
+              "dnsProxy": {},
+              "pomodoroMinutes": {},
+              "$other": {
+                ".validate": false
+              }
+            },
+            "bonus": {
+              ".validate": "!newData.exists() || ((!newData.child('deviceBonusMinutes').exists() || (newData.child('deviceBonusMinutes').isNumber() && newData.child('deviceBonusMinutes').val() >= 0 && newData.child('deviceBonusMinutes').val() <= 1440)) && (!newData.child('dayKey').exists() || newData.child('dayKey').isString()))",
+              "deviceBonusMinutes": {},
+              "appBonusMinutes": {
+                "$appKey": {
+                  ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1440"
+                }
+              },
+              "dayKey": {},
+              "$other": {
+                ".validate": false
               }
             },
             "$other": {
@@ -447,8 +650,8 @@
         },
         "sync": {
           "desired": {
-            ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
-            ".validate": "newData.hasChildren(['revisionId', 'kind', 'requestedAt', 'requestedBy']) && newData.child('revisionId').isString() && newData.child('revisionId').val().length > 0 && (newData.child('kind').val() == 'appPolicy' || newData.child('kind').val() == 'modeCreate' || newData.child('kind').val() == 'modeUpdate' || newData.child('kind').val() == 'modeDelete' || newData.child('kind').val() == 'modePolicy' || newData.child('kind').val() == 'activeMode' || newData.child('kind').val() == 'safeMode' || newData.child('kind').val() == 'pin' || newData.child('kind').val() == 'migration' || newData.child('kind').val() == 'schedule' || newData.child('kind').val() == 'budget' || newData.child('kind').val() == 'contentFilter' || newData.child('kind').val() == 'allowlist' || newData.child('kind').val() == 'customBlockedDomains') && newData.child('requestedAt').isNumber() && newData.child('requestedBy').val() == auth.uid && (!newData.child('target').exists() || newData.child('target').isString())",
+            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
+            ".validate": "newData.hasChildren(['revisionId', 'kind', 'requestedAt', 'requestedBy']) && newData.child('revisionId').isString() && newData.child('revisionId').val().length > 0 && (newData.child('kind').val() == 'appPolicy' || newData.child('kind').val() == 'modeCreate' || newData.child('kind').val() == 'modeUpdate' || newData.child('kind').val() == 'modeDelete' || newData.child('kind').val() == 'modePolicy' || newData.child('kind').val() == 'activeMode' || newData.child('kind').val() == 'safeMode' || newData.child('kind').val() == 'pin' || newData.child('kind').val() == 'migration' || newData.child('kind').val() == 'schedule' || newData.child('kind').val() == 'budget' || newData.child('kind').val() == 'contentFilter' || newData.child('kind').val() == 'allowlist' || newData.child('kind').val() == 'customBlockedDomains' || newData.child('kind').val() == 'exemptAdmins' || newData.child('kind').val() == 'disableTaskManager' || newData.child('kind').val() == 'autoModes' || newData.child('kind').val() == 'siteRules' || newData.child('kind').val() == 'strictFocus' || newData.child('kind').val() == 'guardFlags' || newData.child('kind').val() == 'bonus') && newData.child('requestedAt').isNumber() && newData.child('requestedBy').val() == auth.uid && (!newData.child('target').exists() || newData.child('target').isString())",
             "revisionId": {},
             "kind": {},
             "target": {},
@@ -505,7 +708,7 @@
             "createdAt"
           ],
           "$eventId": {
-            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid || (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && data.exists() && !newData.exists()))",
+            ".write": "auth != null && ((root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && !data.exists()) || (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && data.exists() && !newData.exists()))",
             ".validate": "!newData.exists() || (newData.hasChildren(['type', 'createdAt']) && (!newData.child('eventId').exists() || newData.child('eventId').val() == $eventId) && newData.child('type').isString() && newData.child('createdAt').isNumber() && (!newData.child('message').exists() || newData.child('message').isString()))",
             "eventId": {},
             "type": {},
@@ -521,7 +724,7 @@
             "createdAt"
           ],
           "$messageId": {
-            ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && ((!data.exists() && newData.child('sentBy').val() == auth.uid) || (data.exists() && !newData.exists()))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && !newData.exists())",
+            ".write": "auth != null && ((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true) && ((!data.exists() && newData.child('sentBy').val() == auth.uid) || (data.exists() && !newData.exists()))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && !newData.exists())",
             ".validate": "!newData.exists() || (newData.hasChildren(['messageId', 'text', 'createdAt', 'sentBy']) && newData.child('messageId').val() == $messageId && newData.child('text').isString() && newData.child('text').val().length > 0 && newData.child('text').val().length <= 500 && newData.child('createdAt').isNumber() && newData.child('sentBy').isString())",
             "messageId": {},
             "text": {},
@@ -539,8 +742,8 @@
             "status"
           ],
           "$requestId": {
-            ".write": "auth != null && ((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && data.exists() && (data.child('status').val() == 'pending' || (!newData.exists() && (data.child('status').val() == 'approved' || data.child('status').val() == 'denied' || data.child('status').val() == 'expired')))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && ((!data.exists() && newData.child('status').val() == 'pending') || (data.exists() && data.child('status').val() == 'pending' && newData.child('status').val() == 'expired') || (data.exists() && data.child('status').val() == 'approved' && newData.child('status').val() == 'approved' && newData.child('requestId').val() == data.child('requestId').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('reason').val() == data.child('reason').val() && newData.child('tvApplyStatus').val() == 'applied') || (data.exists() && !newData.exists() && (data.child('status').val() == 'approved' || data.child('status').val() == 'denied' || data.child('status').val() == 'expired')))))",
-            ".validate": "!newData.exists() || (newData.hasChildren(['requestId', 'packageName', 'reason', 'status']) && newData.child('requestId').val() == $requestId && newData.child('packageName').isString() && newData.child('reason').isString() && (newData.child('status').val() == 'pending' || newData.child('status').val() == 'approved' || newData.child('status').val() == 'denied' || newData.child('status').val() == 'expired') && (!newData.child('createdAt').exists() || newData.child('createdAt').isNumber()) && (!newData.child('expiresAt').exists() || newData.child('expiresAt').isNumber()) && (!newData.child('ttlMs').exists() || (newData.child('ttlMs').isNumber() && newData.child('ttlMs').val() > 0 && newData.child('ttlMs').val() <= 1800000)) && (!newData.child('approvalType').exists() || newData.child('approvalType').val() == 'oneVisit' || newData.child('approvalType').val() == 'timed') && (!newData.child('approvalDurationMs').exists() || newData.child('approvalDurationMs').val() == 900000 || newData.child('approvalDurationMs').val() == 1800000) && (!newData.child('tvApplyStatus').exists() || newData.child('tvApplyStatus').val() == 'applied') && (!newData.child('tvAppliedAt').exists() || newData.child('tvAppliedAt').isNumber()) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').isString()) && (!data.exists() || (newData.child('requestId').val() == data.child('requestId').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('reason').val() == data.child('reason').val() && newData.child('createdAt').val() == data.child('createdAt').val() && newData.child('expiresAt').val() == data.child('expiresAt').val())))",
+            ".write": "auth != null && (((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true) && data.exists() && ((data.child('status').val() == 'pending' && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid)) || (!newData.exists() && (data.child('status').val() == 'approved' || data.child('status').val() == 'denied' || data.child('status').val() == 'expired')))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && ((!data.exists() && newData.child('status').val() == 'pending' && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid)) || (data.exists() && data.child('status').val() == 'pending' && newData.child('status').val() == 'expired' && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == auth.uid)) || (data.exists() && data.child('status').val() == 'approved' && newData.child('status').val() == 'approved' && newData.child('requestId').val() == data.child('requestId').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('reason').val() == data.child('reason').val() && newData.child('tvApplyStatus').val() == 'applied' && (!newData.child('updatedBy').exists() || newData.child('updatedBy').val() == data.child('updatedBy').val() || newData.child('updatedBy').val() == auth.uid)) || (data.exists() && !newData.exists() && (data.child('status').val() == 'approved' || data.child('status').val() == 'denied' || data.child('status').val() == 'expired')))))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['requestId', 'packageName', 'reason', 'status']) && newData.child('requestId').val() == $requestId && newData.child('packageName').isString() && newData.child('reason').isString() && (newData.child('status').val() == 'pending' || newData.child('status').val() == 'approved' || newData.child('status').val() == 'denied' || newData.child('status').val() == 'expired') && (!newData.child('createdAt').exists() || newData.child('createdAt').isNumber()) && (!newData.child('expiresAt').exists() || newData.child('expiresAt').isNumber()) && (!newData.child('ttlMs').exists() || (newData.child('ttlMs').isNumber() && newData.child('ttlMs').val() > 0 && newData.child('ttlMs').val() <= 1800000)) && (!newData.child('approvalType').exists() || newData.child('approvalType').val() == 'oneVisit' || newData.child('approvalType').val() == 'timed') && (!newData.child('approvalDurationMs').exists() || newData.child('approvalDurationMs').val() == 900000 || newData.child('approvalDurationMs').val() == 1800000) && (!newData.child('tvApplyStatus').exists() || newData.child('tvApplyStatus').val() == 'applied') && (!newData.child('tvAppliedAt').exists() || newData.child('tvAppliedAt').isNumber()) && (!newData.child('updatedAt').exists() || newData.child('updatedAt').isNumber()) && (!newData.child('updatedBy').exists() || newData.child('updatedBy').isString()) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 120)) && (!data.exists() || (newData.child('requestId').val() == data.child('requestId').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('reason').val() == data.child('reason').val() && newData.child('createdAt').val() == data.child('createdAt').val() && newData.child('expiresAt').val() == data.child('expiresAt').val())))",
             "requestId": {},
             "packageName": {},
             "reason": {},
@@ -554,6 +757,7 @@
             "tvAppliedAt": {},
             "updatedAt": {},
             "updatedBy": {},
+            "note": {},
             "$other": {
               ".validate": false
             }
@@ -565,8 +769,8 @@
             "status"
           ],
           "$commandId": {
-            ".write": "(auth != null && ((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid && ((!data.exists() && (!newData.child('status').exists() || newData.child('status').val() == 'pending')) || (data.exists() && !newData.exists() && (data.child('status').val() == 'done' || data.child('status').val() == 'failed' || data.child('status').val() == 'expired')))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && newData.child('type').val() == data.child('type').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('requestedBy').val() == data.child('requestedBy').val() && newData.child('createdAt').val() == data.child('createdAt').val() && ((!data.child('status').exists() && (newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')) || (data.child('status').val() == 'pending' && (newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')) || (data.child('status').val() == 'running' && (newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')))))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && !newData.exists() && (data.child('status').val() == 'done' || data.child('status').val() == 'failed' || data.child('status').val() == 'expired'))",
-            ".validate": "!newData.exists() || (newData.hasChildren(['type']) && (newData.child('type').val() == 'rescanApps' || newData.child('type').val() == 'resetToday' || newData.child('type').val() == 'unpair' || newData.child('type').val() == 'openSetup') && (!newData.child('packageName').exists() || newData.child('packageName').isString()) && (!newData.child('requestedBy').exists() || newData.child('requestedBy').isString()) && (!newData.child('createdAt').exists() || newData.child('createdAt').isNumber()) && (!newData.child('ttlMs').exists() || (newData.child('ttlMs').isNumber() && newData.child('ttlMs').val() > 0 && newData.child('ttlMs').val() <= 600000)) && (!newData.child('status').exists() || newData.child('status').val() == 'pending' || newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired') && (!newData.child('claimedAt').exists() || newData.child('claimedAt').isNumber()) && (!newData.child('completedAt').exists() || newData.child('completedAt').isNumber()) && (!newData.child('sessionId').exists() || newData.child('sessionId').isString()) && (!newData.child('error').exists() || newData.child('error').isString()))",
+            ".write": "(auth != null && (((root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true) && ((!data.exists() && (!newData.child('status').exists() || newData.child('status').val() == 'pending') && (!newData.child('requestedBy').exists() || newData.child('requestedBy').val() == auth.uid)) || (data.exists() && !newData.exists() && (data.child('status').val() == 'pending' || data.child('status').val() == 'done' || data.child('status').val() == 'failed' || data.child('status').val() == 'expired')))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && newData.child('type').val() == data.child('type').val() && newData.child('packageName').val() == data.child('packageName').val() && newData.child('requestedBy').val() == data.child('requestedBy').val() && newData.child('createdAt').val() == data.child('createdAt').val() && ((!data.child('status').exists() && (newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')) || (data.child('status').val() == 'pending' && (newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')) || (data.child('status').val() == 'running' && (newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired')))))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && !newData.exists() && (data.child('status').val() == 'done' || data.child('status').val() == 'failed' || data.child('status').val() == 'expired'))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['type']) && (newData.child('type').val() == 'rescanApps' || newData.child('type').val() == 'resetToday' || newData.child('type').val() == 'unpair' || newData.child('type').val() == 'openSetup' || newData.child('type').val() == 'fetchLogs' || newData.child('type').val() == 'captureSnapshot' || newData.child('type').val() == 'grantBonus') && (!newData.child('packageName').exists() || newData.child('packageName').isString()) && (!newData.child('requestedBy').exists() || newData.child('requestedBy').isString()) && (!newData.child('createdAt').exists() || newData.child('createdAt').isNumber()) && (!newData.child('ttlMs').exists() || (newData.child('ttlMs').isNumber() && newData.child('ttlMs').val() > 0 && newData.child('ttlMs').val() <= 600000)) && (!newData.child('status').exists() || newData.child('status').val() == 'pending' || newData.child('status').val() == 'running' || newData.child('status').val() == 'done' || newData.child('status').val() == 'failed' || newData.child('status').val() == 'expired') && (!newData.child('claimedAt').exists() || newData.child('claimedAt').isNumber()) && (!newData.child('completedAt').exists() || newData.child('completedAt').isNumber()) && (!newData.child('sessionId').exists() || newData.child('sessionId').isString()) && (!newData.child('error').exists() || newData.child('error').isString()))",
             "type": {},
             "packageName": {},
             "requestedBy": {},
@@ -583,10 +787,10 @@
           }
         },
         "customSites": {
-          ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid",
+          ".write": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
           ".validate": "!newData.exists() || newData.hasChildren()",
           "$idx": {
-            ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9]([A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}(\\/[A-Za-z0-9\\-_\\.\\?\\=\\&\\/\\%]*)?$/) && newData.val().length <= 253"
+            ".validate": "newData.isString() && newData.val().matches(/^([A-Za-z0-9]([A-Za-z0-9\\-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}(\\/[A-Za-z0-9\\-_\\.\\?\\=\\&\\/]*)?$/) && !newData.val().contains('..') && newData.val().length <= 253"
           }
         }
       }
@@ -600,7 +804,7 @@
         ".read": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
         "$requestId": {
           ".read": "auth != null && data.child('parentUid').val() == auth.uid",
-          ".write": "auth != null && ((!data.exists() && (!root.child('devices').child($deviceId).child('meta').child('ownerUid').exists() || root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid) && newData.child('parentUid').val() == auth.uid && newData.child('status').val() == 'pending') || (data.exists() && !newData.exists() && (data.child('parentUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid) && (data.child('status').val() == 'accepted' || data.child('status').val() == 'rejected' || data.child('status').val() == 'expired' || data.child('status').val() == 'failed')) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && data.child('status').val() == 'pending' && newData.child('parentUid').val() == data.child('parentUid').val() && newData.child('createdAt').val() == data.child('createdAt').val() && newData.child('secret').val() == data.child('secret').val() && newData.child('code').val() == data.child('code').val() && newData.child('expiresAt').val() == data.child('expiresAt').val() && (newData.child('status').val() == 'accepted' || newData.child('status').val() == 'rejected' || newData.child('status').val() == 'expired' || newData.child('status').val() == 'failed')))",
+          ".write": "auth != null && ((!data.exists() && (!root.child('devices').child($deviceId).child('meta').child('ownerUid').exists() || root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid) && newData.child('parentUid').val() == auth.uid && newData.child('status').val() == 'pending') || (data.exists() && !newData.exists() && ((data.child('parentUid').val() == auth.uid && data.child('status').val() == 'pending') || ((data.child('parentUid').val() == auth.uid || root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid) && (data.child('status').val() == 'accepted' || data.child('status').val() == 'rejected' || data.child('status').val() == 'expired' || data.child('status').val() == 'failed')))) || (root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid && data.exists() && data.child('status').val() == 'pending' && newData.child('parentUid').val() == data.child('parentUid').val() && newData.child('createdAt').val() == data.child('createdAt').val() && newData.child('secret').val() == data.child('secret').val() && newData.child('code').val() == data.child('code').val() && newData.child('expiresAt').val() == data.child('expiresAt').val() && (newData.child('status').val() == 'accepted' || newData.child('status').val() == 'rejected' || newData.child('status').val() == 'expired' || newData.child('status').val() == 'failed')))",
           ".validate": "!newData.exists() || (newData.hasChildren(['parentUid', 'createdAt', 'status']) && newData.child('parentUid').isString() && newData.child('createdAt').isNumber() && (newData.child('status').val() == 'pending' || newData.child('status').val() == 'accepted' || newData.child('status').val() == 'rejected' || newData.child('status').val() == 'expired' || newData.child('status').val() == 'failed') && (!newData.child('secret').exists() || newData.child('secret').isString()) && (!newData.child('code').exists() || newData.child('code').isString()) && (!newData.child('expiresAt').exists() || newData.child('expiresAt').isNumber()) && (!newData.child('respondedAt').exists() || newData.child('respondedAt').isNumber()) && (!newData.child('error').exists() || newData.child('error').isString()))",
           "parentUid": {},
           "secret": {},

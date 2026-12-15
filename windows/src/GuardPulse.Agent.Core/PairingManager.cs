@@ -28,11 +28,13 @@ public sealed class PairingManager
     private const string PrevCreatedAtKey = "pairing.prevCreatedAt";
 
     private readonly ISecretStore _secrets;
+    private readonly TimeProvider _time;
     private readonly object _gate = new();
 
-    public PairingManager(ISecretStore secrets)
+    public PairingManager(ISecretStore secrets, TimeProvider? time = null)
     {
         _secrets = secrets ?? throw new ArgumentNullException(nameof(secrets));
+        _time = time ?? TimeProvider.System;
     }
 
     public PairingCredentials Current
@@ -51,7 +53,7 @@ public sealed class PairingManager
                 var secret = _secrets.Get(SecretKey);
                 var code = _secrets.Get(CodeKey);
                 var createdAt = ParseLong(_secrets.Get(CreatedAtKey));
-                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
                 if (string.IsNullOrWhiteSpace(secret)
                     || string.IsNullOrWhiteSpace(code)
                     || createdAt == null
@@ -146,24 +148,26 @@ public sealed class PairingManager
     private (string Secret, string Code, long CreatedAt) RotateLocked()
     {
         // Preserve the outgoing generation as the one-deep grace BEFORE overwriting.
+        var updates = new Dictionary<string, string?>();
         var oldSecret = _secrets.Get(SecretKey);
         var oldCode = _secrets.Get(CodeKey);
         var oldCreatedAt = _secrets.Get(CreatedAtKey);
         if (!string.IsNullOrWhiteSpace(oldSecret) && !string.IsNullOrWhiteSpace(oldCode))
         {
-            _secrets.Set(PrevSecretKey, oldSecret);
-            _secrets.Set(PrevCodeKey, oldCode);
-            _secrets.Set(PrevCreatedAtKey, oldCreatedAt ?? "0");
+            updates[PrevSecretKey] = oldSecret;
+            updates[PrevCodeKey] = oldCode;
+            updates[PrevCreatedAtKey] = oldCreatedAt ?? "0";
         }
 
         var secretBytes = RandomNumberGenerator.GetBytes(32);
         var secret = ToBase64Url(secretBytes);
         var code = RandomNumberGenerator.GetInt32(100_000, 1_000_000).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var createdAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var createdAt = _time.GetUtcNow().ToUnixTimeMilliseconds();
 
-        _secrets.Set(SecretKey, secret);
-        _secrets.Set(CodeKey, code);
-        _secrets.Set(CreatedAtKey, createdAt.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        updates[SecretKey] = secret;
+        updates[CodeKey] = code;
+        updates[CreatedAtKey] = createdAt.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _secrets.SetMany(updates);
         return (secret, code, createdAt);
     }
 

@@ -3,12 +3,20 @@
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.ServerValue
+import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
+import com.guardpulse.parentcontrol.shared.ControlBonusGrants
+import com.guardpulse.parentcontrol.shared.ControlContentFilter
+import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlPin
+import com.guardpulse.parentcontrol.shared.ControlSchedule
+import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.FirebasePaths
 import com.guardpulse.parentcontrol.shared.FirebaseServerClock
 import com.guardpulse.parentcontrol.shared.PackageKeys
 import com.guardpulse.parentcontrol.shared.PinHasher
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import java.time.LocalDate
 
 internal fun encodedPolicyValues(
     policies: Map<String, ParentPolicy>,
@@ -23,10 +31,23 @@ internal fun deviceCustomSitesPath(deviceId: String) = "devices/$deviceId/custom
 class ParentRepository(
     private val database: DatabaseReference,
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
-    private val serverClock: FirebaseServerClock = FirebaseServerClock()
+    private val serverClock: FirebaseServerClock = FirebaseServerClock(),
+    private val isPhoneConnected: () -> Boolean = { true }
 ) {
-    private val controlWriteQueue = ArrayDeque<() -> Unit>()
+    private data class QueuedWrite(
+        val onError: (String) -> Unit,
+        val run: () -> Unit
+    )
+
+    private val controlWriteQueue = ArrayDeque<QueuedWrite>()
     private var controlWriteInFlight = false
+
+    fun onConnectionChanged(connected: Boolean) {
+        if (!connected && controlWriteInFlight) {
+            controlWriteInFlight = false
+            startNextControlWrite()
+        }
+    }
 
     init {
         serverClock.start()
@@ -66,7 +87,7 @@ class ParentRepository(
         onError: (String) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        enqueueControlWrite {
+        enqueueControlWrite(onError) {
             val revisionId = newRevisionId(deviceId)
             val control = mapOf<String, Any?>(
                 "schemaVersion" to PolicyConstants.SYNC_PROTOCOL_VERSION,
@@ -168,6 +189,183 @@ class ParentRepository(
     ) {
         controlUpdate(deviceId, PolicyConstants.REVISION_ALLOWLIST, "allowlist", onSuccess, onError) { updates ->
             updates[FirebasePaths.deviceControlV2Allowlist(deviceId)] = mapOf("enabled" to enabled)
+        }
+    }
+
+    /** Exempt Windows Administrator accounts from app locks. */
+    fun updateExemptAdmins(
+        deviceId: String,
+        enabled: Boolean,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(deviceId, PolicyConstants.REVISION_EXEMPT_ADMINS, "exemptAdmins", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2ExemptAdmins(deviceId)] = mapOf("enabled" to enabled)
+        }
+    }
+
+    /** Disable Windows Task Manager for non-admin accounts via user policy. */
+    fun updateDisableTaskManager(
+        deviceId: String,
+        enabled: Boolean,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(deviceId, PolicyConstants.REVISION_DISABLE_TASK_MANAGER, "disableTaskManager", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2DisableTaskManager(deviceId)] = mapOf("enabled" to enabled)
+        }
+    }
+
+    /** Allowed-hours schedule; null clears it. */
+    fun updateSchedule(
+        deviceId: String,
+        schedule: ControlSchedule?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (schedule != null && (schedule.startMinute !in 0..1439 || schedule.endMinute !in 0..1439)) {
+            onError("Schedule minutes must be 0..1439")
+            return
+        }
+        val windowsValid = schedule?.weeklyWindows?.values?.flatten()?.all {
+            it.startMinute in 0..1439 && it.endMinute in 0..1439
+        } ?: true
+        if (!windowsValid) {
+            onError("Weekly window minutes must be 0..1439")
+            return
+        }
+        controlUpdate(deviceId, PolicyConstants.REVISION_SCHEDULE, "schedule", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2Schedule(deviceId)] = schedule?.toFirebaseMap()
+        }
+    }
+
+    /** Auto-scheduled mode rules; null or empty clears them. */
+    fun updateAutoModes(
+        deviceId: String,
+        rules: List<ControlAutoModeRule>?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val valid = rules?.all {
+            it.modeId.isNotBlank() &&
+                it.days.isNotEmpty() &&
+                it.startMinute in 0..1439 &&
+                it.endMinute in 0..1439
+        } ?: true
+        if (!valid) {
+            onError("Invalid auto-mode rule")
+            return
+        }
+        controlUpdate(deviceId, PolicyConstants.REVISION_AUTO_MODES, "autoModes", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2AutoModes(deviceId)] =
+                rules?.takeIf { it.isNotEmpty() }?.map { it.toFirebaseMap() }
+        }
+    }
+
+    /** Per-website time limits and schedules; null or empty clears them. */
+    fun updateSiteRules(
+        deviceId: String,
+        rules: Map<String, ControlSiteRule>?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val valid = rules?.values?.all { rule ->
+            rule.domain.isNotBlank() &&
+                (rule.dailyLimitMinutes == null || rule.dailyLimitMinutes in 1..1440) &&
+                (rule.startMinute == null || rule.startMinute in 0..1439) &&
+                (rule.endMinute == null || rule.endMinute in 0..1439)
+        } ?: true
+        if (!valid) {
+            onError("Invalid site rule")
+            return
+        }
+        controlUpdate(deviceId, PolicyConstants.REVISION_SITE_RULES, "siteRules", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2SiteRules(deviceId)] = rules
+                ?.takeIf { it.isNotEmpty() }
+                ?.mapKeys { PackageKeys.encode(it.key) }
+                ?.mapValues { it.value.toFirebaseMap() }
+        }
+    }
+
+    /** Strict focus lock; null clears it. */
+    fun updateStrictFocus(
+        deviceId: String,
+        strictFocus: ControlStrictFocus?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(deviceId, PolicyConstants.REVISION_STRICT_FOCUS, "strictFocus", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2StrictFocus(deviceId)] = strictFocus?.toFirebaseMap()
+        }
+    }
+
+    /** Guard hardening & productivity flags; null clears them. */
+    fun updateGuardFlags(
+        deviceId: String,
+        guardFlags: ControlGuardFlags?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (guardFlags != null && guardFlags.pomodoroMinutes !in 0..240) {
+            onError("Pomodoro minutes must be 0..240")
+            return
+        }
+        controlUpdate(deviceId, PolicyConstants.REVISION_GUARD_FLAGS, "guardFlags", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2GuardFlags(deviceId)] = guardFlags?.toFirebaseMap()
+        }
+    }
+
+    /** Grants same-day bonus minutes to an app (when [appKey] is non-null) or the whole device budget. */
+    fun grantBonus(
+        deviceId: String,
+        currentBonus: ControlBonusGrants?,
+        appKey: String?,
+        minutes: Int,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (minutes !in 1..1440) {
+            onError("Bonus minutes must be 1..1440")
+            return
+        }
+        val todayKey = LocalDate.now().toString()
+        val sameDay = currentBonus != null && (currentBonus.dayKey == null || currentBonus.dayKey == todayKey)
+        val baseDevice = if (sameDay) currentBonus?.deviceBonusMinutes ?: 0 else 0
+        val baseApps = if (sameDay) currentBonus?.appBonusMinutes.orEmpty().toMutableMap() else mutableMapOf()
+        val updated = if (appKey.isNullOrBlank()) {
+            ControlBonusGrants(
+                deviceBonusMinutes = (baseDevice + minutes).coerceAtMost(1440),
+                appBonusMinutes = baseApps.takeIf { it.isNotEmpty() },
+                dayKey = todayKey
+            )
+        } else {
+            baseApps[appKey] = ((baseApps[appKey] ?: 0) + minutes).coerceAtMost(1440)
+            ControlBonusGrants(
+                deviceBonusMinutes = baseDevice,
+                appBonusMinutes = baseApps,
+                dayKey = todayKey
+            )
+        }
+        controlUpdate(
+            deviceId,
+            PolicyConstants.REVISION_BONUS,
+            appKey ?: "device",
+            onSuccess,
+            onError
+        ) { updates ->
+            updates[FirebasePaths.deviceControlV2Bonus(deviceId)] = updated.toFirebaseMap()
+        }
+    }
+
+    /** Content filter categories (social, gambling, adult, gaming); null clears it. */
+    fun updateContentFilter(
+        deviceId: String,
+        filter: ControlContentFilter?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(deviceId, PolicyConstants.REVISION_CONTENT_FILTER, "contentFilter", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2ContentFilter(deviceId)] = filter?.toFirebaseMap()
         }
     }
 
@@ -391,6 +589,79 @@ class ParentRepository(
             .complete(onSuccess, onError, "Command failed")
     }
 
+    fun requestDiagnosticsLogs(
+        deviceId: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        sendCommand(
+            deviceId,
+            PolicyConstants.COMMAND_FETCH_LOGS,
+            packageName = null,
+            onSuccess = onSuccess,
+            onError = onError
+        )
+    }
+
+    fun captureSnapshot(
+        deviceId: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        sendCommand(
+            deviceId,
+            PolicyConstants.COMMAND_CAPTURE_SNAPSHOT,
+            packageName = null,
+            onSuccess = onSuccess,
+            onError = onError
+        )
+    }
+
+    fun clearSnapshot(
+        deviceId: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        requireUid(onError) ?: return
+        database.child(FirebasePaths.deviceDiagnosticsSnapshot(deviceId))
+            .removeValue()
+            .complete(onSuccess, onError, "Clear snapshot failed")
+    }
+
+    fun addCoOwner(
+        deviceId: String,
+        coOwnerUid: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        requireUid(onError) ?: return
+        val trimmed = coOwnerUid.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) {
+            onError("Enter a valid parent UID")
+            return
+        }
+        database.child(FirebasePaths.deviceCoOwners(deviceId)).child(trimmed)
+            .setValue(true)
+            .complete(onSuccess, onError, "Add co-parent failed")
+    }
+
+    fun removeCoOwner(
+        deviceId: String,
+        coOwnerUid: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        requireUid(onError) ?: return
+        val trimmed = coOwnerUid.trim()
+        if (trimmed.isEmpty()) {
+            onError("Invalid co-parent UID")
+            return
+        }
+        database.child(FirebasePaths.deviceCoOwners(deviceId)).child(trimmed)
+            .removeValue()
+            .complete(onSuccess, onError, "Remove co-parent failed")
+    }
+
     fun sendMessage(
         deviceId: String,
         text: String,
@@ -432,11 +703,12 @@ class ParentRepository(
             deviceId,
             PolicyConstants.COMMAND_UNPAIR,
             packageName = null,
-            onSuccess = {},
-            onError = {}
+            onSuccess = {
+                database.child(FirebasePaths.userDevice(uid, deviceId)).removeValue()
+                    .complete(onSuccess, onError, "Remove failed")
+            },
+            onError = onError
         )
-        database.child(FirebasePaths.userDevice(uid, deviceId)).removeValue()
-            .complete(onSuccess, onError, "Remove failed")
     }
 
     private fun controlUpdate(
@@ -448,17 +720,10 @@ class ParentRepository(
         mutate: (MutableMap<String, Any?>) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        enqueueControlWrite {
+        enqueueControlWrite(onError) {
             val revisionId = newRevisionId(deviceId)
             val updates = mutableMapOf<String, Any?>()
-            try {
-                mutate(updates)
-            } catch (e: Exception) {
-                onError(e.message ?: "Control update failed")
-                controlWriteInFlight = false
-                startNextControlWrite()
-                return@enqueueControlWrite
-            }
+            mutate(updates)
             val controlPath = FirebasePaths.deviceControlV2(deviceId)
             updates["$controlPath/schemaVersion"] = PolicyConstants.SYNC_PROTOCOL_VERSION
             updates["$controlPath/revisionId"] = revisionId
@@ -515,8 +780,8 @@ class ParentRepository(
         }
     }
 
-    private fun enqueueControlWrite(write: () -> Unit) {
-        controlWriteQueue.addLast(write)
+    private fun enqueueControlWrite(onError: (String) -> Unit, write: () -> Unit) {
+        controlWriteQueue.addLast(QueuedWrite(onError, write))
         startNextControlWrite()
     }
 
@@ -525,9 +790,10 @@ class ParentRepository(
         val next = controlWriteQueue.removeFirstOrNull() ?: return
         controlWriteInFlight = true
         try {
-            next()
+            next.run()
         } catch (e: Exception) {
             controlWriteInFlight = false
+            next.onError(e.message ?: "Control update failed")
             startNextControlWrite()
         }
     }
@@ -539,10 +805,17 @@ class ParentRepository(
     ) {
         addOnSuccessListener { onSuccess() }
             .addOnFailureListener { onError(it.message ?: fallbackMessage) }
-            .addOnCompleteListener {
+        if (!isPhoneConnected()) {
+            // Firebase's OnCompleteListener does not fire while offline; release the
+            // queue slot so subsequent offline writes are not stalled behind this one.
+            controlWriteInFlight = false
+            startNextControlWrite()
+        } else {
+            addOnCompleteListener {
                 controlWriteInFlight = false
                 startNextControlWrite()
             }
+        }
     }
 
     private fun com.google.android.gms.tasks.Task<Void>.complete(

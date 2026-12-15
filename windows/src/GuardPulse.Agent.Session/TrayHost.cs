@@ -25,6 +25,7 @@ public sealed class TrayHost : IDisposable
 
     private readonly NotifyIcon _icon;
     private readonly Func<bool> _isLockVisible;
+    private StatusMenuItem _statusItem = null!;
 
     public TrayHost(Action onStatus, Action onExit)
     {
@@ -60,6 +61,26 @@ public sealed class TrayHost : IDisposable
         }
     }
 
+    public void UpdateRemainingSummary(string? summary)
+    {
+        var trimmed = summary?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            _icon.Text = "Device Service";
+            _statusItem.Text = "Status";
+            return;
+        }
+
+        var tooltip = $"Device Service — {trimmed}";
+        if (tooltip.Length > 63)
+        {
+            tooltip = tooltip[..62] + "…";
+        }
+
+        _icon.Text = tooltip;
+        _statusItem.Text = $"Status · {trimmed}";
+    }
+
     private ContextMenuStrip BuildMenu(Action onStatus, Action onExit)
     {
         var menu = new ContextMenuStrip
@@ -83,7 +104,7 @@ public sealed class TrayHost : IDisposable
 
         menu.Items.Add(new ToolStripSeparator { BackColor = Separator, AutoSize = false, Height = 2 });
 
-        var status = new StatusMenuItem
+        _statusItem = new StatusMenuItem
         {
             Text = "Status",
             ForeColor = OnSurface,
@@ -91,8 +112,8 @@ public sealed class TrayHost : IDisposable
             AutoSize = false,
             Height = 34
         };
-        status.Click += (_, _) => onStatus();
-        menu.Items.Add(status);
+        _statusItem.Click += (_, _) => onStatus();
+        menu.Items.Add(_statusItem);
 
         menu.Items.Add(new ToolStripSeparator { BackColor = Separator, AutoSize = false, Height = 2 });
 
@@ -162,7 +183,13 @@ public sealed class TrayHost : IDisposable
 
             using var textBrush = new SolidBrush(OnSurface);
             using var font = new Font("Segoe UI", 9.5f);
-            g.DrawString("Status", font, textBrush, 12, 7);
+            var textRect = new RectangleF(12, 7, Math.Max(0, rect.Width - 40), rect.Height - 10);
+            using var format = new StringFormat
+            {
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
+            g.DrawString(string.IsNullOrEmpty(Text) ? "Status" : Text, font, textBrush, textRect, format);
             using var dot = new SolidBrush(Secondary);
             g.FillEllipse(dot, rect.Width - 22, rect.Height / 2 - 4, 8, 8);
         }

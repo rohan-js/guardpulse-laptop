@@ -40,16 +40,30 @@ data class ControlPin(
     val updatedAt: Long? = null
 )
 
-data class ControlSchedule(
-    val enabled: Boolean = false,
-    val startMinute: Int = 0,
-    val endMinute: Int = 0
+data class ControlTimeWindow(
+    val startMinute: Int,
+    val endMinute: Int
 ) {
     fun toFirebaseMap(): Map<String, Any?> = mapOf(
-        "enabled" to enabled,
         "startMinute" to startMinute,
         "endMinute" to endMinute
     )
+}
+
+data class ControlSchedule(
+    val enabled: Boolean = false,
+    val startMinute: Int = 0,
+    val endMinute: Int = 0,
+    val weeklyWindows: Map<String, List<ControlTimeWindow>>? = null
+) {
+    fun toFirebaseMap(): Map<String, Any?> = buildMap {
+        put("enabled", enabled)
+        put("startMinute", startMinute)
+        put("endMinute", endMinute)
+        weeklyWindows?.let { windows ->
+            put("weeklyWindows", windows.mapValues { (_, list) -> list.map { it.toFirebaseMap() } })
+        }
+    }
 }
 
 data class ControlBudget(
@@ -86,6 +100,94 @@ data class ControlCustomBlockedDomains(
     val domains: List<String>
 )
 
+data class ControlExemptAdmins(
+    val enabled: Boolean = false
+) {
+    fun toFirebaseMap(): Map<String, Any?> = mapOf(
+        "enabled" to enabled
+    )
+}
+
+data class ControlDisableTaskManager(
+    val enabled: Boolean = false
+) {
+    fun toFirebaseMap(): Map<String, Any?> = mapOf(
+        "enabled" to enabled
+    )
+}
+
+data class ControlAutoModeRule(
+    val modeId: String,
+    val days: List<String>,
+    val startMinute: Int,
+    val endMinute: Int
+) {
+    fun toFirebaseMap(): Map<String, Any?> = mapOf(
+        "modeId" to modeId,
+        "days" to days,
+        "startMinute" to startMinute,
+        "endMinute" to endMinute
+    )
+}
+
+data class ControlSiteRule(
+    val domain: String,
+    val blocked: Boolean = false,
+    val dailyLimitMinutes: Int? = null,
+    val startMinute: Int? = null,
+    val endMinute: Int? = null
+) {
+    fun toFirebaseMap(): Map<String, Any?> = buildMap {
+        put("domain", domain)
+        put("blocked", blocked)
+        dailyLimitMinutes?.let { put("dailyLimitMinutes", it) }
+        startMinute?.let { put("startMinute", it) }
+        endMinute?.let { put("endMinute", it) }
+    }
+}
+
+data class ControlStrictFocus(
+    val enabled: Boolean = false,
+    val until: Long = 0L,
+    val challengeRequired: Boolean = true
+) {
+    fun toFirebaseMap(): Map<String, Any?> = mapOf(
+        "enabled" to enabled,
+        "until" to until,
+        "challengeRequired" to challengeRequired
+    )
+}
+
+data class ControlGuardFlags(
+    val safeSearch: Boolean = false,
+    val blockPortableApps: Boolean = false,
+    val blockUsbExecution: Boolean = false,
+    val dnsProxy: Boolean = true,
+    val pomodoroMinutes: Int = 0
+) {
+    fun toFirebaseMap(): Map<String, Any?> = mapOf(
+        "safeSearch" to safeSearch,
+        "blockPortableApps" to blockPortableApps,
+        "blockUsbExecution" to blockUsbExecution,
+        "dnsProxy" to dnsProxy,
+        "pomodoroMinutes" to pomodoroMinutes
+    )
+}
+
+data class ControlBonusGrants(
+    val deviceBonusMinutes: Int = 0,
+    val appBonusMinutes: Map<String, Int>? = null,
+    val dayKey: String? = null
+) {
+    fun toFirebaseMap(): Map<String, Any?> = buildMap {
+        put("deviceBonusMinutes", deviceBonusMinutes)
+        appBonusMinutes?.let { map ->
+            put("appBonusMinutes", map.mapKeys { PackageKeys.encode(it.key) })
+        }
+        dayKey?.let { put("dayKey", it) }
+    }
+}
+
 data class ControlSnapshotV2(
     val revisionId: String,
     val updatedAt: Long? = null,
@@ -99,7 +201,14 @@ data class ControlSnapshotV2(
     val budget: ControlBudget? = null,
     val contentFilter: ControlContentFilter? = null,
     val allowlist: ControlAllowlist? = null,
-    val customBlockedDomains: ControlCustomBlockedDomains? = null
+    val customBlockedDomains: ControlCustomBlockedDomains? = null,
+    val exemptAdmins: ControlExemptAdmins? = null,
+    val disableTaskManager: ControlDisableTaskManager? = null,
+    val autoModes: List<ControlAutoModeRule>? = null,
+    val siteRules: Map<String, ControlSiteRule>? = null,
+    val strictFocus: ControlStrictFocus? = null,
+    val guardFlags: ControlGuardFlags? = null,
+    val bonus: ControlBonusGrants? = null
 ) {
     fun effectiveApps(): Map<String, ControlAppRule> {
         val selectedMode = activeMode?.let { modes[it.modeId] }
@@ -127,6 +236,19 @@ data class ControlSnapshotV2(
         contentFilter?.let { put("contentFilter", it.toFirebaseMap()) }
         allowlist?.let { put("allowlist", it.toFirebaseMap()) }
         customBlockedDomains?.let { put("customBlockedDomains", it.domains) }
+        exemptAdmins?.let { put("exemptAdmins", it.toFirebaseMap()) }
+        disableTaskManager?.let { put("disableTaskManager", it.toFirebaseMap()) }
+        autoModes?.let { put("autoModes", it.map { rule -> rule.toFirebaseMap() }) }
+        siteRules?.let { rules ->
+            put(
+                "siteRules",
+                rules.mapKeys { PackageKeys.encode(it.key) }
+                    .mapValues { it.value.toFirebaseMap() }
+            )
+        }
+        strictFocus?.let { put("strictFocus", it.toFirebaseMap()) }
+        guardFlags?.let { put("guardFlags", it.toFirebaseMap()) }
+        bonus?.let { put("bonus", it.toFirebaseMap()) }
     }
 }
 
@@ -172,6 +294,8 @@ data class SyncRuntimeState(
 enum class DeviceFreshness { LIVE, DELAYED, OFFLINE }
 
 object ControlProtocol {
+    private val saltShape = Regex("^[A-Za-z0-9_-]{22}$")
+    private val hashShape = Regex("^[A-Za-z0-9_-]{43}$")
     private val revisionKinds = setOf(
         PolicyConstants.REVISION_APP_POLICY,
         PolicyConstants.REVISION_MODE_CREATE,
@@ -186,8 +310,16 @@ object ControlProtocol {
         PolicyConstants.REVISION_BUDGET,
         PolicyConstants.REVISION_CONTENT_FILTER,
         PolicyConstants.REVISION_ALLOWLIST,
-        PolicyConstants.REVISION_CUSTOM_DOMAINS
+        PolicyConstants.REVISION_CUSTOM_DOMAINS,
+        PolicyConstants.REVISION_EXEMPT_ADMINS,
+        PolicyConstants.REVISION_DISABLE_TASK_MANAGER,
+        PolicyConstants.REVISION_AUTO_MODES,
+        PolicyConstants.REVISION_SITE_RULES,
+        PolicyConstants.REVISION_STRICT_FOCUS,
+        PolicyConstants.REVISION_GUARD_FLAGS,
+        PolicyConstants.REVISION_BONUS
     )
+    private val weekDayKeys = setOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
     fun parse(snapshot: DataSnapshot): Result<ControlSnapshotV2> = runCatching {
         require(snapshot.exists()) { "V2 control snapshot is missing" }
@@ -287,8 +419,9 @@ object ControlProtocol {
                     if (version != PinHasher.LEGACY_VERSION && version != PinHasher.CURRENT_VERSION) {
                         null
                     } else if (version == PinHasher.CURRENT_VERSION) {
-                        if (algorithm != PinHasher.CURRENT_ALGORITHM || iterations == null
-                            || iterations !in PinHasher.CURRENT_ITERATIONS..1_000_000) {
+                        if (!salt.matches(saltShape) || !hash.matches(hashShape)
+                            || algorithm != PinHasher.CURRENT_ALGORITHM || iterations == null
+                            || iterations !in PinHasher.MIN_V2_ITERATIONS..1_000_000) {
                             null
                         } else {
                             ControlPin(
@@ -319,7 +452,8 @@ object ControlProtocol {
                 val endMinute = scheduleSnapshot.child("endMinute").getValue(Long::class.java)
                 require(startMinute != null && endMinute != null) { "Schedule window is missing" }
                 require(startMinute in 0L..1439L && endMinute in 0L..1439L) { "Schedule window is out of range" }
-                ControlSchedule(enabled, startMinute.toInt(), endMinute.toInt())
+                val weeklyWindows = parseWeeklyWindows(scheduleSnapshot.child("weeklyWindows"))
+                ControlSchedule(enabled, startMinute.toInt(), endMinute.toInt(), weeklyWindows)
             }
         } catch (_: Exception) { null }
         val budget: ControlBudget? = try {
@@ -370,6 +504,27 @@ object ControlProtocol {
         } else {
             null
         }
+        val exemptAdmins: ControlExemptAdmins? = try {
+            if (!snapshot.child("exemptAdmins").exists()) null else {
+                ControlExemptAdmins(
+                    enabled = snapshot.child("exemptAdmins").child("enabled").getValue(Boolean::class.java)
+                        ?: error("ExemptAdmins enabled flag is missing")
+                )
+            }
+        } catch (_: Exception) { null }
+        val disableTaskManager: ControlDisableTaskManager? = try {
+            if (!snapshot.child("disableTaskManager").exists()) null else {
+                ControlDisableTaskManager(
+                    enabled = snapshot.child("disableTaskManager").child("enabled").getValue(Boolean::class.java)
+                        ?: error("DisableTaskManager enabled flag is missing")
+                )
+            }
+        } catch (_: Exception) { null }
+        val autoModes = parseAutoModes(snapshot.child("autoModes"))
+        val siteRules = parseSiteRules(snapshot.child("siteRules"))
+        val strictFocus = parseStrictFocus(snapshot.child("strictFocus"))
+        val guardFlags = parseGuardFlags(snapshot.child("guardFlags"))
+        val bonus = parseBonus(snapshot.child("bonus"))
         ControlSnapshotV2(
             revisionId = revisionId,
             updatedAt = snapshot.child("updatedAt").getValue(Long::class.java),
@@ -383,7 +538,14 @@ object ControlProtocol {
             budget = budget,
             contentFilter = contentFilter,
             allowlist = allowlist,
-            customBlockedDomains = customBlockedDomains
+            customBlockedDomains = customBlockedDomains,
+            exemptAdmins = exemptAdmins,
+            disableTaskManager = disableTaskManager,
+            autoModes = autoModes,
+            siteRules = siteRules,
+            strictFocus = strictFocus,
+            guardFlags = guardFlags,
+            bonus = bonus
         )
     }
 
@@ -417,6 +579,8 @@ object ControlProtocol {
         for (appSnapshot in snapshot.children) {
             try {
                 val encodedKey = appSnapshot.key ?: continue
+                val packageKey = appSnapshot.child("packageKey").getValue(String::class.java)
+                if (packageKey != null && packageKey != encodedKey) continue
                 val packageName = appSnapshot.child("packageName").getValue(String::class.java) ?: continue
                 if (PackageKeys.encode(packageName) != encodedKey) continue
                 val manualBlocked = appSnapshot.child("manualBlocked").getValue(Boolean::class.java) ?: continue
@@ -442,6 +606,124 @@ object ControlProtocol {
             } catch (_: Exception) { continue }
         }
         return result
+    }
+
+    private fun parseWeeklyWindows(snapshot: DataSnapshot): Map<String, List<ControlTimeWindow>>? {
+        if (!snapshot.exists()) return null
+        val result = linkedMapOf<String, List<ControlTimeWindow>>()
+        for (daySnapshot in snapshot.children) {
+            val dayKey = daySnapshot.key?.trim()?.lowercase() ?: continue
+            if (dayKey !in weekDayKeys) continue
+            val windows = daySnapshot.children
+                .sortedBy { it.key?.toIntOrNull() ?: Int.MAX_VALUE }
+                .mapNotNull { item ->
+                    val start = item.child("startMinute").getValue(Long::class.java) ?: return@mapNotNull null
+                    val end = item.child("endMinute").getValue(Long::class.java) ?: return@mapNotNull null
+                    require(start in 0L..1439L && end in 0L..1439L) { "Schedule window is out of range" }
+                    ControlTimeWindow(start.toInt(), end.toInt())
+                }
+            if (windows.isNotEmpty()) {
+                result[dayKey] = windows
+            }
+        }
+        return result.ifEmpty { null }
+    }
+
+    private fun parseAutoModes(snapshot: DataSnapshot): List<ControlAutoModeRule>? {
+        if (!snapshot.exists()) return null
+        val result = snapshot.children
+            .sortedBy { it.key?.toIntOrNull() ?: Int.MAX_VALUE }
+            .mapNotNull { item ->
+                try {
+                    val modeId = item.child("modeId").getValue(String::class.java)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    val days = item.child("days").children
+                        .sortedBy { it.key?.toIntOrNull() ?: Int.MAX_VALUE }
+                        .mapNotNull { it.getValue(String::class.java)?.trim()?.lowercase()?.takeIf { d -> d.isNotEmpty() } }
+                    if (days.isEmpty()) return@mapNotNull null
+                    val start = item.child("startMinute").getValue(Long::class.java) ?: return@mapNotNull null
+                    val end = item.child("endMinute").getValue(Long::class.java) ?: return@mapNotNull null
+                    if (start !in 0L..1439L || end !in 0L..1439L) return@mapNotNull null
+                    ControlAutoModeRule(modeId, days, start.toInt(), end.toInt())
+                } catch (_: Exception) { null }
+            }
+        return result.ifEmpty { null }
+    }
+
+    private fun parseSiteRules(snapshot: DataSnapshot): Map<String, ControlSiteRule>? {
+        if (!snapshot.exists()) return null
+        val result = linkedMapOf<String, ControlSiteRule>()
+        for (item in snapshot.children) {
+            try {
+                val rawDomain = item.child("domain").getValue(String::class.java) ?: continue
+                val domain = normalizeCustomDomainWithPath(rawDomain) ?: continue
+                val blocked = item.child("blocked").getValue(Boolean::class.java) ?: false
+                val dailyLimit = item.child("dailyLimitMinutes").getValue(Long::class.java)
+                    ?.takeIf { it in 1L..1440L }
+                    ?.toInt()
+                val rawStart = item.child("startMinute").getValue(Long::class.java)
+                val rawEnd = item.child("endMinute").getValue(Long::class.java)
+                val validWindow = rawStart != null && rawEnd != null && rawStart in 0L..1439L && rawEnd in 0L..1439L
+                result[domain] = ControlSiteRule(
+                    domain = domain,
+                    blocked = blocked,
+                    dailyLimitMinutes = dailyLimit,
+                    startMinute = if (validWindow) rawStart!!.toInt() else null,
+                    endMinute = if (validWindow) rawEnd!!.toInt() else null
+                )
+            } catch (_: Exception) { continue }
+        }
+        return result.ifEmpty { null }
+    }
+
+    private fun parseStrictFocus(snapshot: DataSnapshot): ControlStrictFocus? {
+        if (!snapshot.exists()) return null
+        return try {
+            val enabled = snapshot.child("enabled").getValue(Boolean::class.java) ?: false
+            val until = snapshot.child("until").getValue(Long::class.java) ?: 0L
+            val challengeRequired = snapshot.child("challengeRequired").getValue(Boolean::class.java) ?: true
+            ControlStrictFocus(enabled, until, challengeRequired)
+        } catch (_: Exception) { null }
+    }
+
+    private fun parseGuardFlags(snapshot: DataSnapshot): ControlGuardFlags? {
+        if (!snapshot.exists()) return null
+        return try {
+            val safeSearch = snapshot.child("safeSearch").getValue(Boolean::class.java) ?: false
+            val blockPortableApps = snapshot.child("blockPortableApps").getValue(Boolean::class.java) ?: false
+            val blockUsbExecution = snapshot.child("blockUsbExecution").getValue(Boolean::class.java) ?: false
+            val dnsProxy = snapshot.child("dnsProxy").getValue(Boolean::class.java) ?: true
+            val rawPomodoro = snapshot.child("pomodoroMinutes").getValue(Long::class.java) ?: 0L
+            val pomodoroMinutes = if (rawPomodoro in 0L..1440L) {
+                rawPomodoro.toInt()
+            } else 0
+            ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes)
+        } catch (_: Exception) { null }
+    }
+
+    private fun parseBonus(snapshot: DataSnapshot): ControlBonusGrants? {
+        if (!snapshot.exists()) return null
+        return try {
+            val rawDevice = snapshot.child("deviceBonusMinutes").getValue(Long::class.java) ?: 0L
+            val deviceBonusMinutes = if (rawDevice in 0L..1440L) {
+                rawDevice.toInt()
+            } else 0
+            val appsNode = snapshot.child("appBonusMinutes")
+            val appBonusMinutes = if (appsNode.exists()) {
+                buildMap<String, Int> {
+                    for (child in appsNode.children) {
+                        val key = child.key ?: continue
+                        val mins = child.getValue(Long::class.java)
+                            ?.takeIf { it in 0L..1440L }
+                            ?.toInt() ?: continue
+                        val pkg = try { PackageKeys.decode(key) } catch (_: Exception) { key }
+                        put(pkg, mins)
+                    }
+                }.ifEmpty { null }
+            } else null
+            val dayKey = snapshot.child("dayKey").getValue(String::class.java)
+            ControlBonusGrants(deviceBonusMinutes, appBonusMinutes, dayKey)
+        } catch (_: Exception) { null }
     }
 }
 
@@ -500,6 +782,7 @@ private fun ControlAppRule.toFirebaseMap(packageKey: String): Map<String, Any?> 
     "packageName" to packageName,
     "manualBlocked" to manualBlocked,
     "dailyLimitMinutes" to dailyLimitMinutes,
+    "sessionLimitMinutes" to sessionLimitMinutes,
     "updatedAt" to updatedAt
 )
 

@@ -56,6 +56,8 @@ internal sealed class PolicyCache
 
     public bool SafeMode { get; private init; }
 
+    public bool ExemptAdmins { get; init; }
+
     public bool DeviceLocked { get; private init; }
 
     public bool AllowlistEnabled { get; private init; }
@@ -131,6 +133,7 @@ internal sealed class PolicyCache
                 ? writtenAt.GetInt64()
                 : 0,
             SafeMode = root.TryGetProperty("safeMode", out var safeMode) && safeMode.GetBoolean(),
+            ExemptAdmins = root.TryGetProperty("exemptAdmins", out var exemptAdmins) && exemptAdmins.GetBoolean(),
             DeviceLocked = root.TryGetProperty("deviceLocked", out var deviceLocked) && deviceLocked.GetBoolean(),
             AllowlistEnabled = root.TryGetProperty("allowlistEnabled", out var allowlistEnabled) && allowlistEnabled.GetBoolean(),
         };
@@ -185,8 +188,13 @@ internal sealed class PolicyCache
     }
 
     /// <summary>The lock reason for the app, or null when it must stay usable.</summary>
-    public string? BlockedReasonFor(string appKey)
+    public string? BlockedReasonFor(string appKey, bool isAdminSession = false)
     {
+        if (ExemptAdmins && isAdminSession)
+        {
+            return null;
+        }
+
         if (SafeMode)
         {
             return null; // Safe Mode suspends all locking, offline included

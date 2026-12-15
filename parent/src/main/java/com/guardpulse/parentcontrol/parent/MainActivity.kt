@@ -31,6 +31,12 @@ import com.guardpulse.parentcontrol.parent.notifyOffline
 import com.guardpulse.parentcontrol.parent.notifyTamper
 import com.guardpulse.parentcontrol.parent.notifyUnlockRequest
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
+import com.guardpulse.parentcontrol.shared.ControlContentFilter
+import com.guardpulse.parentcontrol.shared.ControlGuardFlags
+import com.guardpulse.parentcontrol.shared.ControlSchedule
+import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.PolicyConstants
 import kotlinx.coroutines.flow.debounce
 import com.google.firebase.database.FirebaseDatabase
@@ -145,7 +151,23 @@ class MainActivity : ComponentActivity() {
                             },
                             onReconnect = syncViewModel::reconnect,
                             onRepairControl = syncViewModel::repairControlV2,
-                            onScanQr = ::openExternalQrScanner
+                            onScanQr = ::openExternalQrScanner,
+                            onClearMessage = syncViewModel::clearMessage,
+                            onUpdateSchedule = syncViewModel::updateSchedule,
+                            onUpdateContentFilter = syncViewModel::updateContentFilter,
+                            onAddCoOwner = syncViewModel::addCoOwner,
+                            onRemoveCoOwner = syncViewModel::removeCoOwner,
+                            onFetchDiagnosticsLogs = syncViewModel::fetchDiagnosticsLogs,
+                            onUpdateExemptAdmins = syncViewModel::updateExemptAdmins,
+                            onUpdateDisableTaskManager = syncViewModel::updateDisableTaskManager,
+                            onUpdateAutoModes = syncViewModel::updateAutoModes,
+                            onUpdateSiteRules = syncViewModel::updateSiteRules,
+                            onUpdateStrictFocus = syncViewModel::updateStrictFocus,
+                            onUpdateGuardFlags = syncViewModel::updateGuardFlags,
+                            onGrantBonus = syncViewModel::grantBonus,
+                            onCaptureSnapshot = syncViewModel::captureSnapshot,
+                            onClearSnapshot = syncViewModel::clearSnapshot,
+                            onToggleMonitorService = syncViewModel::toggleMonitorService
                         )
                     }
                 }
@@ -228,7 +250,23 @@ private fun ParentDashboard(
     onResetToday: (String) -> Unit,
     onReconnect: () -> Unit,
     onRepairControl: () -> Unit,
-    onScanQr: () -> Unit
+    onScanQr: () -> Unit,
+    onClearMessage: () -> Unit,
+    onUpdateSchedule: (ControlSchedule?) -> Unit,
+    onUpdateContentFilter: (ControlContentFilter?) -> Unit,
+    onAddCoOwner: (String) -> Unit,
+    onRemoveCoOwner: (String) -> Unit,
+    onFetchDiagnosticsLogs: () -> Unit,
+    onUpdateExemptAdmins: (Boolean) -> Unit,
+    onUpdateDisableTaskManager: (Boolean) -> Unit,
+    onUpdateAutoModes: (List<ControlAutoModeRule>?) -> Unit,
+    onUpdateSiteRules: (Map<String, ControlSiteRule>?) -> Unit,
+    onUpdateStrictFocus: (ControlStrictFocus?) -> Unit,
+    onUpdateGuardFlags: (ControlGuardFlags?) -> Unit,
+    onGrantBonus: (String?, Int) -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onClearSnapshot: () -> Unit,
+    onToggleMonitorService: (Boolean) -> Unit
 ) {
     var tab by remember { mutableIntStateOf(0) }
     var confirmAction by remember { mutableStateOf<ConfirmAction?>(null) }
@@ -278,6 +316,7 @@ private fun ParentDashboard(
     LaunchedEffect(message) {
         if (!message.isNullOrBlank()) {
             snackbarHostState.showSnackbar(message)
+            onClearMessage()
         }
     }
     Scaffold(
@@ -327,7 +366,8 @@ private fun ParentDashboard(
                     syncState.activityHistory,
                     syncState.serverNow,
                     syncState.tamperEvents,
-                    browser = syncState.browser
+                    browser = syncState.browser,
+                    dnsQueries = syncState.dnsQueries
                 )
                 2 -> AppsTab(
                     selectedDevice,
@@ -349,7 +389,8 @@ private fun ParentDashboard(
                             "Reset today",
                             false
                         ) { onResetToday(packageName) }
-                    }
+                    },
+                    onGrantBonus = { packageName, minutes -> onGrantBonus(packageName, minutes) }
                 )
                 3 -> SecurityTab(
                     selectedDeviceId,
@@ -389,7 +430,22 @@ private fun ParentDashboard(
                     confirm,
                     onOpenTvSetup,
                     onReconnect,
-                    onRepairControl
+                    onRepairControl,
+                    onUpdateSchedule,
+                    onUpdateContentFilter,
+                    onAddCoOwner,
+                    onRemoveCoOwner,
+                    onFetchDiagnosticsLogs,
+                    onUpdateExemptAdmins,
+                    onUpdateDisableTaskManager,
+                    onUpdateAutoModes,
+                    onUpdateSiteRules,
+                    onUpdateStrictFocus,
+                    onUpdateGuardFlags,
+                    onGrantBonus,
+                    onCaptureSnapshot,
+                    onClearSnapshot,
+                    onToggleMonitorService
                 )
                 4 -> EventsTab(tamperEvents)
             }

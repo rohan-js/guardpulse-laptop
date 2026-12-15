@@ -10,20 +10,20 @@ import com.guardpulse.parentcontrol.shared.PolicyConstants
 class ParentRetentionCleaner(private val database: DatabaseReference) {
     private val cleanedDevices = mutableSetOf<String>()
 
-    fun cleanup(deviceId: String, now: Long = System.currentTimeMillis()) {
+    fun cleanup(deviceId: String, nowMs: Long) {
         if (!cleanedDevices.add(deviceId)) return
         cleanupTerminal(
             FirebasePaths.deviceCommands(deviceId),
-            now - TERMINAL_RETENTION_MS,
+            nowMs - TERMINAL_RETENTION_MS,
             setOf(PolicyConstants.COMMAND_DONE, PolicyConstants.COMMAND_FAILED, PolicyConstants.COMMAND_EXPIRED)
         )
         cleanupTerminal(
             FirebasePaths.deviceUnlockRequests(deviceId),
-            now - TERMINAL_RETENTION_MS,
+            nowMs - TERMINAL_RETENTION_MS,
             setOf(PolicyConstants.UNLOCK_APPROVED, PolicyConstants.UNLOCK_DENIED, PolicyConstants.UNLOCK_EXPIRED)
         )
-        cleanupMessages(deviceId, now)
-        cleanupTamperEvents(deviceId, now)
+        cleanupMessages(deviceId, nowMs)
+        cleanupTamperEvents(deviceId, nowMs)
     }
 
     private fun cleanupTerminal(path: String, cutoff: Long, terminalStatuses: Set<String>) {
@@ -65,23 +65,17 @@ class ParentRetentionCleaner(private val database: DatabaseReference) {
             })
     }
 
-    private fun cleanupTamperEvents(deviceId: String, now: Long) {
+    private fun cleanupTamperEvents(deviceId: String, nowMs: Long) {
         val path = FirebasePaths.deviceTamperEvents(deviceId)
         database.child(path)
             .orderByChild("createdAt")
-            .limitToLast(TAMPER_QUERY_LIMIT)
+            .endAt((nowMs - TAMPER_RETENTION_MS).toDouble())
+            .limitToFirst(CLEANUP_BATCH_SIZE)
             .addListenerForSingleValueEvent(object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
-                    val newestFirst = snapshot.children
-                        .sortedByDescending { it.child("createdAt").getValue(Long::class.java) ?: 0L }
-                    val updates = newestFirst.mapIndexedNotNull { index, child ->
-                        val key = child.key ?: return@mapIndexedNotNull null
-                        val createdAt = child.child("createdAt").getValue(Long::class.java) ?: 0L
-                        if (index < MAX_TAMPER_EVENTS && createdAt >= now - TAMPER_RETENTION_MS) {
-                            null
-                        } else {
-                            "$path/$key" to null
-                        }
+                    val updates = snapshot.children.mapNotNull { child ->
+                        val key = child.key ?: return@mapNotNull null
+                        "$path/$key" to null
                     }.toMap()
                     if (updates.isNotEmpty()) database.updateChildren(updates)
                 }
@@ -94,8 +88,6 @@ class ParentRetentionCleaner(private val database: DatabaseReference) {
         const val TERMINAL_RETENTION_MS = 7L * 24 * 60 * 60_000
         const val MESSAGE_RETENTION_MS = 7L * 24 * 60 * 60_000
         const val TAMPER_RETENTION_MS = 30L * 24 * 60 * 60_000
-        const val MAX_TAMPER_EVENTS = 200
-        const val TAMPER_QUERY_LIMIT = 250
         const val CLEANUP_BATCH_SIZE = 100
     }
 }

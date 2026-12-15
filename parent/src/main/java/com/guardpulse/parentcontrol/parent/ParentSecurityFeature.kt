@@ -11,6 +11,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +62,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +84,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -82,7 +95,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
+import com.guardpulse.parentcontrol.shared.ControlContentFilter
+import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlProtocol
+import com.guardpulse.parentcontrol.shared.ControlSchedule
+import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.ControlStrictFocus
+import com.guardpulse.parentcontrol.shared.ControlTimeWindow
 import com.guardpulse.parentcontrol.shared.DeviceFreshness
 import com.guardpulse.parentcontrol.shared.PinHasher
 import com.journeyapps.barcodescanner.ScanContract
@@ -120,7 +140,7 @@ private fun CustomBlockedSitesCard(
     onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit
 ) {
     val customControlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
-    val currentCustom = syncState.confirmedControl?.customBlockedDomains ?: syncState.desiredControl?.customBlockedDomains
+    val currentCustom = syncState.desiredControl?.customBlockedDomains ?: syncState.confirmedControl?.customBlockedDomains
     val blockedDomains = currentCustom?.domains ?: emptyList()
     // Registry = every site ever added (blocked or not); display the union so old
     // blocklists show up even before the registry node exists.
@@ -209,6 +229,378 @@ private fun CustomBlockedSitesCard(
 
 internal fun pinValidationMessage(pin: String): String? =
     if (pin.matches(Regex("\\d{6}"))) null else "PIN must be 6 digits"
+
+internal fun formatMinuteOfDay(minute: Int): String {
+    val clamped = minute.coerceIn(0, 1439)
+    return String.format(Locale.US, "%02d:%02d", clamped / 60, clamped % 60)
+}
+
+internal fun parseHourMinute(input: String): Int? {
+    val parts = input.trim().split(":")
+    if (parts.size != 2) return null
+    val hour = parts[0].toIntOrNull() ?: return null
+    val min = parts[1].toIntOrNull() ?: return null
+    if (hour !in 0..23 || min !in 0..59) return null
+    return hour * 60 + min
+}
+
+private val WEEK_DAYS = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AllowedHoursCard(
+    syncState: ParentSyncUiState,
+    onUpdateSchedule: (ControlSchedule?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val current = syncState.confirmedControl?.schedule ?: syncState.desiredControl?.schedule
+    var enabled by remember(current) { mutableStateOf(current?.enabled ?: false) }
+    var startText by remember(current) { mutableStateOf(current?.let { formatMinuteOfDay(it.startMinute) } ?: "07:00") }
+    var endText by remember(current) { mutableStateOf(current?.let { formatMinuteOfDay(it.endMinute) } ?: "21:00") }
+    var weeklyWindows by remember(current) { mutableStateOf(current?.weeklyWindows ?: emptyMap()) }
+    var selectedDay by remember { mutableStateOf("mon") }
+    var winStartText by remember { mutableStateOf("15:00") }
+    var winEndText by remember { mutableStateOf("18:00") }
+    val startMin = parseHourMinute(startText)
+    val endMin = parseHourMinute(endText)
+    val winStartMin = parseHourMinute(winStartText)
+    val winEndMin = parseHourMinute(winEndText)
+    val valid = startMin != null && endMin != null
+    GuardCard {
+        Text("Allowed Hours (Schedule)", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            "Restrict device access outside the allowed window (24-hour HH:MM) or per-day windows.",
+            color = TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        Text(
+            if (current != null && current.enabled) {
+                "Current: ${formatMinuteOfDay(current.startMinute)} – ${formatMinuteOfDay(current.endMinute)}"
+            } else if (current != null) {
+                "Current: Disabled (${formatMinuteOfDay(current.startMinute)} – ${formatMinuteOfDay(current.endMinute)})"
+            } else {
+                "Current: No schedule"
+            },
+            color = TextMuted,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(top = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Enabled", color = GuardNavy, fontWeight = FontWeight.Bold)
+            Switch(
+                checked = enabled,
+                onCheckedChange = { enabled = it },
+                enabled = controlsEnabled
+            )
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedTextField(
+                value = startText,
+                onValueChange = { startText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                label = { Text("Start (HH:MM)") },
+                placeholder = { Text("07:00") },
+                enabled = controlsEnabled,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = endText,
+                onValueChange = { endText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                label = { Text("End (HH:MM)") },
+                placeholder = { Text("21:00") },
+                enabled = controlsEnabled,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (!valid) {
+            Text("Enter valid 24-hour times in HH:MM format (00:00 – 23:59).", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp))
+        }
+        Text("Weekly Multi-Window Overrides", color = GuardNavy, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            WEEK_DAYS.forEach { day ->
+                val count = weeklyWindows[day]?.size ?: 0
+                FilterChip(
+                    selected = selectedDay == day,
+                    onClick = { selectedDay = day },
+                    label = { Text(if (count > 0) "${day.uppercase()} ($count)" else day.uppercase()) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ActionBlue,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = winStartText,
+                onValueChange = { winStartText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                label = { Text("Win Start") },
+                enabled = controlsEnabled,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = winEndText,
+                onValueChange = { winEndText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                label = { Text("Win End") },
+                enabled = controlsEnabled,
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                enabled = controlsEnabled && winStartMin != null && winEndMin != null,
+                onClick = {
+                    if (winStartMin != null && winEndMin != null) {
+                        val updated = weeklyWindows.toMutableMap()
+                        val list = (updated[selectedDay] ?: emptyList()) + ControlTimeWindow(winStartMin, winEndMin)
+                        updated[selectedDay] = list
+                        weeklyWindows = updated
+                    }
+                }
+            ) { Text("+ Add") }
+        }
+        val dayWindows = weeklyWindows[selectedDay].orEmpty()
+        dayWindows.forEachIndexed { idx, w ->
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${selectedDay.uppercase()}: ${formatMinuteOfDay(w.startMinute)} – ${formatMinuteOfDay(w.endMinute)}",
+                    color = GuardNavy,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                TextButton(
+                    enabled = controlsEnabled,
+                    onClick = {
+                        val updated = weeklyWindows.toMutableMap()
+                        val remaining = dayWindows.toMutableList().apply { removeAt(idx) }
+                        if (remaining.isEmpty()) updated.remove(selectedDay) else updated[selectedDay] = remaining
+                        weeklyWindows = updated
+                    }
+                ) { Text("Remove", color = AlertRed) }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    if (startMin != null && endMin != null) {
+                        onUpdateSchedule(
+                            ControlSchedule(
+                                enabled = enabled,
+                                startMinute = startMin,
+                                endMinute = endMin,
+                                weeklyWindows = weeklyWindows.takeIf { it.isNotEmpty() }
+                            )
+                        )
+                    }
+                },
+                enabled = controlsEnabled && valid,
+                colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.weight(1f).height(52.dp)
+            ) {
+                Text("Save")
+            }
+            OutlinedButton(
+                onClick = {
+                    weeklyWindows = emptyMap()
+                    onUpdateSchedule(null)
+                },
+                enabled = controlsEnabled,
+                modifier = Modifier.weight(1f).height(52.dp)
+            ) {
+                Text("Clear")
+            }
+        }
+        if (!controlsEnabled) {
+            Text("Synchronized control unavailable - changes are disabled.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ContentFilterCard(
+    syncState: ParentSyncUiState,
+    onUpdateContentFilter: (ControlContentFilter?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val current = syncState.confirmedControl?.contentFilter
+        ?: syncState.desiredControl?.contentFilter
+        ?: ControlContentFilter()
+    GuardCard {
+        Text("Content Filter Categories", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            "Block entire website categories on the laptop.",
+            color = TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        val categories = listOf(
+            Triple("Social", current.social) { checked: Boolean -> current.copy(social = checked) },
+            Triple("Gambling", current.gambling) { checked: Boolean -> current.copy(gambling = checked) },
+            Triple("Adult", current.adult) { checked: Boolean -> current.copy(adult = checked) },
+            Triple("Gaming", current.gaming) { checked: Boolean -> current.copy(gaming = checked) }
+        )
+        categories.forEach { (label, checked, updater) ->
+            Row(
+                Modifier.fillMaxWidth().padding(top = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(label, color = GuardNavy, fontWeight = FontWeight.Medium)
+                Switch(
+                    checked = checked,
+                    onCheckedChange = { onUpdateContentFilter(updater(it)) },
+                    enabled = controlsEnabled
+                )
+            }
+        }
+        if (!controlsEnabled) {
+            Text("Synchronized control unavailable - changes are disabled.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
+        }
+    }
+}
+
+@Composable
+private fun CoParentAccessCard(
+    coOwners: List<String>,
+    onAddCoOwner: (String) -> Unit,
+    onRemoveCoOwner: (String) -> Unit,
+    onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit
+) {
+    var uidInput by remember { mutableStateOf("") }
+    GuardCard {
+        Text("Co-Parent Access", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            "Grant another parent account access to view and manage this laptop by entering their Firebase UID.",
+            color = TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        if (coOwners.isEmpty()) {
+            Text("No co-parents added.", color = TextMuted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+        } else {
+            coOwners.forEach { uid ->
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        uid,
+                        color = GuardNavy,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = {
+                            onConfirmAction(
+                                "Remove co-parent?",
+                                "Revoke access for $uid?",
+                                "Remove",
+                                false
+                            ) { onRemoveCoOwner(uid) }
+                        }
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Remove $uid", tint = AlertRed, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = uidInput,
+                onValueChange = { uidInput = it.take(128) },
+                label = { Text("Co-Parent UID") },
+                placeholder = { Text("Firebase user UID") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    val trimmed = uidInput.trim()
+                    if (trimmed.isNotEmpty()) {
+                        uidInput = ""
+                        onAddCoOwner(trimmed)
+                    }
+                },
+                enabled = uidInput.trim().isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
+                modifier = Modifier.height(58.dp)
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = null)
+                Spacer(Modifier.width(4.dp))
+                Text("Add")
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteDiagnosticsCard(
+    logs: String?,
+    updatedAt: Long?,
+    onFetchDiagnosticsLogs: () -> Unit
+) {
+    GuardCard {
+        Text("Remote Diagnostics", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            "Request recent service logs from the laptop to troubleshoot sync or enforcement issues.",
+            color = TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        updatedAt?.let {
+            Text(
+                "Updated: ${formatTimestamp(it)}",
+                color = TextMuted,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        Button(
+            onClick = onFetchDiagnosticsLogs,
+            colors = ButtonDefaults.buttonColors(containerColor = ActionBlue),
+            shape = RoundedCornerShape(50),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)
+        ) {
+            Icon(Icons.Outlined.Refresh, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Fetch Logs")
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp)
+                .heightIn(min = 120.dp, max = 260.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(SurfaceLight)
+                .border(1.dp, OutlineSoft, RoundedCornerShape(10.dp))
+                .padding(10.dp)
+                .verticalScroll(rememberScrollState())
+                .horizontalScroll(rememberScrollState())
+        ) {
+            Text(
+                text = logs?.takeIf { it.isNotBlank() } ?: "No logs fetched yet. Tap Fetch Logs to request the latest service logs.",
+                color = GuardNavy,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
 
 internal fun safeModeValidationMessage(durationMinutes: Int): String? =
     if (durationMinutes in 1..1440) null
@@ -391,7 +783,22 @@ internal fun SecurityTab(
     onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit,
     onOpenTvSetup: () -> Unit,
     onReconnect: () -> Unit,
-    onRepairControl: () -> Unit
+    onRepairControl: () -> Unit,
+    onUpdateSchedule: (ControlSchedule?) -> Unit = {},
+    onUpdateContentFilter: (ControlContentFilter?) -> Unit = {},
+    onAddCoOwner: (String) -> Unit = {},
+    onRemoveCoOwner: (String) -> Unit = {},
+    onFetchDiagnosticsLogs: () -> Unit = {},
+    onUpdateExemptAdmins: (Boolean) -> Unit = {},
+    onUpdateDisableTaskManager: (Boolean) -> Unit = {},
+    onUpdateAutoModes: (List<ControlAutoModeRule>?) -> Unit = {},
+    onUpdateSiteRules: (Map<String, ControlSiteRule>?) -> Unit = {},
+    onUpdateStrictFocus: (ControlStrictFocus?) -> Unit = {},
+    onUpdateGuardFlags: (ControlGuardFlags?) -> Unit = {},
+    onGrantBonus: (String?, Int) -> Unit = { _, _ -> },
+    onCaptureSnapshot: () -> Unit = {},
+    onClearSnapshot: () -> Unit = {},
+    onToggleMonitorService: (Boolean) -> Unit = {}
 ) {
     var pin by remember { mutableStateOf("") }
     var newModeName by remember { mutableStateOf("") }
@@ -399,7 +806,8 @@ internal fun SecurityTab(
         mutableStateOf(modes.firstOrNull { it.modeId == activeMode.modeId }?.modeId)
     }
     var safeModeCustomMinutes by remember { mutableStateOf("") }
-    val safeModeActive = safeMode.isActive(syncState.serverNow)
+    val tickingNow = rememberServerTickingNow(syncState.serverNow)
+    val safeModeActive = safeMode.isActive(tickingNow)
     val safeModeUntil = safeMode.until
     LazyColumn(verticalArrangement = Arrangement.spacedBy(18.dp), contentPadding = PaddingValues(18.dp)) {
         item {
@@ -618,6 +1026,31 @@ internal fun SecurityTab(
                         Text("Clear")
                     }
                 }
+                val currentBonus = syncState.confirmedControl?.bonus ?: syncState.desiredControl?.bonus
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if ((currentBonus?.deviceBonusMinutes ?: 0) > 0) {
+                            "Bonus today: +${currentBonus?.deviceBonusMinutes}m"
+                        } else {
+                            "Bonus budget:"
+                        },
+                        color = TextMuted,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        enabled = budgetControlsEnabled,
+                        onClick = { onGrantBonus(null, 15) }
+                    ) { Text("+15m") }
+                    OutlinedButton(
+                        enabled = budgetControlsEnabled,
+                        onClick = { onGrantBonus(null, 30) }
+                    ) { Text("+30m") }
+                }
                 if (!budgetControlsEnabled) {
                     Text("Synchronized control unavailable - changes are disabled.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
                 }
@@ -625,6 +1058,39 @@ internal fun SecurityTab(
         }
         item {
             CustomBlockedSitesCard(syncState, onUpdateCustomBlockedDomains, onConfirmAction)
+        }
+        item {
+            AllowedHoursCard(syncState, onUpdateSchedule)
+        }
+        item {
+            AutoModesCard(syncState, modes, onUpdateAutoModes)
+        }
+        item {
+            SiteRulesCard(syncState, onUpdateSiteRules)
+        }
+        item {
+            GuardFlagsCard(syncState, onUpdateGuardFlags)
+        }
+        item {
+            StrictFocusCard(syncState, tickingNow, onConfirmAction, onUpdateStrictFocus)
+        }
+        item {
+            HardeningScorecardCard(syncState.hardening)
+        }
+        item {
+            ScreenSnapshotCard(syncState.snapshot, onCaptureSnapshot, onClearSnapshot)
+        }
+        item {
+            BackgroundMonitorCard(syncState.monitorServiceRunning, onToggleMonitorService)
+        }
+        item {
+            ContentFilterCard(syncState, onUpdateContentFilter)
+        }
+        item {
+            CoParentAccessCard(syncState.coOwners, onAddCoOwner, onRemoveCoOwner, onConfirmAction)
+        }
+        item {
+            RemoteDiagnosticsCard(syncState.diagnosticsLogs, syncState.diagnosticsUpdatedAt, onFetchDiagnosticsLogs)
         }
         item {
             val allowlistControlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
@@ -663,6 +1129,59 @@ internal fun SecurityTab(
                     )
                 }
                 if (!allowlistControlsEnabled) {
+                    Text("Synchronized control unavailable - changes are disabled.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+        }
+        item {
+            val systemControlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+            val currentExemptAdmins = syncState.confirmedControl?.exemptAdmins ?: syncState.desiredControl?.exemptAdmins
+            val exemptAdminsEnabled = currentExemptAdmins?.enabled ?: false
+            val currentDisableTaskManager = syncState.confirmedControl?.disableTaskManager ?: syncState.desiredControl?.disableTaskManager
+            val disableTaskManagerEnabled = currentDisableTaskManager?.enabled ?: false
+            GuardCard {
+                Text("Windows Account Policies", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Exempt Admin Accounts", color = GuardNavy, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Skip app locks when signed into a Windows Administrator account. Keep OFF for single-user self-control.",
+                            color = TextMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    Switch(
+                        checked = exemptAdminsEnabled,
+                        onCheckedChange = onUpdateExemptAdmins,
+                        enabled = systemControlsEnabled
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Disable Task Manager (Standard Users)", color = GuardNavy, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Disables Windows Task Manager for non-admin accounts via user policy.",
+                            color = TextMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    Switch(
+                        checked = disableTaskManagerEnabled,
+                        onCheckedChange = onUpdateDisableTaskManager,
+                        enabled = systemControlsEnabled
+                    )
+                }
+                if (!systemControlsEnabled) {
                     Text("Synchronized control unavailable - changes are disabled.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
                 }
             }
@@ -752,6 +1271,7 @@ internal fun SecurityTab(
                             false
                         ) { onSetPin(pin) }
                     },
+                    enabled = pin.length == 6,
                     colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
                     shape = RoundedCornerShape(50),
                     modifier = Modifier.fillMaxWidth().padding(top = 14.dp).height(52.dp)
@@ -763,7 +1283,7 @@ internal fun SecurityTab(
             }
         }
         item { GuardSectionTitle("Pending Requests") }
-        items(unlockRequests.filter { isPendingUnlock(it, System.currentTimeMillis()) }) { request ->
+        items(unlockRequests.filter { isPendingUnlock(it, tickingNow) }, key = { it.requestId }) { request ->
             GuardCard(modifier = Modifier.border(2.dp, ActionBlue.copy(alpha = 0.35f), RoundedCornerShape(14.dp))) {
                 val appLabel = apps[request.packageName]?.label ?: request.packageName
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -774,6 +1294,9 @@ internal fun SecurityTab(
                         Text(appLabel, color = GuardNavy, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                         Text(request.packageName, color = TextMuted, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(request.reason, color = AlertRed)
+                        request.note?.takeIf { it.isNotBlank() }?.let { note ->
+                            Text("Note: $note", color = GuardNavy, style = MaterialTheme.typography.bodySmall)
+                        }
                         Text("Age: ${formatAge(request.createdAt)}", color = TextMuted, style = MaterialTheme.typography.labelMedium)
                         Text("Requested: ${formatTimestamp(request.createdAt)}", color = TextMuted, style = MaterialTheme.typography.labelMedium)
                         Text("Expires: ${formatTimestamp(request.expiresAt)}", color = TextMuted, style = MaterialTheme.typography.labelMedium)
@@ -835,6 +1358,448 @@ internal fun SecurityTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutoModesCard(
+    syncState: ParentSyncUiState,
+    modes: List<ParentMode>,
+    onUpdateAutoModes: (List<ControlAutoModeRule>?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val rules = syncState.confirmedControl?.autoModes ?: syncState.desiredControl?.autoModes ?: emptyList()
+    var selectedModeId by remember(modes) { mutableStateOf(modes.firstOrNull()?.modeId.orEmpty()) }
+    var selectedDays by remember { mutableStateOf(setOf("mon", "tue", "wed", "thu", "fri")) }
+    var startText by remember { mutableStateOf("15:00") }
+    var endText by remember { mutableStateOf("17:00") }
+    val startMin = parseHourMinute(startText)
+    val endMin = parseHourMinute(endText)
+
+    GuardCard {
+        Text("Auto-Scheduled Modes", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text("Automatically activate a mode on chosen days and times.", color = TextMuted, modifier = Modifier.padding(top = 6.dp))
+        if (modes.isEmpty()) {
+            Text("Create a mode first to schedule it automatically.", color = TextMuted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 10.dp))
+        } else {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                modes.forEach { mode ->
+                    FilterChip(
+                        selected = selectedModeId == mode.modeId,
+                        onClick = { selectedModeId = mode.modeId },
+                        label = { Text(mode.name) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = GuardNavy,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                WEEK_DAYS.forEach { day ->
+                    val chosen = day in selectedDays
+                    FilterChip(
+                        selected = chosen,
+                        onClick = {
+                            selectedDays = if (chosen) selectedDays - day else selectedDays + day
+                        },
+                        label = { Text(day.uppercase()) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ActionBlue,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = startText,
+                    onValueChange = { startText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                    label = { Text("Start") },
+                    enabled = controlsEnabled,
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = endText,
+                    onValueChange = { endText = it.filter { ch -> ch.isDigit() || ch == ':' }.take(5) },
+                    label = { Text("End") },
+                    enabled = controlsEnabled,
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    enabled = controlsEnabled && selectedModeId.isNotBlank() && selectedDays.isNotEmpty() && startMin != null && endMin != null,
+                    onClick = {
+                        if (startMin != null && endMin != null) {
+                            val newRule = ControlAutoModeRule(
+                                modeId = selectedModeId,
+                                days = WEEK_DAYS.filter { it in selectedDays },
+                                startMinute = startMin,
+                                endMinute = endMin
+                            )
+                            onUpdateAutoModes(rules + newRule)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GuardNavy)
+                ) { Text("Add") }
+            }
+        }
+        rules.forEachIndexed { index, rule ->
+            val modeName = modes.firstOrNull { it.modeId == rule.modeId }?.name ?: rule.modeId
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(modeName, color = GuardNavy, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "${rule.days.joinToString(", ") { it.uppercase() }} • ${formatMinuteOfDay(rule.startMinute)}–${formatMinuteOfDay(rule.endMinute)}",
+                        color = TextMuted,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                TextButton(
+                    enabled = controlsEnabled,
+                    onClick = {
+                        val updated = rules.toMutableList().apply { removeAt(index) }
+                        onUpdateAutoModes(updated.takeIf { it.isNotEmpty() })
+                    }
+                ) { Text("Remove", color = AlertRed) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SiteRulesCard(
+    syncState: ParentSyncUiState,
+    onUpdateSiteRules: (Map<String, ControlSiteRule>?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val currentRules = syncState.confirmedControl?.siteRules ?: syncState.desiredControl?.siteRules ?: emptyMap()
+    var domainInput by remember { mutableStateOf("") }
+    var limitInput by remember { mutableStateOf("30") }
+    var blockedChecked by remember { mutableStateOf(false) }
+
+    GuardCard {
+        Text("Per-Website Time Limits", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text("Set daily minute limits or block specific websites.", color = TextMuted, modifier = Modifier.padding(top = 6.dp))
+        Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = domainInput,
+                onValueChange = { domainInput = it },
+                label = { Text("Domain") },
+                placeholder = { Text("youtube.com") },
+                enabled = controlsEnabled,
+                singleLine = true,
+                modifier = Modifier.weight(1.4f)
+            )
+            OutlinedTextField(
+                value = limitInput,
+                onValueChange = { limitInput = it.filter(Char::isDigit).take(4) },
+                label = { Text("Limit (m)") },
+                enabled = controlsEnabled,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = blockedChecked, onCheckedChange = { blockedChecked = it }, enabled = controlsEnabled)
+                Spacer(Modifier.width(8.dp))
+                Text("Always block", color = GuardNavy)
+            }
+            Button(
+                enabled = controlsEnabled && normalizeCustomDomainForUi(domainInput) != null,
+                onClick = {
+                    val domain = normalizeCustomDomainForUi(domainInput) ?: return@Button
+                    val limit = limitInput.toIntOrNull()?.takeIf { it in 1..1440 }
+                    val updated = currentRules.toMutableMap()
+                    updated[domain] = ControlSiteRule(
+                        domain = domain,
+                        blocked = blockedChecked,
+                        dailyLimitMinutes = limit
+                    )
+                    onUpdateSiteRules(updated)
+                    domainInput = ""
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GuardNavy)
+            ) { Text("Save Rule") }
+        }
+        currentRules.values.sortedBy { it.domain }.forEach { rule ->
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(rule.domain, color = GuardNavy, fontWeight = FontWeight.SemiBold)
+                    val details = buildList {
+                        if (rule.blocked) add("Blocked")
+                        rule.dailyLimitMinutes?.let { add("${it}m/day") }
+                        if (rule.startMinute != null && rule.endMinute != null) {
+                            add("${formatMinuteOfDay(rule.startMinute!!)}–${formatMinuteOfDay(rule.endMinute!!)}")
+                        }
+                    }.joinToString(" • ").ifEmpty { "Tracked" }
+                    Text(details, color = TextMuted, style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(
+                    enabled = controlsEnabled,
+                    onClick = {
+                        val updated = currentRules.toMutableMap().apply { remove(rule.domain) }
+                        onUpdateSiteRules(updated.takeIf { it.isNotEmpty() })
+                    }
+                ) { Text("Remove", color = AlertRed) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuardFlagsCard(
+    syncState: ParentSyncUiState,
+    onUpdateGuardFlags: (ControlGuardFlags?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val current = syncState.confirmedControl?.guardFlags ?: syncState.desiredControl?.guardFlags ?: ControlGuardFlags()
+    var safeSearch by remember(current) { mutableStateOf(current.safeSearch) }
+    var blockPortable by remember(current) { mutableStateOf(current.blockPortableApps) }
+    var blockUsb by remember(current) { mutableStateOf(current.blockUsbExecution) }
+    var dnsProxy by remember(current) { mutableStateOf(current.dnsProxy) }
+    var pomodoroText by remember(current) { mutableStateOf(current.pomodoroMinutes.takeIf { it > 0 }?.toString().orEmpty()) }
+
+    GuardCard {
+        Text("Guard & Productivity Flags", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text("Enforce SafeSearch, block portable/USB executables, local DNS proxy, and Pomodoro breaks.", color = TextMuted, modifier = Modifier.padding(top = 6.dp))
+        FlagToggleRow("Enforce SafeSearch", safeSearch, controlsEnabled) { safeSearch = it }
+        FlagToggleRow("Block Portable Apps", blockPortable, controlsEnabled) { blockPortable = it }
+        FlagToggleRow("Block USB Execution", blockUsb, controlsEnabled) { blockUsb = it }
+        FlagToggleRow("DNS Proxy", dnsProxy, controlsEnabled) { dnsProxy = it }
+        Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = pomodoroText,
+                onValueChange = { pomodoroText = it.filter(Char::isDigit).take(3) },
+                label = { Text("Pomodoro (min)") },
+                placeholder = { Text("0 = off") },
+                enabled = controlsEnabled,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                enabled = controlsEnabled,
+                onClick = {
+                    val pom = (pomodoroText.toIntOrNull() ?: 0).coerceIn(0, 240)
+                    onUpdateGuardFlags(
+                        ControlGuardFlags(
+                            safeSearch = safeSearch,
+                            blockPortableApps = blockPortable,
+                            blockUsbExecution = blockUsb,
+                            dnsProxy = dnsProxy,
+                            pomodoroMinutes = pom
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
+                modifier = Modifier.height(52.dp)
+            ) { Text("Save") }
+        }
+    }
+}
+
+@Composable
+private fun FlagToggleRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = GuardNavy, fontWeight = FontWeight.Medium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+    }
+}
+
+@Composable
+private fun StrictFocusCard(
+    syncState: ParentSyncUiState,
+    tickingNow: Long,
+    onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit,
+    onUpdateStrictFocus: (ControlStrictFocus?) -> Unit
+) {
+    val controlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
+    val current = syncState.confirmedControl?.strictFocus ?: syncState.desiredControl?.strictFocus
+    val active = current?.enabled == true && current.until > tickingNow
+
+    GuardCard {
+        Text("Strict Focus Lock", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            if (active) {
+                "Strict Focus is active until ${formatTimestamp(current?.until)}."
+            } else {
+                "Lock distractions for a focused study session."
+            },
+            color = if (active) AlertRed else TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        if (active) {
+            OutlinedButton(
+                enabled = controlsEnabled,
+                onClick = { onUpdateStrictFocus(ControlStrictFocus(enabled = false, until = 0L, challengeRequired = false)) },
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
+            ) { Text("End Focus Session") }
+        } else {
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(15, 45, 120).forEach { minutes ->
+                    Button(
+                        enabled = controlsEnabled,
+                        onClick = {
+                            onConfirmAction(
+                                "Start ${minutes}m Strict Focus?",
+                                "The laptop will stay locked to focus rules for $minutes minutes.",
+                                "Start",
+                                false
+                            ) {
+                                onUpdateStrictFocus(
+                                    ControlStrictFocus(
+                                        enabled = true,
+                                        until = syncState.serverNow + minutes * 60_000L,
+                                        challengeRequired = true
+                                    )
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("${minutes}m") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HardeningScorecardCard(hardening: HardeningReportState?) {
+    GuardCard {
+        Text("Laptop Hardening Scorecard", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        if (hardening == null) {
+            Text("Waiting for laptop hardening report...", color = TextMuted, modifier = Modifier.padding(top = 8.dp))
+        } else {
+            Text(
+                "Score: ${hardening.score} / 100",
+                color = if (hardening.score >= 75) ActionBlue else AlertRed,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            RuntimeRow("BitLocker", if (hardening.bitlocker) "Enabled" else "Off", hardening.bitlocker)
+            RuntimeRow("Secure Boot", if (hardening.secureBoot) "Enabled" else "Off", hardening.secureBoot)
+            RuntimeRow("UAC", if (hardening.uacEnabled) "Enabled" else "Disabled", hardening.uacEnabled)
+            RuntimeRow("Standard Account", if (hardening.standardAccount) "Standard user" else "Admin user", hardening.standardAccount)
+            RuntimeRow(
+                "VPN Adapters",
+                if (hardening.vpnAdapters.isEmpty()) "None detected" else hardening.vpnAdapters.joinToString(", "),
+                hardening.vpnAdapters.isEmpty()
+            )
+            hardening.updatedAt?.let {
+                Text("Updated ${formatTimestamp(it)}", color = TextMuted, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenSnapshotCard(
+    snapshot: ScreenSnapshotState?,
+    onCaptureSnapshot: () -> Unit,
+    onClearSnapshot: () -> Unit
+) {
+    val bitmap = remember(snapshot?.imageBase64) {
+        snapshot?.imageBase64?.let { encoded ->
+            runCatching {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    GuardCard {
+        Text("Opt-In Screen Snapshot", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text("Request a one-time screenshot from the laptop.", color = TextMuted, modifier = Modifier.padding(top = 6.dp))
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = onCaptureSnapshot,
+                colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
+                modifier = Modifier.weight(1f)
+            ) { Text("Capture Screen") }
+            if (snapshot != null) {
+                OutlinedButton(
+                    onClick = onClearSnapshot,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Clear") }
+            }
+        }
+        if (snapshot != null) {
+            Text(
+                "Captured ${formatTimestamp(snapshot.capturedAt)}",
+                color = TextMuted,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "Laptop screen snapshot",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+            } else {
+                Text("Unable to decode snapshot image.", color = AlertRed, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundMonitorCard(
+    running: Boolean,
+    onToggleMonitorService: (Boolean) -> Unit
+) {
+    GuardCard {
+        Text("Background Monitor", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text(
+            "Keep a silent foreground listener active so unlock requests and tamper alerts notify immediately even when the app is closed.",
+            color = TextMuted,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(top = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(if (running) "Monitor Active" else "Monitor Off", color = GuardNavy, fontWeight = FontWeight.Bold)
+            Switch(checked = running, onCheckedChange = onToggleMonitorService)
+        }
+    }
+}
+
 @Composable
 internal fun EventsTab(tamperEvents: List<TamperEvent>) {
     LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(18.dp)) {
@@ -847,7 +1812,7 @@ internal fun EventsTab(tamperEvents: List<TamperEvent>) {
                 EmptyPanel("No events", "Tamper and protection events will appear here.")
             }
         }
-        items(tamperEvents) { event ->
+        items(tamperEvents, key = { it.eventId }) { event ->
             val critical = event.type.contains("disabled", ignoreCase = true) || event.type.contains("risky", ignoreCase = true)
             GuardCard(modifier = Modifier.border(1.dp, if (critical) AlertRed.copy(alpha = 0.35f) else OutlineSoft, RoundedCornerShape(14.dp))) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

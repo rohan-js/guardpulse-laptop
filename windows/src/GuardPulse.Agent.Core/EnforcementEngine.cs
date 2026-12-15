@@ -1,5 +1,6 @@
 ﻿namespace GuardPulse.Agent.Core;
 
+using System.Globalization;
 using GuardPulse.Protocol;
 
 /// <summary>Lock decision for a foreground app. Reason is "manual" or "dailyLimit" when locked.</summary>
@@ -41,6 +42,64 @@ public sealed class EnforcementEngine
         return snapshot.SafeMode is { Enabled: true } && snapshot.SafeMode.Until > (serverNowMs ?? NowMs());
     }
 
+    /// <summary>Strict Focus lockdown is armed and its Until deadline is still in the future.</summary>
+    public bool IsStrictFocusActive(ControlSnapshotV2 snapshot, long? serverNowMs = null)
+    {
+        return snapshot.StrictFocus is { Enabled: true } sf && sf.Until > (serverNowMs ?? NowMs());
+    }
+
+    /// <summary>
+    /// Returns the first matching <see cref="ControlAutoModeRule"/> for the current local day and minute
+    /// when no manual <see cref="ControlSnapshotV2.ActiveMode"/> is selected and the referenced mode exists.
+    /// </summary>
+    public ControlAutoModeRule? SelectActiveAutoMode(ControlSnapshotV2 snapshot)
+    {
+        if (snapshot.ActiveMode?.ModeId != null || snapshot.AutoModes is not { Count: > 0 } autoModes)
+        {
+            return null;
+        }
+
+        var local = TimeZoneInfo.ConvertTime(time.GetUtcNow(), time.LocalTimeZone);
+        var dayKey = LocalDayKey(local.DayOfWeek);
+        var minute = local.Hour * 60 + local.Minute;
+
+        foreach (var rule in autoModes)
+        {
+            if (!snapshot.Modes.ContainsKey(rule.ModeId))
+            {
+                continue;
+            }
+
+            if (!rule.Days.Any(d => string.Equals(d, dayKey, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (IsMinuteInWindow(minute, rule.StartMinute, rule.EndMinute))
+            {
+                return rule;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="snapshot"/> with <see cref="ControlSnapshotV2.ActiveMode"/> populated from
+    /// <see cref="SelectActiveAutoMode"/> when an auto-mode rule matches and no manual mode is active.
+    /// </summary>
+    public ControlSnapshotV2 ResolveEffectiveSnapshot(ControlSnapshotV2 snapshot)
+    {
+        var matched = SelectActiveAutoMode(snapshot);
+        if (matched is null)
+        {
+            return snapshot;
+        }
+
+        var modeName = snapshot.Modes.TryGetValue(matched.ModeId, out var mode) ? mode.Name : null;
+        return snapshot with { ActiveMode = new ControlActiveMode(matched.ModeId, modeName) };
+    }
+
     /// <summary>True when an enabled allowed-hours schedule excludes the current device-local minute.</summary>
     public bool OutsideAllowedHours(ControlSnapshotV2 snapshot)
     {
@@ -51,23 +110,26 @@ public sealed class EnforcementEngine
 
         var local = TimeZoneInfo.ConvertTime(time.GetUtcNow(), time.LocalTimeZone);
         var minute = local.Hour * 60 + local.Minute;
-        var start = schedule.StartMinute;
-        var end = schedule.EndMinute;
-        if (start == end)
+
+        if (schedule.WeeklyWindows is { Count: > 0 } weekly)
         {
-            return true; // zero-length window: never allowed
+            var dayKey = LocalDayKey(local.DayOfWeek);
+            if (!TryGetDayWindows(weekly, dayKey, out var windows) || windows.Count == 0)
+            {
+                return true;
+            }
+
+            return !windows.Any(w => IsMinuteInWindow(minute, w.StartMinute, w.EndMinute));
         }
 
-        var within = start < end
-            ? minute >= start && minute < end       // same-day window
-            : minute >= start || minute < end;      // wraps past midnight
-        return !within;
+        return !IsMinuteInWindow(minute, schedule.StartMinute, schedule.EndMinute);
     }
 
-    /// <summary>True when the sum of today's per-app usage reaches the whole-device budget.
+    /// <summary>True when the sum of today's per-app usage reaches the whole-device budget
+    /// (plus any applicable same-day <see cref="ControlBonusGrants.DeviceBonusMinutes"/>).
     /// Uses EFFECTIVE (reset-offset-adjusted) usage so Reset-Today clears a budget lock
     /// exactly like the per-app checks and the warning toasts do.</summary>
-    public bool BudgetExceeded(ControlSnapshotV2 snapshot, UsageLedger ledger)
+    public bool BudgetExceeded(ControlSnapshotV2 snapshot, UsageLedger ledger, ControlBonusGrants? bonus = null)
     {
         if (snapshot.Budget is not { } budget)
         {
@@ -80,7 +142,63 @@ public sealed class EnforcementEngine
             totalMs += ledger.EffectiveUsageMsToday(appKey);
         }
 
-        return totalMs >= (long)budget.DailyLimitMinutes * MsPerMinute;
+        var effectiveBonus = bonus ?? snapshot.Bonus;
+        var limitMinutes = budget.DailyLimitMinutes;
+        if (IsBonusApplicable(effectiveBonus, TodayLocalKey()))
+        {
+            limitMinutes += Math.Max(0, effectiveBonus!.DeviceBonusMinutes);
+        }
+
+        return totalMs >= (long)limitMinutes * MsPerMinute;
+    }
+
+    /// <summary>
+    /// Evaluates per-site <see cref="ControlSiteRule"/> enforcement (explicit block, daily limit,
+    /// or allowed time window in device-local minutes).
+    /// </summary>
+    public bool IsSiteBlockedByRule(
+        ControlSnapshotV2 snapshot,
+        string domain,
+        long domainUsageMsToday,
+        long? serverNowMs = null)
+    {
+        if (SafeModeActive(snapshot, serverNowMs) ||
+            snapshot.SiteRules is not { Count: > 0 } siteRules ||
+            string.IsNullOrWhiteSpace(domain))
+        {
+            return false;
+        }
+
+        if (!TryFindSiteRule(siteRules, domain.Trim(), out var rule))
+        {
+            return false;
+        }
+
+        if (rule.Blocked)
+        {
+            return true;
+        }
+
+        if (rule.DailyLimitMinutes is int dailyLimit &&
+            domainUsageMsToday >= (long)dailyLimit * MsPerMinute)
+        {
+            return true;
+        }
+
+        if (rule.StartMinute is int start && rule.EndMinute is int end)
+        {
+            var instant = serverNowMs is long s
+                ? DateTimeOffset.FromUnixTimeMilliseconds(s)
+                : time.GetUtcNow();
+            var local = TimeZoneInfo.ConvertTime(instant, time.LocalTimeZone);
+            var minute = local.Hour * 60 + local.Minute;
+            if (!IsMinuteInWindow(minute, start, end))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Allowlist mode: only apps with an explicit rule (or Windows-dir system binaries) may run.</summary>
@@ -97,7 +215,14 @@ public sealed class EnforcementEngine
         }
 
         var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        return !appKey.StartsWith(windowsDir, StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(windowsDir))
+        {
+            return true;
+        }
+
+        var prefix = windowsDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        return !appKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <param name="serverNowMs">RTDB/server-clock epoch ms for Safe Mode and unlock
@@ -126,12 +251,15 @@ public sealed class EnforcementEngine
             return NotLocked(appKey);
         }
 
+        snapshot = ResolveEffectiveSnapshot(snapshot);
+        var effectiveBonus = snapshot.Bonus;
+
         if (OutsideAllowedHours(snapshot))
         {
             return Locked(appKey, PolicyConstants.BLOCK_REASON_SCHEDULE);
         }
 
-        if (BudgetExceeded(snapshot, ledger))
+        if (BudgetExceeded(snapshot, ledger, effectiveBonus))
         {
             return Locked(appKey, PolicyConstants.BLOCK_REASON_BUDGET);
         }
@@ -167,11 +295,22 @@ public sealed class EnforcementEngine
             return Locked(appKey, PolicyConstants.BLOCK_REASON_MANUAL);
         }
 
-        if (rule.DailyLimitMinutes is int minutes &&
-            ledger.EffectiveUsageMsToday(appKey) >= (long)minutes * MsPerMinute)
+        if (rule.DailyLimitMinutes is int minutes)
         {
-            ledger.MarkDailyBlocked(appKey);
-            return Locked(appKey, PolicyConstants.BLOCK_REASON_DAILY_LIMIT);
+            var effectiveMinutes = minutes;
+            if (IsBonusApplicable(effectiveBonus, TodayLocalKey()) &&
+                effectiveBonus!.AppBonusMinutes is { } appBonuses &&
+                appBonuses.TryGetValue(appKey, out var appBonus) &&
+                appBonus > 0)
+            {
+                effectiveMinutes += appBonus;
+            }
+
+            if (ledger.EffectiveUsageMsToday(appKey) >= (long)effectiveMinutes * MsPerMinute)
+            {
+                ledger.MarkDailyBlocked(appKey);
+                return Locked(appKey, PolicyConstants.BLOCK_REASON_DAILY_LIMIT);
+            }
         }
 
         // Sticky session lock: once the limit has fired, the app stays locked through
@@ -192,6 +331,89 @@ public sealed class EnforcementEngine
     }
 
     private long NowMs() => this.time.GetUtcNow().ToUnixTimeMilliseconds();
+
+    private string TodayLocalKey()
+    {
+        return TimeZoneInfo.ConvertTime(time.GetUtcNow(), time.LocalTimeZone)
+            .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
+
+    private static bool IsBonusApplicable(ControlBonusGrants? bonus, string todayKey)
+    {
+        return bonus is not null &&
+               (bonus.DayKey is null || string.Equals(bonus.DayKey, todayKey, StringComparison.Ordinal));
+    }
+
+    private static bool IsMinuteInWindow(int minute, int start, int end)
+    {
+        if (start == end)
+        {
+            return false; // zero-length window: never allowed
+        }
+
+        return start < end
+            ? minute >= start && minute < end   // same-day window
+            : minute >= start || minute < end;  // wraps past midnight
+    }
+
+    private static string LocalDayKey(DayOfWeek dayOfWeek) => dayOfWeek switch
+    {
+        DayOfWeek.Sunday => "sun",
+        DayOfWeek.Monday => "mon",
+        DayOfWeek.Tuesday => "tue",
+        DayOfWeek.Wednesday => "wed",
+        DayOfWeek.Thursday => "thu",
+        DayOfWeek.Friday => "fri",
+        DayOfWeek.Saturday => "sat",
+        _ => "mon",
+    };
+
+    private static bool TryGetDayWindows(
+        IReadOnlyDictionary<string, IReadOnlyList<ControlTimeWindow>> weekly,
+        string dayKey,
+        out IReadOnlyList<ControlTimeWindow> windows)
+    {
+        if (weekly.TryGetValue(dayKey, out windows!))
+        {
+            return true;
+        }
+
+        foreach (var kv in weekly)
+        {
+            if (string.Equals(kv.Key, dayKey, StringComparison.OrdinalIgnoreCase))
+            {
+                windows = kv.Value;
+                return true;
+            }
+        }
+
+        windows = Array.Empty<ControlTimeWindow>();
+        return false;
+    }
+
+    private static bool TryFindSiteRule(
+        IReadOnlyDictionary<string, ControlSiteRule> siteRules,
+        string domain,
+        out ControlSiteRule rule)
+    {
+        if (siteRules.TryGetValue(domain, out rule!))
+        {
+            return true;
+        }
+
+        foreach (var kv in siteRules)
+        {
+            if (string.Equals(kv.Key, domain, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(kv.Value.Domain, domain, StringComparison.OrdinalIgnoreCase))
+            {
+                rule = kv.Value;
+                return true;
+            }
+        }
+
+        rule = default!;
+        return false;
+    }
 
     private static BlockDecision Locked(string appKey, string reason) => new(true, reason, appKey);
 

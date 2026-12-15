@@ -1,9 +1,12 @@
 namespace GuardPulse.Agent.Core;
 
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using System.Text;
 using GuardPulse.Protocol;
 using Microsoft.Win32;
@@ -29,7 +32,15 @@ public sealed record InventoryApp(
 [SupportedOSPlatform("windows")]
 public static class InventoryScanner
 {
+    private const long MaxHashFileBytes = 512L * 1024 * 1024;
     private static readonly char[] SeparatorChars = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+    private static readonly ConcurrentDictionary<string, FileSignature> SignatureCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed record FileSignature(
+        long LastWriteTicksUtc,
+        long Length,
+        string? OriginalFilename,
+        string? Sha256);
 
     private static readonly (string Id, string Label)[] BypassRows =
     {
@@ -81,6 +92,185 @@ public static class InventoryScanner
         return Path.GetFullPath(normalized).ToLowerInvariant();
     }
 
+    /// <summary>Reads PE OriginalFilename safely; returns null on missing/unreadable files.</summary>
+    public static string? ReadOriginalFilename(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                return null;
+            }
+
+            var original = FileVersionInfo.GetVersionInfo(filePath).OriginalFilename?.Trim();
+            return string.IsNullOrEmpty(original) ? null : original;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Computes lowercase hex SHA-256 of file bytes safely (streaming, capped at 512 MiB).</summary>
+    public static string? ComputeSha256(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                return null;
+            }
+
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length > MaxHashFileBytes)
+            {
+                return null;
+            }
+
+            var hash = SHA256.HashData(stream);
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Resolves a copied/renamed executable back to its blocked/limited rule key in
+    /// <paramref name="effectiveApps"/> by matching SHA-256 or PE OriginalFilename.
+    /// </summary>
+    public static string? ResolveBlockedAliasKey(
+        string exePath,
+        IReadOnlyDictionary<string, ControlAppRule> effectiveApps)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || effectiveApps is null || effectiveApps.Count == 0)
+        {
+            return null;
+        }
+
+        string normalizedExe;
+        try
+        {
+            normalizedExe = AppKeyForProcess(exePath);
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (effectiveApps.ContainsKey(normalizedExe))
+        {
+            return null;
+        }
+
+        List<(string Key, FileSignature Signature)>? candidates = null;
+        foreach (var (key, rule) in effectiveApps)
+        {
+            var isRestricted = rule.ManualBlocked
+                || rule.DailyLimitMinutes is > 0
+                || rule.SessionLimitMinutes is > 0;
+            if (!isRestricted || !Path.IsPathRooted(key))
+            {
+                continue;
+            }
+
+            var sig = GetOrComputeSignature(key);
+            if (sig is null || (sig.Sha256 is null && sig.OriginalFilename is null))
+            {
+                continue;
+            }
+
+            candidates ??= new List<(string, FileSignature)>();
+            candidates.Add((key, sig));
+        }
+
+        if (candidates is null || candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var targetSig = GetOrComputeSignature(normalizedExe);
+        if (targetSig is null || (targetSig.Sha256 is null && targetSig.OriginalFilename is null))
+        {
+            return null;
+        }
+
+        if (targetSig.Sha256 is not null)
+        {
+            foreach (var (key, sig) in candidates)
+            {
+                if (sig.Sha256 is not null
+                    && string.Equals(targetSig.Sha256, sig.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return key;
+                }
+            }
+        }
+
+        if (targetSig.OriginalFilename is not null)
+        {
+            foreach (var (key, sig) in candidates)
+            {
+                if (sig.OriginalFilename is not null
+                    && string.Equals(targetSig.OriginalFilename, sig.OriginalFilename, StringComparison.OrdinalIgnoreCase))
+                {
+                    return key;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static FileSignature? GetOrComputeSignature(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists)
+            {
+                SignatureCache.TryRemove(filePath, out _);
+                return null;
+            }
+
+            var ticks = info.LastWriteTimeUtc.Ticks;
+            var length = info.Length;
+            if (SignatureCache.TryGetValue(filePath, out var cached)
+                && cached.LastWriteTicksUtc == ticks
+                && cached.Length == length)
+            {
+                return cached;
+            }
+
+            var signature = new FileSignature(
+                ticks,
+                length,
+                ReadOriginalFilename(filePath),
+                ComputeSha256(filePath));
+            SignatureCache[filePath] = signature;
+            return signature;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Maps a process to one of the five virtual bypass ids, or null when the process is not a
     /// bypass target. Installers match msiexec.exe, anything under \Windows\Installer, and
@@ -101,16 +291,24 @@ public static class InventoryScanner
             case "taskmgr.exe":
                 return PolicyConstants.WINDOWS_TASK_MANAGER_PACKAGE;
             case "cmd.exe":
+            case "conhost.exe":
             case "powershell.exe":
+            case "powershell_ise.exe":
             case "pwsh.exe":
             case "wt.exe":
             case "windowsterminal.exe":
+            case "openconsole.exe":
+            case "wscript.exe":
+            case "cscript.exe":
+            case "mshta.exe":
+            case "wsl.exe":
                 return PolicyConstants.WINDOWS_COMMAND_LINE_PACKAGE;
             case "regedit.exe":
             case "regedt32.exe":
                 return PolicyConstants.WINDOWS_REGISTRY_EDITOR_PACKAGE;
             case "systemsettings.exe":
             case "control.exe":
+            case "mmc.exe":
                 return PolicyConstants.WINDOWS_SETTINGS_PACKAGE;
             case "msiexec.exe":
                 // Window-title sniffing ("Setup"/"Install") is subsumed by the msiexec match.
@@ -275,11 +473,22 @@ public static class InventoryScanner
 
         foreach (var (hive, subKeyPath) in roots)
         {
-            using var rootKey = hive.OpenSubKey(subKeyPath);
+            RegistryKey? rootKey;
+            try
+            {
+                rootKey = hive.OpenSubKey(subKeyPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                continue;
+            }
+
             if (rootKey == null)
             {
                 continue;
             }
+
+            using var _ = rootKey;
 
             string[] subKeyNames;
             try
@@ -538,6 +747,11 @@ public static class InventoryScanner
             if (!LooksLikeExecutablePath(candidate))
             {
                 continue;
+            }
+
+            if (candidate.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                continue; // skip UNC paths so offline network shares cannot stall File.Exists
             }
 
             firstExe ??= candidate;

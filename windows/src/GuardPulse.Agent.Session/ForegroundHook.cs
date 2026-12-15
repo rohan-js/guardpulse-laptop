@@ -102,10 +102,22 @@ public sealed class ForegroundHook : IDisposable
             // of silently dropping it: the next live foreground corrects any
             // brief mis-attribution.
             var alive = true;
+            string? processName = null;
             try
             {
                 using var process = System.Diagnostics.Process.GetProcessById((int)pid);
                 alive = !process.HasExited;
+                if (alive)
+                {
+                    try
+                    {
+                        processName = process.ProcessName;
+                    }
+                    catch
+                    {
+                        // ProcessName can fail if the process exits mid-query
+                    }
+                }
             }
             catch (ArgumentException)
             {
@@ -114,11 +126,19 @@ public sealed class ForegroundHook : IDisposable
 
             if (string.IsNullOrEmpty(exePath))
             {
-                if (alive || string.IsNullOrEmpty(windowTitle))
+                if (alive)
                 {
-                    // Live process we cannot query (or nothing to report): keep
-                    // the old own-window marker behavior.
-                    ReportOwnWindow();
+                    // Live foreign process whose image path is inaccessible (e.g. elevated):
+                    // never attribute to "__agent__" (that would suppress/unlock the wall).
+                    var fallbackKey = !string.IsNullOrEmpty(processName)
+                        ? $"process:{processName.ToLowerInvariant()}"
+                        : $"pid:{pid}";
+                    Publish(fallbackKey, "", windowTitle);
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(windowTitle))
+                {
                     return;
                 }
 

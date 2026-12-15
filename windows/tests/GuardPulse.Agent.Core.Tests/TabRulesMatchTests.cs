@@ -120,4 +120,43 @@ public sealed class TabRulesMatchTests
     {
         Assert.Null(Rules(new[] { "youtube.com" }, Array.Empty<string>(), Array.Empty<string>()).Match(url));
     }
+
+    [Fact]
+    public void FragmentWithoutQuery_IsStrippedBeforeMatching()
+    {
+        var rules = Rules(new[] { "youtube.com" }, Array.Empty<string>(), new[] { "reddit.com/r/gaming" });
+        Assert.Equal("exact:youtube.com", rules.Match("https://youtube.com#watch"));
+        Assert.Equal("exact:youtube.com", rules.Match("https://www.youtube.com/#top"));
+        Assert.Equal("path:reddit.com/r/gaming", rules.Match("https://www.reddit.com/r/gaming#post-1"));
+        Assert.Null(rules.Match("https://www.reddit.com/r/science#r/gaming"));
+    }
+
+    [Fact]
+    public void PercentEncodedPath_IsDecodedBeforeMatching()
+    {
+        var rules = Rules(Array.Empty<string>(), Array.Empty<string>(), new[] { "youtube.com/shorts" });
+        Assert.Equal("path:youtube.com/shorts", rules.Match("https://www.youtube.com/%73horts/abc"));
+        Assert.Equal("path:youtube.com/shorts", rules.Match("https://www.youtube.com/shorts%2Fabc"));
+        // Malformed %xx must not throw
+        Assert.Null(rules.Match("https://www.youtube.com/%ZZwatch"));
+    }
+
+    [Fact]
+    public void ConsecutiveSlashesInPath_AreCollapsedBeforeMatching()
+    {
+        var rules = Rules(Array.Empty<string>(), Array.Empty<string>(), new[] { "youtube.com/shorts" });
+        Assert.Equal("path:youtube.com/shorts", rules.Match("https://www.youtube.com//shorts/abc"));
+        Assert.Equal("path:youtube.com/shorts", rules.Match("https://www.youtube.com///shorts//"));
+        Assert.Equal("path:youtube.com/shorts", rules.Match("https://www.youtube.com/%2fshorts"));
+    }
+
+    [Fact]
+    public void ViewSourcePrefix_IsStrippedBeforeMatching()
+    {
+        var rules = Rules(new[] { "youtube.com" }, new[] { "facebook.com" }, new[] { "reddit.com/r/gaming" });
+        Assert.Equal("exact:youtube.com", rules.Match("view-source:https://www.youtube.com/watch?v=1"));
+        Assert.Equal("host:facebook.com", rules.Match("VIEW-SOURCE:https://m.facebook.com/home"));
+        Assert.Equal("path:reddit.com/r/gaming", rules.Match("view-source:https://www.reddit.com/r/gaming"));
+        Assert.Null(rules.Match("view-source:about:blank"));
+    }
 }

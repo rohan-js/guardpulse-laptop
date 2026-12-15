@@ -11,4 +11,5 @@ public sealed record AgentConfig(
     string? DeviceId = null,
     string? RefreshToken = null,
     string? ExemptAccount = null,
-    string? LogLevel = null);
+    string? LogLevel = null,
+    string? UpdateManifestUrl = null);

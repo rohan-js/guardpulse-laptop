@@ -2,17 +2,27 @@
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.FirebaseDatabase
+import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
+import com.guardpulse.parentcontrol.shared.ControlContentFilter
+import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlPin
 import com.guardpulse.parentcontrol.shared.ControlProtocol
+import com.guardpulse.parentcontrol.shared.ControlSchedule
+import com.guardpulse.parentcontrol.shared.ControlSiteRule
 import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
+import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.FirebaseRuntime
 import com.guardpulse.parentcontrol.shared.FirebaseServerClock
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 private sealed interface ControlOperation {
     data class UpdatePolicy(val packageName: String, val policy: ParentPolicy) : ControlOperation
@@ -30,6 +40,15 @@ private sealed interface ControlOperation {
     data object StopSafeMode : ControlOperation
     data class UpdateBudget(val dailyLimitMinutes: Int?) : ControlOperation
     data class UpdateAllowlist(val enabled: Boolean) : ControlOperation
+    data class UpdateExemptAdmins(val enabled: Boolean) : ControlOperation
+    data class UpdateDisableTaskManager(val enabled: Boolean) : ControlOperation
+    data class UpdateSchedule(val schedule: ControlSchedule?) : ControlOperation
+    data class UpdateAutoModes(val rules: List<ControlAutoModeRule>?) : ControlOperation
+    data class UpdateSiteRules(val rules: Map<String, ControlSiteRule>?) : ControlOperation
+    data class UpdateStrictFocus(val strictFocus: ControlStrictFocus?) : ControlOperation
+    data class UpdateGuardFlags(val guardFlags: ControlGuardFlags?) : ControlOperation
+    data class GrantBonus(val appKey: String?, val minutes: Int) : ControlOperation
+    data class UpdateContentFilter(val filter: ControlContentFilter?) : ControlOperation
     data class UpdateCustomBlockedDomains(val domains: List<String>, val registry: List<String>) : ControlOperation
 }
 
@@ -40,8 +59,10 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private val firebaseStatus = FirebaseRuntime.initialize(application)
     private val database = firebaseStatus.takeIf { it.configured }
         ?.let { FirebaseDatabase.getInstance().reference }
-    private val writer = database?.let { ParentRepository(it, auth, serverClock) }
-    private val syncRepository = database?.let(::ParentSyncRepository)
+    private val writer = database?.let {
+        ParentRepository(it, auth, serverClock) { _state.value.phoneConnected }
+    }
+    private val syncRepository = database?.let { ParentSyncRepository(it, serverClock::now) }
     private val _state = MutableStateFlow(
         ParentSyncUiState(
             configured = firebaseStatus.configured,
@@ -68,6 +89,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private var pendingPairDeviceId: String? = selectionPrefs.getString("pendingPairDeviceId", null)
     private var pendingPairRequestId: String? = selectionPrefs.getString("pendingPairRequestId", null)
     private val pendingControlOperations = ArrayDeque<ControlOperation>()
+    private val optimisticPolicyCleanupJobs = mutableMapOf<String, Job>()
 
     private val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
         val signedIn = firebaseAuth.currentUser != null
@@ -85,6 +107,11 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         serverClock.start()
         auth.addAuthStateListener(authListener)
         attachConnectionObserver()
+        viewModelScope.launch {
+            ParentMonitorService.isRunningFlow.collect { running ->
+                setState { it.copy(monitorServiceRunning = running) }
+            }
+        }
         if (auth.currentUser != null) {
             attachDeviceList()
             resumePairRequestObserver()
@@ -157,12 +184,13 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         policyValidationMessage(app, policy)?.let { return setMessage(it) }
         // Optimistic switch: the toggle responds on tap; it is confirmed (cleared)
         // when the laptop acks, or reverts after the TTL if the write never lands.
+        val now = serverClock.now()
         setState {
             it.copy(
-                optimisticPolicies = it.optimisticPolicies + (packageName to policy),
-                optimisticPoliciesAt = System.currentTimeMillis()
+                optimisticPolicies = it.optimisticPolicies + (packageName to OptimisticPolicy(policy, now))
             )
         }
+        scheduleOptimisticPolicyCleanup(packageName, now)
         submitControlOperation(ControlOperation.UpdatePolicy(packageName, policy))
     }
 
@@ -268,6 +296,125 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         submitControlOperation(ControlOperation.UpdateAllowlist(enabled))
     }
 
+    fun updateExemptAdmins(enabled: Boolean) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateExemptAdmins(enabled))
+    }
+
+    fun updateDisableTaskManager(enabled: Boolean) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateDisableTaskManager(enabled))
+    }
+
+    fun updateSchedule(schedule: ControlSchedule?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        if (schedule != null && (schedule.startMinute !in 0..1439 || schedule.endMinute !in 0..1439)) {
+            return setMessage("Schedule minutes must be 0..1439")
+        }
+        val windowsValid = schedule?.weeklyWindows?.values?.flatten()?.all {
+            it.startMinute in 0..1439 && it.endMinute in 0..1439
+        } ?: true
+        if (!windowsValid) {
+            return setMessage("Weekly window minutes must be 0..1439")
+        }
+        submitControlOperation(ControlOperation.UpdateSchedule(schedule))
+    }
+
+    fun updateAutoModes(rules: List<ControlAutoModeRule>?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateAutoModes(rules))
+    }
+
+    fun updateSiteRules(rules: Map<String, ControlSiteRule>?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateSiteRules(rules))
+    }
+
+    fun updateStrictFocus(strictFocus: ControlStrictFocus?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateStrictFocus(strictFocus))
+    }
+
+    fun updateGuardFlags(guardFlags: ControlGuardFlags?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateGuardFlags(guardFlags))
+    }
+
+    fun grantBonus(appKey: String?, minutes: Int) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        if (minutes !in 1..1440) {
+            return setMessage("Bonus minutes must be 1..1440")
+        }
+        submitControlOperation(ControlOperation.GrantBonus(appKey, minutes))
+    }
+
+    fun captureSnapshot() {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        writer?.captureSnapshot(
+            deviceId,
+            onSuccess = { setMessage("Screen snapshot requested") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
+    fun clearSnapshot() {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        writer?.clearSnapshot(
+            deviceId,
+            onSuccess = { setMessage("Screen snapshot cleared") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
+    fun toggleMonitorService(enabled: Boolean) {
+        val app = getApplication<Application>()
+        if (enabled) {
+            ParentMonitorService.start(app)
+            setMessage("Background monitor started")
+        } else {
+            ParentMonitorService.stop(app)
+            setMessage("Background monitor stopped")
+        }
+    }
+
+    fun updateContentFilter(filter: ControlContentFilter?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        submitControlOperation(ControlOperation.UpdateContentFilter(filter))
+    }
+
+    fun addCoOwner(coOwnerUid: String) {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val trimmed = coOwnerUid.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) {
+            return setMessage("Enter a valid parent UID")
+        }
+        writer?.addCoOwner(
+            deviceId,
+            trimmed,
+            onSuccess = { setMessage("Co-parent added") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
+    fun removeCoOwner(coOwnerUid: String) {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        writer?.removeCoOwner(
+            deviceId,
+            coOwnerUid,
+            onSuccess = { setMessage("Co-parent removed") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
+    fun fetchDiagnosticsLogs() {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        writer?.requestDiagnosticsLogs(
+            deviceId,
+            onSuccess = { setMessage("Log fetch requested; waiting for laptop") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
     /** Blocked domains ride the revision pipeline; [registry] (every site ever added) lands in the same atomic write. */
     fun updateCustomBlockedDomains(domains: List<String>, registry: List<String> = emptyList()) {
         state.value.selectedDeviceId ?: return setMessage("Select a TV first")
@@ -339,7 +486,11 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         setState {
             it.copy(
                 devices = it.devices.map { d ->
-                    if (d.deviceId == deviceId) d.copy(label = d.label + " (waiting for laptop)") else d
+                    if (d.deviceId == deviceId && !d.label.endsWith(" (waiting for laptop)")) {
+                        d.copy(label = d.label + " (waiting for laptop)")
+                    } else {
+                        d
+                    }
                 }
             )
         }
@@ -401,7 +552,11 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 // confirmed), re-attach the pending marker so the UI stays truthful.
                 val pending = unpairPendingIds()
                 val reconciled = devices.map { d ->
-                    if (d.deviceId in pending) d.copy(label = d.label + " (waiting for laptop)") else d
+                    if (d.deviceId in pending && !d.label.endsWith(" (waiting for laptop)")) {
+                        d.copy(label = d.label + " (waiting for laptop)")
+                    } else {
+                        d
+                    }
                 }
                 // A pending id that vanished from the mirror entirely AND whose device
                 // is gone means the laptop confirmed (its UnpairAsync deletes the mirror
@@ -430,6 +585,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private fun attachConnectionObserver() {
         syncRepository?.observeConnection { connected ->
             setState { it.copy(phoneConnected = connected) }
+            writer?.onConnectionChanged(connected)
             if (connected && auth.currentUser != null) syncRepository.refresh()
         }
     }
@@ -487,7 +643,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 setState {
                     it.copy(
                         states = value,
-                        optimisticPolicies = pruneOptimisticPolicies(it.optimisticPolicies, it.optimisticPoliciesAt, serverClock.now())
+                        optimisticPolicies = pruneOptimisticPolicies(it.optimisticPolicies, serverClock.now())
                     )
                 }
                 promoteConfirmedRuntimeStates()
@@ -498,6 +654,15 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             override fun onCommands(value: List<ParentCommand>) = setState { it.copy(commands = value) }
             override fun onBrowser(value: BrowserState?) = setState { it.copy(browser = value) }
             override fun onCustomSites(value: List<String>) = setState { it.copy(customSites = value) }
+            override fun onCoOwners(value: List<String>) = setState { it.copy(coOwners = value) }
+            override fun onDiagnosticsLogs(logs: String?, updatedAt: Long?) =
+                setState { it.copy(diagnosticsLogs = logs, diagnosticsUpdatedAt = updatedAt) }
+            override fun onHardening(value: HardeningReportState?) =
+                setState { it.copy(hardening = value) }
+            override fun onSnapshot(value: ScreenSnapshotState?) =
+                setState { it.copy(snapshot = value) }
+            override fun onDnsQueries(value: List<DnsQueryLog>) =
+                setState { it.copy(dnsQueries = value) }
             override fun onActivityCurrent(value: DeviceActivity?) = setState { it.copy(activityCurrent = value) }
             override fun onActivityHistory(value: List<ActivityHistoryEntry>) = setState { it.copy(activityHistory = value) }
 
@@ -506,14 +671,16 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             override fun onAppliedRevision(value: com.guardpulse.parentcontrol.shared.SyncAppliedRevision) {
+                val failed = value.status == PolicyConstants.SYNC_STATUS_FAILED
+                if (failed) cancelAllOptimisticPolicyCleanupJobs()
                 setState {
-                    val cleared: Map<String, ParentPolicy>? =
-                        if (value.status == PolicyConstants.SYNC_STATUS_FAILED) emptyMap() else null
                     it.copy(
                         appliedRevision = value,
-                        optimisticPolicies = cleared
-                            ?: pruneOptimisticPolicies(it.optimisticPolicies, it.optimisticPoliciesAt, serverClock.now()),
-                        optimisticPoliciesAt = if (cleared != null) null else it.optimisticPoliciesAt
+                        optimisticPolicies = if (failed) {
+                            emptyMap()
+                        } else {
+                            pruneOptimisticPolicies(it.optimisticPolicies, serverClock.now())
+                        }
                     )
                 }
                 promoteConfirmedControl()
@@ -593,6 +760,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         latestRuntimeStates = emptyMap()
         migrationRequested = false
         pendingControlOperations.clear()
+        cancelAllOptimisticPolicyCleanupJobs()
         setState {
             it.copy(
                 selectedDeviceId = deviceId,
@@ -602,8 +770,13 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 confirmedStates = emptyMap(),
                 browser = null,
                 customSites = emptyList(),
+                coOwners = emptyList(),
+                diagnosticsLogs = null,
+                diagnosticsUpdatedAt = null,
+                hardening = null,
+                snapshot = null,
+                dnsQueries = emptyList(),
                 optimisticPolicies = emptyMap(),
-                optimisticPoliciesAt = null,
                 modes = emptyList(),
                 activeMode = ActiveMode(),
                 safeMode = SafeModeState(),
@@ -629,6 +802,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private fun clearSelectedDevice() {
         selectionPrefs.edit().remove("selectedDeviceId").apply()
         pendingControlOperations.clear()
+        cancelAllOptimisticPolicyCleanupJobs()
         syncRepository?.clearSelectedDevice()
         setState {
             it.copy(
@@ -639,6 +813,13 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 confirmedStates = emptyMap(),
                 browser = null,
                 customSites = emptyList(),
+                coOwners = emptyList(),
+                diagnosticsLogs = null,
+                diagnosticsUpdatedAt = null,
+                hardening = null,
+                snapshot = null,
+                dnsQueries = emptyList(),
+                optimisticPolicies = emptyMap(),
                 modes = emptyList(),
                 activeMode = ActiveMode(),
                 safeMode = SafeModeState(),
@@ -662,6 +843,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun clearSignedOutState() {
+        syncRepository?.close()
+        pendingControlOperations.clear()
+        cancelAllOptimisticPolicyCleanupJobs()
         selectionPrefs.edit()
             .remove("selectedDeviceId")
             .remove("pendingPairDeviceId")
@@ -744,6 +928,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         if (applied.revisionId != desired.revisionId ||
             applied.status != PolicyConstants.SYNC_STATUS_APPLIED
         ) return
+        cancelAllOptimisticPolicyCleanupJobs()
         setState {
             it.copy(
                 confirmedControl = desired,
@@ -752,7 +937,6 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 activeMode = desired.toParentActiveMode(),
                 safeMode = desired.toParentSafeMode(),
                 optimisticPolicies = emptyMap(),
-                optimisticPoliciesAt = null,
                 confirmedStates = matchingRuntimeStates(
                     desired.revisionId,
                     latestRuntimeStates
@@ -794,7 +978,15 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         val repository = writer ?: return setMessage("Firebase is unavailable")
         when (operation) {
             is ControlOperation.UpdatePolicy ->
-                repository.updatePolicy(deviceId, operation.packageName, operation.policy, ::controlSent, ::setMessage)
+                repository.updatePolicy(
+                    deviceId,
+                    operation.packageName,
+                    operation.policy,
+                    ::controlSent
+                ) { msg ->
+                    clearOptimisticPolicy(operation.packageName)
+                    setMessage(msg)
+                }
             is ControlOperation.SetPin ->
                 repository.setPin(deviceId, operation.pin, ::controlSent, ::setMessage)
             is ControlOperation.CreateMode ->
@@ -828,6 +1020,26 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 repository.updateBudget(deviceId, operation.dailyLimitMinutes, ::controlSent, ::setMessage)
             is ControlOperation.UpdateAllowlist ->
                 repository.updateAllowlist(deviceId, operation.enabled, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateExemptAdmins ->
+                repository.updateExemptAdmins(deviceId, operation.enabled, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateDisableTaskManager ->
+                repository.updateDisableTaskManager(deviceId, operation.enabled, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateSchedule ->
+                repository.updateSchedule(deviceId, operation.schedule, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateAutoModes ->
+                repository.updateAutoModes(deviceId, operation.rules, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateSiteRules ->
+                repository.updateSiteRules(deviceId, operation.rules, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateStrictFocus ->
+                repository.updateStrictFocus(deviceId, operation.strictFocus, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateGuardFlags ->
+                repository.updateGuardFlags(deviceId, operation.guardFlags, ::controlSent, ::setMessage)
+            is ControlOperation.GrantBonus -> {
+                val currentBonus = state.value.desiredControl?.bonus ?: state.value.confirmedControl?.bonus
+                repository.grantBonus(deviceId, currentBonus, operation.appKey, operation.minutes, ::controlSent, ::setMessage)
+            }
+            is ControlOperation.UpdateContentFilter ->
+                repository.updateContentFilter(deviceId, operation.filter, ::controlSent, ::setMessage)
             is ControlOperation.UpdateCustomBlockedDomains ->
                 repository.updateCustomBlockedDomains(
                     deviceId,
@@ -837,6 +1049,34 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                     ::setMessage
                 )
         }
+    }
+
+    fun clearMessage() = setMessage(null)
+
+    private fun scheduleOptimisticPolicyCleanup(packageName: String, writtenAt: Long) {
+        optimisticPolicyCleanupJobs.remove(packageName)?.cancel()
+        optimisticPolicyCleanupJobs[packageName] = viewModelScope.launch {
+            delay(OPTIMISTIC_POLICY_TTL_MS)
+            setState { current ->
+                val entry = current.optimisticPolicies[packageName]
+                if (entry != null && entry.timestamp == writtenAt) {
+                    current.copy(optimisticPolicies = current.optimisticPolicies - packageName)
+                } else {
+                    current
+                }
+            }
+            optimisticPolicyCleanupJobs.remove(packageName)
+        }
+    }
+
+    private fun clearOptimisticPolicy(packageName: String) {
+        optimisticPolicyCleanupJobs.remove(packageName)?.cancel()
+        setState { it.copy(optimisticPolicies = it.optimisticPolicies - packageName) }
+    }
+
+    private fun cancelAllOptimisticPolicyCleanupJobs() {
+        optimisticPolicyCleanupJobs.values.forEach { it.cancel() }
+        optimisticPolicyCleanupJobs.clear()
     }
 
     private fun setMessage(message: String?) = setState { it.copy(message = message) }

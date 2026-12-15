@@ -44,6 +44,9 @@ public sealed class SessionUsageTracker
     private string? lastForegroundKey;
     private string currentDayKey;
     private long lastPersistMs;
+    private long lastWallMs;
+    private long lastMonotonicTicks;
+    private bool suspended;
     private bool dirty;
 
     public SessionUsageTracker(string filePath, TimeProvider time)
@@ -56,7 +59,9 @@ public sealed class SessionUsageTracker
             Directory.CreateDirectory(directory);
         }
 
-        this.currentDayKey = TodayKey();
+        this.lastMonotonicTicks = Environment.TickCount64;
+        this.lastWallMs = NowMs();
+        this.currentDayKey = DayKeyOf(this.lastWallMs);
         Load();
     }
 
@@ -71,7 +76,13 @@ public sealed class SessionUsageTracker
     {
         lock (this.gate)
         {
-            var today = TodayKey();
+            if (this.suspended)
+            {
+                return;
+            }
+
+            var effectiveNow = EffectiveNowMs(nowMs);
+            var today = DayKeyOf(effectiveNow);
             if (today != this.currentDayKey)
             {
                 this.currentDayKey = today;
@@ -107,7 +118,7 @@ public sealed class SessionUsageTracker
                 string.Equals(this.lastForegroundKey, foregroundAppKey, StringComparison.Ordinal))
             {
                 // Same app as the previous tick: it was open continuously across the interval.
-                var delta = nowMs - state.LastTickMs;
+                var delta = effectiveNow - state.LastTickMs;
                 if (delta > ResetGapMs)
                 {
                     // The tick loop stalled past the reset gap: the session starts over.
@@ -120,14 +131,14 @@ public sealed class SessionUsageTracker
                     this.dirty = true;
                 }
             }
-            else if (state.LastTickMs > 0 && nowMs - state.LastTickMs > ResetGapMs)
+            else if (state.LastTickMs > 0 && effectiveNow - state.LastTickMs > ResetGapMs)
             {
                 // The app is (re)becoming foreground after being away too long: fresh session.
                 state.MsToday = 0;
                 this.dirty = true;
             }
 
-            state.LastTickMs = Math.Max(state.LastTickMs, nowMs); // ledger time never runs backwards
+            state.LastTickMs = Math.Max(state.LastTickMs, effectiveNow); // ledger time never runs backwards
             this.lastForegroundKey = foregroundAppKey;
             PersistIfDue();
         }
@@ -138,7 +149,8 @@ public sealed class SessionUsageTracker
     {
         lock (this.gate)
         {
-            var today = TodayKey();
+            var effectiveNow = EffectiveNowMs(nowMs);
+            var today = DayKeyOf(effectiveNow);
             if (today != this.currentDayKey)
             {
                 this.currentDayKey = today;
@@ -254,6 +266,38 @@ public sealed class SessionUsageTracker
         }
     }
 
+    /// <summary>Pauses session accrual and flushes pending state when the system suspends.</summary>
+    public void OnSystemSuspend(long? nowMs = null)
+    {
+        lock (this.gate)
+        {
+            _ = EffectiveNowMs(nowMs ?? NowMs());
+            this.lastForegroundKey = null;
+            this.suspended = true;
+            if (this.dirty)
+            {
+                PersistNow();
+            }
+        }
+    }
+
+    /// <summary>Re-anchors wall-clock and monotonic tick baselines when the system resumes.</summary>
+    public void OnSystemResume(long? nowMs = null)
+    {
+        lock (this.gate)
+        {
+            this.suspended = false;
+            var raw = nowMs ?? NowMs();
+            if (raw > this.lastWallMs)
+            {
+                this.lastWallMs = raw;
+            }
+
+            this.lastMonotonicTicks = Environment.TickCount64;
+            this.lastForegroundKey = null;
+        }
+    }
+
     private AppState GetOrCreate(string appKey, string today)
     {
         if (!this.apps.TryGetValue(appKey, out var state))
@@ -273,9 +317,40 @@ public sealed class SessionUsageTracker
         state.LastTickMs = 0;
     }
 
+    private long EffectiveNowMs(long rawNowMs)
+    {
+        var mono = Environment.TickCount64;
+        if (this.lastWallMs == 0)
+        {
+            this.lastWallMs = rawNowMs;
+            this.lastMonotonicTicks = mono;
+            return rawNowMs;
+        }
+
+        long effectiveNow;
+        if (rawNowMs < this.lastWallMs)
+        {
+            // Clock rolled back: advance using monotonic ticks so accrual never stalls
+            // and a backwards-midnight jump cannot reset MsToday.
+            var monoDelta = this.lastMonotonicTicks != 0 ? Math.Max(0L, mono - this.lastMonotonicTicks) : 0L;
+            effectiveNow = this.lastWallMs + monoDelta;
+        }
+        else
+        {
+            effectiveNow = rawNowMs;
+        }
+
+        this.lastWallMs = effectiveNow;
+        this.lastMonotonicTicks = mono;
+        return effectiveNow;
+    }
+
     private long NowMs() => this.time.GetUtcNow().ToUnixTimeMilliseconds();
 
-    private string TodayKey() => this.time.GetUtcNow().UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+    private string TodayKey() => DayKeyOf(EffectiveNowMs(NowMs()));
+
+    private static string DayKeyOf(long epochMs) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(epochMs).UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 
     private void Load()
     {
@@ -325,6 +400,10 @@ public sealed class SessionUsageTracker
                     LastTickMs = state.LastTickMs,
                     SessionLocked = state.SessionLocked,
                 };
+                if (state.LastTickMs > this.lastWallMs)
+                {
+                    this.lastWallMs = state.LastTickMs;
+                }
             }
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)

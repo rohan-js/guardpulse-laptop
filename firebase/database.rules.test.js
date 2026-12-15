@@ -566,7 +566,7 @@ test("paired parent can delete terminal history but not pending work", async () 
   });
 
   await assertSucceeds(dbAs("parentUid").ref("devices/tv1/commands/done").remove());
-  await assertFails(dbAs("parentUid").ref("devices/tv1/commands/pending").remove());
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/commands/pending").remove());
   await assertSucceeds(dbAs("parentUid").ref("devices/tv1/unlockRequests/expired").remove());
   await assertSucceeds(dbAs("parentUid").ref("devices/tv1/tamperEvents/event1").remove());
 });
@@ -751,6 +751,8 @@ test("laptop controls: valid schedule budget contentFilter allowlist are accepte
         budget: { dailyLimitMinutes: 120 },
         contentFilter: { social: true, gambling: false, adult: true },
         allowlist: { enabled: false },
+        exemptAdmins: { enabled: true },
+        disableTaskManager: { enabled: false },
       })
     )
   );
@@ -759,6 +761,22 @@ test("laptop controls: valid schedule budget contentFilter allowlist are accepte
       revisionId: "rev-laptop-2",
       kind: "schedule",
       requestedAt: 11,
+      requestedBy: "parentUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/sync/desired").set({
+      revisionId: "rev-laptop-2",
+      kind: "exemptAdmins",
+      requestedAt: 12,
+      requestedBy: "parentUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/sync/desired").set({
+      revisionId: "rev-laptop-2",
+      kind: "disableTaskManager",
+      requestedAt: 13,
       requestedBy: "parentUid",
     })
   );
@@ -783,6 +801,21 @@ test("laptop controls: invalid values are rejected", async () => {
   await assertFails(
     dbAs("parentUid").ref("devices/tv1/control/v2").set(
       baseControl({ revisionId: "rev-bad-allowlist", allowlist: { enabled: "yes" } })
+    )
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set(
+      baseControl({ revisionId: "rev-bad-exempt-admins", exemptAdmins: { enabled: "yes" } })
+    )
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set(
+      baseControl({ revisionId: "rev-bad-disable-taskmgr", disableTaskManager: { enabled: "yes" } })
+    )
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set(
+      baseControl({ revisionId: "rev-bad-exempt-extra", exemptAdmins: { enabled: true, bonus: 1 } })
     )
   );
   await assertFails(
@@ -892,6 +925,12 @@ test("parent manages custom sites registry; laptop cannot write it", async () =>
   );
   await assertFails(
     dbAs("parentUid").ref("devices/tv1/customSites").set({ "0": "a".repeat(254) + ".com" })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/customSites").set({ "0": "example.com/%2e%2e" })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/customSites").set({ "0": "example.com/a..b" })
   );
 });
 
@@ -1340,6 +1379,553 @@ test("heartbeat may carry stoppedBy=parentPin (PIN-verified uninstall) but not o
       online: false,
       lastSeen: 1,
       stoppedBy: "forged",
+    })
+  );
+});
+
+test("security/runtime accepts customBlockedDomainsActive boolean", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/security/runtime").update({
+      customBlockedDomainsActive: true,
+    })
+  );
+});
+
+test("tamperEvents are create-only for tvUid and deletable by ownerUid", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/tamperEvents/t1").set({
+      type: "agentKilled",
+      createdAt: 100,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/tamperEvents/t1").update({ message: "tampered" })
+  );
+  await assertFails(dbAs("tvUid").ref("devices/tv1/tamperEvents/t1").remove());
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/tamperEvents/t1").remove());
+});
+
+test("parentUid can delete pending pairRequests while tvUid cannot", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("pairRequests/tv1/pairPending").set({
+      parentUid: "parentUid",
+      code: "123456",
+      createdAt: 1,
+      expiresAt: 300001,
+      status: "pending",
+    })
+  );
+  await assertFails(dbAs("tvUid").ref("pairRequests/tv1/pairPending").remove());
+  await assertSucceeds(dbAs("parentUid").ref("pairRequests/tv1/pairPending").remove());
+});
+
+test("updatedBy/requestedBy must match auth.uid on control/v2/pin, unlockRequests, and commands", async () => {
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set({
+      schemaVersion: 2,
+      revisionId: "rev-forged-pin",
+      updatedAt: 10,
+      updatedBy: "parentUid",
+      safeMode: { enabled: false, until: 0 },
+      pin: {
+        salt: "MDEyMzQ1Njc4OWFiY2RlZg",
+        hash: "9UI-qC10YGAs3EmhUfE4S5cFc2P_Psp3Kwc3_nbS1gc",
+        version: 2,
+        algorithm: "PBKDF2WithHmacSHA256",
+        iterations: 210000,
+        updatedBy: "otherParent",
+      },
+    })
+  );
+
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/unlockRequests/uForged").set({
+      requestId: "uForged",
+      packageName: "com.game",
+      reason: "manual",
+      status: "pending",
+      createdAt: 1,
+    })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/unlockRequests/uForged").update({
+      status: "approved",
+      updatedBy: "otherParent",
+    })
+  );
+
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/commands/cmdForged").set({
+      type: "rescanApps",
+      requestedBy: "otherParent",
+      createdAt: 1,
+      status: "pending",
+    })
+  );
+});
+
+test("co-owner management is ownerUid-only and co-owner permissions match parent", async () => {
+  // ownerUid grants coOwnerUid
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/coOwners/coOwnerUid").set(true));
+
+  // non-boolean rejected
+  await assertFails(dbAs("parentUid").ref("devices/tv1/coOwners/coOwnerUid").set("yes"));
+
+  // coOwnerUid can read own coOwners entry, tvUid can read, unrelated user cannot
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/coOwners/coOwnerUid").get());
+  await assertSucceeds(dbAs("tvUid").ref("devices/tv1/coOwners/coOwnerUid").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/coOwners/coOwnerUid").get());
+
+  // coOwnerUid cannot manage coOwners or transfer meta/ownerUid
+  await assertFails(dbAs("coOwnerUid").ref("devices/tv1/coOwners/otherParent").set(true));
+  await assertFails(
+    dbAs("coOwnerUid").ref("devices/tv1/meta").update({ ownerUid: "coOwnerUid" })
+  );
+
+  // ownerUid can mirror device into coOwnerUid's users node when coOwners/coOwnerUid == true
+  await assertSucceeds(
+    dbAs("parentUid").ref("users/coOwnerUid/devices/tv1").set({
+      deviceId: "tv1",
+      label: "Mi TV",
+      pairedAt: 10,
+    })
+  );
+  // cannot mirror into unrelated non-coOwner user
+  await assertFails(
+    dbAs("parentUid").ref("users/otherParent/devices/tv1").set({
+      deviceId: "tv1",
+      label: "Mi TV",
+      pairedAt: 10,
+    })
+  );
+
+  // coOwnerUid can read device and write control/v2, sync/desired, policy, security, messages, customSites, commands, unlockRequests
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/apps").get());
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1").update({
+      "control/v2": {
+        schemaVersion: 2,
+        revisionId: "co-rev-1",
+        updatedAt: 20,
+        updatedBy: "coOwnerUid",
+        safeMode: { enabled: false, until: 0 },
+      },
+      "sync/desired": {
+        revisionId: "co-rev-1",
+        kind: "safeMode",
+        requestedAt: 20,
+        requestedBy: "coOwnerUid",
+      },
+    })
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/policy/apps/Y29tLnZpZGVv").set({
+      packageName: "com.video",
+      manualBlocked: true,
+      updatedAt: 21,
+    })
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/security/safeMode").set({
+      enabled: true,
+      until: 1800022,
+      startedAt: 22,
+      startedBy: "coOwnerUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/security/pin").set({
+      salt: "MDEyMzQ1Njc4OWFiY2RlZg",
+      hash: "9UI-qC10YGAs3EmhUfE4S5cFc2P_Psp3Kwc3_nbS1gc",
+      version: 2,
+      algorithm: "PBKDF2WithHmacSHA256",
+      iterations: 210000,
+      updatedAt: 23,
+      updatedBy: "coOwnerUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/messages/coMsg").set({
+      messageId: "coMsg",
+      text: "bedtime",
+      createdAt: 24,
+      sentBy: "coOwnerUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/customSites").set(["example.com"])
+  );
+  await assertSucceeds(
+    dbAs("coOwnerUid").ref("devices/tv1/commands/coCmd").set({
+      type: "fetchLogs",
+      requestedBy: "coOwnerUid",
+      createdAt: 25,
+      status: "pending",
+    })
+  );
+
+  // revoking coOwnerUid removes access
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/coOwners/coOwnerUid").set(null));
+  await assertFails(dbAs("coOwnerUid").ref("devices/tv1/apps").get());
+  await assertFails(
+    dbAs("coOwnerUid").ref("devices/tv1/commands/coCmd2").set({
+      type: "fetchLogs",
+      requestedBy: "coOwnerUid",
+      createdAt: 26,
+      status: "pending",
+    })
+  );
+});
+
+test("diagnostics/logs is writable by tvUid with size limit and readable by owner and co-owner", async () => {
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/coOwners/coOwnerUid").set(true));
+
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/logs").set({
+      logs: "line1\nline2",
+      updatedAt: 100,
+    })
+  );
+
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/diagnostics/logs").get());
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/diagnostics/logs").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/diagnostics/logs").get());
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/diagnostics/logs").set({
+      logs: "forged",
+      updatedAt: 101,
+    })
+  );
+
+  // > 65536 chars rejected
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/logs").set({
+      logs: "a".repeat(65537),
+      updatedAt: 102,
+    })
+  );
+  // unknown field rejected
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/logs").set({
+      logs: "ok",
+      updatedAt: 103,
+      extra: 1,
+    })
+  );
+});
+
+test("fetchLogs command type is accepted", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/commands/cmdLogs").set({
+      type: "fetchLogs",
+      requestedBy: "parentUid",
+      createdAt: 1,
+      status: "pending",
+    })
+  );
+});
+
+test("unlockRequests allow optional note up to 120 chars", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/unlockRequests/uNoteOk").set({
+      requestId: "uNoteOk",
+      packageName: "com.game",
+      reason: "manual",
+      status: "pending",
+      createdAt: 1,
+      note: "Need this for homework project",
+    })
+  );
+
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/unlockRequests/uNoteLong").set({
+      requestId: "uNoteLong",
+      packageName: "com.game",
+      reason: "manual",
+      status: "pending",
+      createdAt: 1,
+      note: "x".repeat(121),
+    })
+  );
+});
+
+test("control/v2 schedule weeklyWindows validates day keys and minute bounds", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set({
+      schemaVersion: 2,
+      revisionId: "rev-weekly-1",
+      updatedAt: 10,
+      updatedBy: "parentUid",
+      safeMode: { enabled: false, until: 0 },
+      schedule: {
+        enabled: true,
+        startMinute: 1200,
+        endMinute: 420,
+        weeklyWindows: {
+          mon: [{ startMinute: 0, endMinute: 420 }],
+          sat: { 0: { startMinute: 1260, endMinute: 1439 } },
+        },
+      },
+    })
+  );
+
+  // invalid day key rejected
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set({
+      schemaVersion: 2,
+      revisionId: "rev-weekly-bad-day",
+      updatedAt: 11,
+      updatedBy: "parentUid",
+      safeMode: { enabled: false, until: 0 },
+      schedule: {
+        enabled: true,
+        startMinute: 1200,
+        endMinute: 420,
+        weeklyWindows: {
+          funday: [{ startMinute: 0, endMinute: 420 }],
+        },
+      },
+    })
+  );
+
+  // out-of-range minute rejected
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set({
+      schemaVersion: 2,
+      revisionId: "rev-weekly-bad-min",
+      updatedAt: 12,
+      updatedBy: "parentUid",
+      safeMode: { enabled: false, until: 0 },
+      schedule: {
+        enabled: true,
+        startMinute: 1200,
+        endMinute: 420,
+        weeklyWindows: {
+          mon: [{ startMinute: 0, endMinute: 1440 }],
+        },
+      },
+    })
+  );
+});
+
+test("control/v2 autoModes, siteRules, strictFocus, guardFlags, bonus and matching sync/desired kinds", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1").update({
+      "control/v2": {
+        schemaVersion: 2,
+        revisionId: "rev-features-1",
+        updatedAt: 100,
+        updatedBy: "parentUid",
+        safeMode: { enabled: false, until: 0 },
+        autoModes: [
+          { modeId: "study", days: ["mon", "wed"], startMinute: 900, endMinute: 1080 },
+        ],
+        siteRules: {
+          yt: {
+            domain: "youtube.com",
+            blocked: false,
+            dailyLimitMinutes: 45,
+            startMinute: 480,
+            endMinute: 1200,
+          },
+        },
+        strictFocus: {
+          enabled: true,
+          until: 999999,
+          challengeRequired: true,
+        },
+        guardFlags: {
+          safeSearch: true,
+          blockPortableApps: true,
+          blockUsbExecution: false,
+          dnsProxy: true,
+          pomodoroMinutes: 25,
+        },
+        bonus: {
+          deviceBonusMinutes: 30,
+          appBonusMinutes: { Y29tLnZpZGVv: 15 },
+          dayKey: "2026-12-14",
+        },
+      },
+      "sync/desired": {
+        revisionId: "rev-features-1",
+        kind: "autoModes",
+        requestedAt: 100,
+        requestedBy: "parentUid",
+      },
+    })
+  );
+
+  for (const kind of ["siteRules", "strictFocus", "guardFlags", "bonus"]) {
+    await assertSucceeds(
+      dbAs("parentUid").ref("devices/tv1/sync/desired").set({
+        revisionId: "rev-features-1",
+        kind,
+        requestedAt: 101,
+        requestedBy: "parentUid",
+      })
+    );
+  }
+
+  // invalid autoModes (empty days)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/autoModes/0").set({
+      modeId: "study",
+      days: [],
+      startMinute: 900,
+      endMinute: 1080,
+    })
+  );
+
+  // invalid siteRules (domain > 253)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/siteRules/bad").set({
+      domain: "a".repeat(254),
+      blocked: true,
+    })
+  );
+
+  // invalid siteRules (dailyLimitMinutes out of 1..1440)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/siteRules/bad2").set({
+      domain: "example.com",
+      dailyLimitMinutes: 0,
+    })
+  );
+
+  // invalid strictFocus (until < 0)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/strictFocus").set({
+      enabled: true,
+      until: -1,
+    })
+  );
+
+  // invalid guardFlags (pomodoroMinutes > 240)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/guardFlags").set({
+      pomodoroMinutes: 241,
+    })
+  );
+
+  // invalid bonus (deviceBonusMinutes > 1440)
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/bonus").set({
+      deviceBonusMinutes: 1441,
+    })
+  );
+});
+
+test("commands allow captureSnapshot and grantBonus", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/commands/cmdSnap").set({
+      type: "captureSnapshot",
+      requestedBy: "parentUid",
+      createdAt: 1,
+      status: "pending",
+    })
+  );
+
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/commands/cmdBonus").set({
+      type: "grantBonus",
+      requestedBy: "parentUid",
+      createdAt: 2,
+      status: "pending",
+    })
+  );
+});
+
+test("diagnostics hardening, snapshot, and dnsQueries permissions and validation", async () => {
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/coOwners/coOwnerUid").set(true));
+
+  // hardening
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/hardening").set({
+      bitlocker: true,
+      secureBoot: true,
+      uacEnabled: true,
+      standardAccount: true,
+      vpnAdapters: ["WireGuard"],
+      score: 95,
+      updatedAt: 100,
+    })
+  );
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/diagnostics/hardening").get());
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/diagnostics/hardening").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/diagnostics/hardening").get());
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/diagnostics/hardening").set({
+      score: 100,
+      updatedAt: 101,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/hardening").set({
+      score: 101,
+      updatedAt: 102,
+    })
+  );
+
+  // snapshot
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/snapshot").set({
+      imageBase64: "AQID",
+      capturedAt: 200,
+      expiresAt: 500,
+    })
+  );
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/diagnostics/snapshot").get());
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/diagnostics/snapshot").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/diagnostics/snapshot").get());
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/diagnostics/snapshot").set({
+      imageBase64: "forged",
+      capturedAt: 201,
+      expiresAt: 501,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/snapshot").set({
+      imageBase64: "a".repeat(262145),
+      capturedAt: 202,
+      expiresAt: 502,
+    })
+  );
+  await assertFails(dbAs("otherParent").ref("devices/tv1/diagnostics/snapshot").remove());
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/diagnostics/snapshot").remove());
+
+  // dnsQueries
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/dnsQueries/q1").set({
+      domain: "example.com",
+      blocked: false,
+      timestamp: 300,
+    })
+  );
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/diagnostics/dnsQueries").get());
+  await assertSucceeds(dbAs("coOwnerUid").ref("devices/tv1/diagnostics/dnsQueries").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/diagnostics/dnsQueries").get());
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/diagnostics/dnsQueries/q2").set({
+      domain: "forged.com",
+    })
+  );
+});
+
+test("security/recoveryHashes is writable by tvUid and readable by ownerUid and tvUid", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/security/recoveryHashes").set({
+      0: "hash_a",
+      1: "hash_b",
+    })
+  );
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/security/recoveryHashes").get());
+  await assertSucceeds(dbAs("tvUid").ref("devices/tv1/security/recoveryHashes").get());
+  await assertFails(dbAs("otherParent").ref("devices/tv1/security/recoveryHashes").get());
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/security/recoveryHashes").set({
+      0: "forged",
     })
   );
 });

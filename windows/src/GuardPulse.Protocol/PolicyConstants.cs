@@ -25,6 +25,9 @@ public static class PolicyConstants
     public const string COMMAND_RESET_TODAY = "resetToday";
     public const string COMMAND_UNPAIR = "unpair";
     public const string COMMAND_OPEN_SETUP = "openSetup";
+    public const string COMMAND_FETCH_LOGS = "fetchLogs";
+    public const string COMMAND_CAPTURE_SNAPSHOT = "captureSnapshot";
+    public const string COMMAND_GRANT_BONUS = "grantBonus";
 
     public const string COMMAND_PENDING = "pending";
     public const string COMMAND_RUNNING = "running";
@@ -89,6 +92,13 @@ public static class PolicyConstants
     public const string REVISION_CONTENT_FILTER = "contentFilter";
     public const string REVISION_ALLOWLIST = "allowlist";
     public const string REVISION_CUSTOM_DOMAINS = "customBlockedDomains";
+    public const string REVISION_EXEMPT_ADMINS = "exemptAdmins";
+    public const string REVISION_DISABLE_TASK_MANAGER = "disableTaskManager";
+    public const string REVISION_AUTO_MODES = "autoModes";
+    public const string REVISION_SITE_RULES = "siteRules";
+    public const string REVISION_STRICT_FOCUS = "strictFocus";
+    public const string REVISION_GUARD_FLAGS = "guardFlags";
+    public const string REVISION_BONUS = "bonus";
 
     public const string TAMPER_ADMIN_DISABLE_REQUESTED = "adminDisableRequested";
     public const string TAMPER_ADMIN_DISABLED = "adminDisabled";

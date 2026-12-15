@@ -3,6 +3,7 @@ namespace GuardPulse.Protocol;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -57,6 +58,18 @@ public static class ControlProtocol
         PolicyConstants.REVISION_CONTENT_FILTER,
         PolicyConstants.REVISION_ALLOWLIST,
         PolicyConstants.REVISION_CUSTOM_DOMAINS,
+        PolicyConstants.REVISION_EXEMPT_ADMINS,
+        PolicyConstants.REVISION_DISABLE_TASK_MANAGER,
+        PolicyConstants.REVISION_AUTO_MODES,
+        PolicyConstants.REVISION_SITE_RULES,
+        PolicyConstants.REVISION_STRICT_FOCUS,
+        PolicyConstants.REVISION_GUARD_FLAGS,
+        PolicyConstants.REVISION_BONUS,
+    };
+
+    private static readonly HashSet<string> WeekDayKeys = new HashSet<string>
+    {
+        "mon", "tue", "wed", "thu", "fri", "sat", "sun",
     };
 
     // 16 bytes -> 22 base64url chars; 32 bytes -> 43 base64url chars.
@@ -345,7 +358,9 @@ public static class ControlProtocol
                 throw Fail("Schedule window is out of range");
             }
 
-            schedule = new ControlSchedule(scheduleEnabled.Value, (int)startMinute.Value, (int)endMinute.Value);
+            var weeklyWindows = ParseWeeklyWindows(GetChild(scheduleElement, "weeklyWindows"));
+
+            schedule = new ControlSchedule(scheduleEnabled.Value, (int)startMinute.Value, (int)endMinute.Value, weeklyWindows);
         }
 
         ControlBudget? budget = null;
@@ -391,12 +406,20 @@ public static class ControlProtocol
         ControlCustomBlockedDomains? customBlockedDomains = null;
         if (Exists(root, "customBlockedDomains"))
         {
-            var arr = GetChild(root, "customBlockedDomains");
-            if (arr.ValueKind == JsonValueKind.Array)
+            var node = GetChild(root, "customBlockedDomains");
+            IEnumerable<JsonElement>? items = node.ValueKind switch
+            {
+                JsonValueKind.Array => node.EnumerateArray(),
+                JsonValueKind.Object => node.EnumerateObject()
+                    .OrderBy(p => int.TryParse(p.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx) ? idx : int.MaxValue)
+                    .Select(p => p.Value),
+                _ => null
+            };
+            if (items != null)
             {
                 var domains = new List<string>();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var item in arr.EnumerateArray())
+                foreach (var item in items)
                 {
                     if (item.ValueKind != JsonValueKind.String) continue;
                     var raw = item.GetString()?.Trim() ?? "";
@@ -419,6 +442,36 @@ public static class ControlProtocol
             }
         }
 
+        ControlExemptAdmins? exemptAdmins = null;
+        if (Exists(root, "exemptAdmins"))
+        {
+            var exemptAdminsEnabled = GetBool(GetChild(root, "exemptAdmins"), "enabled");
+            if (exemptAdminsEnabled == null)
+            {
+                throw Fail("ExemptAdmins enabled flag is missing");
+            }
+
+            exemptAdmins = new ControlExemptAdmins(exemptAdminsEnabled.Value);
+        }
+
+        ControlDisableTaskManager? disableTaskManager = null;
+        if (Exists(root, "disableTaskManager"))
+        {
+            var disableTaskManagerEnabled = GetBool(GetChild(root, "disableTaskManager"), "enabled");
+            if (disableTaskManagerEnabled == null)
+            {
+                throw Fail("DisableTaskManager enabled flag is missing");
+            }
+
+            disableTaskManager = new ControlDisableTaskManager(disableTaskManagerEnabled.Value);
+        }
+
+        var autoModes = ParseAutoModes(GetChild(root, "autoModes"));
+        var siteRules = ParseSiteRules(GetChild(root, "siteRules"));
+        var strictFocus = ParseStrictFocus(GetChild(root, "strictFocus"));
+        var guardFlags = ParseGuardFlags(GetChild(root, "guardFlags"));
+        var bonus = ParseBonus(GetChild(root, "bonus"));
+
         return new ControlSnapshotV2(
             revisionId,
             GetLong(root, "updatedAt"),
@@ -432,7 +485,14 @@ public static class ControlProtocol
             budget,
             contentFilter,
             allowlist,
-            customBlockedDomains);
+            customBlockedDomains,
+            exemptAdmins,
+            disableTaskManager,
+            autoModes,
+            siteRules,
+            strictFocus,
+            guardFlags,
+            bonus);
     }
 
     private static bool RequiredBool(JsonElement parent, string name, string message)
@@ -816,6 +876,270 @@ public static class ControlProtocol
         }
 
         return s;
+    }
+
+    private static IEnumerable<JsonElement>? EnumerateArrayOrSparseObject(JsonElement node)
+    {
+        return node.ValueKind switch
+        {
+            JsonValueKind.Array => node.EnumerateArray(),
+            JsonValueKind.Object => node.EnumerateObject()
+                .OrderBy(p => int.TryParse(p.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx) ? idx : int.MaxValue)
+                .Select(p => p.Value),
+            _ => null
+        };
+    }
+
+    private static IReadOnlyDictionary<string, IReadOnlyList<ControlTimeWindow>>? ParseWeeklyWindows(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<string, IReadOnlyList<ControlTimeWindow>>();
+        foreach (var dayProp in element.EnumerateObject())
+        {
+            var dayKey = dayProp.Name.Trim().ToLowerInvariant();
+            if (!WeekDayKeys.Contains(dayKey))
+            {
+                continue;
+            }
+
+            var items = EnumerateArrayOrSparseObject(dayProp.Value);
+            if (items == null)
+            {
+                continue;
+            }
+
+            var windows = new List<ControlTimeWindow>();
+            foreach (var item in items)
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                var start = GetLong(item, "startMinute");
+                var end = GetLong(item, "endMinute");
+                if (start == null || end == null)
+                {
+                    throw Fail("Schedule window is missing");
+                }
+
+                if (start < 0 || start > 1439 || end < 0 || end > 1439)
+                {
+                    throw Fail("Schedule window is out of range");
+                }
+
+                windows.Add(new ControlTimeWindow((int)start.Value, (int)end.Value));
+            }
+
+            if (windows.Count > 0)
+            {
+                result[dayKey] = windows;
+            }
+        }
+
+        return result.Count > 0 ? result : null;
+    }
+
+    private static IReadOnlyList<ControlAutoModeRule>? ParseAutoModes(JsonElement element)
+    {
+        var items = EnumerateArrayOrSparseObject(element);
+        if (items == null)
+        {
+            return null;
+        }
+
+        var result = new List<ControlAutoModeRule>();
+        foreach (var item in items)
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var modeId = GetString(item, "modeId")?.Trim();
+            if (string.IsNullOrEmpty(modeId))
+            {
+                continue;
+            }
+
+            var daysItems = EnumerateArrayOrSparseObject(GetChild(item, "days"));
+            if (daysItems == null)
+            {
+                continue;
+            }
+
+            var days = new List<string>();
+            foreach (var d in daysItems)
+            {
+                if (d.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
+                var day = d.GetString()?.Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(day))
+                {
+                    days.Add(day!);
+                }
+            }
+
+            if (days.Count == 0)
+            {
+                continue;
+            }
+
+            var start = GetLong(item, "startMinute");
+            var end = GetLong(item, "endMinute");
+            if (start == null || end == null || start < 0 || start > 1439 || end < 0 || end > 1439)
+            {
+                continue;
+            }
+
+            result.Add(new ControlAutoModeRule(modeId!, days, (int)start.Value, (int)end.Value));
+        }
+
+        return result.Count > 0 ? result : null;
+    }
+
+    private static IReadOnlyDictionary<string, ControlSiteRule>? ParseSiteRules(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<string, ControlSiteRule>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prop in element.EnumerateObject())
+        {
+            var item = prop.Value;
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var rawDomain = GetString(item, "domain");
+            if (string.IsNullOrWhiteSpace(rawDomain))
+            {
+                continue;
+            }
+
+            var domain = NormalizeCustomDomainWithPath(rawDomain!);
+            if (domain == null)
+            {
+                continue;
+            }
+
+            var blocked = GetBool(item, "blocked") ?? false;
+
+            int? dailyLimit = null;
+            if (Exists(item, "dailyLimitMinutes"))
+            {
+                var raw = GetLong(item, "dailyLimitMinutes");
+                if (raw != null && raw >= 1 && raw <= PolicyConstants.MAX_DAILY_LIMIT_MINUTES)
+                {
+                    dailyLimit = (int)raw.Value;
+                }
+            }
+
+            int? startMinute = null;
+            int? endMinute = null;
+            var rawStart = GetLong(item, "startMinute");
+            var rawEnd = GetLong(item, "endMinute");
+            if (rawStart != null && rawEnd != null
+                && rawStart >= 0 && rawStart <= 1439
+                && rawEnd >= 0 && rawEnd <= 1439)
+            {
+                startMinute = (int)rawStart.Value;
+                endMinute = (int)rawEnd.Value;
+            }
+
+            result[domain] = new ControlSiteRule(domain, blocked, dailyLimit, startMinute, endMinute);
+        }
+
+        return result.Count > 0 ? result : null;
+    }
+
+    private static ControlStrictFocus? ParseStrictFocus(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var enabled = GetBool(element, "enabled") ?? false;
+        var until = GetLong(element, "until") ?? 0L;
+        var challengeRequired = GetBool(element, "challengeRequired") ?? true;
+        return new ControlStrictFocus(enabled, until, challengeRequired);
+    }
+
+    private static ControlGuardFlags? ParseGuardFlags(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var safeSearch = GetBool(element, "safeSearch") ?? false;
+        var blockPortableApps = GetBool(element, "blockPortableApps") ?? false;
+        var blockUsbExecution = GetBool(element, "blockUsbExecution") ?? false;
+        var dnsProxy = GetBool(element, "dnsProxy") ?? true;
+        var rawPomodoro = GetLong(element, "pomodoroMinutes") ?? 0L;
+        var pomodoroMinutes = rawPomodoro >= 0 && rawPomodoro <= PolicyConstants.MAX_DAILY_LIMIT_MINUTES
+            ? (int)rawPomodoro
+            : 0;
+        return new ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes);
+    }
+
+    private static ControlBonusGrants? ParseBonus(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var rawDevice = GetLong(element, "deviceBonusMinutes") ?? 0L;
+        var deviceBonusMinutes = rawDevice >= 0 && rawDevice <= PolicyConstants.MAX_DAILY_LIMIT_MINUTES
+            ? (int)rawDevice
+            : 0;
+
+        Dictionary<string, int>? appBonusMinutes = null;
+        var appsNode = GetChild(element, "appBonusMinutes");
+        if (appsNode.ValueKind == JsonValueKind.Object)
+        {
+            var map = new Dictionary<string, int>();
+            foreach (var prop in appsNode.EnumerateObject())
+            {
+                var mins = GetLong(appsNode, prop.Name);
+                if (mins == null || mins < 0 || mins > PolicyConstants.MAX_DAILY_LIMIT_MINUTES)
+                {
+                    continue;
+                }
+
+                string pkgName;
+                try
+                {
+                    pkgName = PackageKeys.Decode(prop.Name);
+                }
+                catch (Exception)
+                {
+                    pkgName = prop.Name;
+                }
+
+                map[pkgName] = (int)mins.Value;
+            }
+
+            if (map.Count > 0)
+            {
+                appBonusMinutes = map;
+            }
+        }
+
+        var dayKey = GetString(element, "dayKey");
+        return new ControlBonusGrants(deviceBonusMinutes, appBonusMinutes, dayKey);
     }
 
     private static ControlValidationException Fail(string message)

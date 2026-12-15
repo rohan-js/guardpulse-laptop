@@ -40,6 +40,20 @@ jobs:
         run: dotnet build windows/GuardPulse.Laptop.sln -c Release
       - name: Test
         run: dotnet test windows/GuardPulse.Laptop.sln -c Release --no-build
+      - name: Publish Service
+        run: dotnet publish windows/src/GuardPulse.Agent.Service/GuardPulse.Agent.Service.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/service
+      - name: Publish Session
+        run: dotnet publish windows/src/GuardPulse.Agent.Session/GuardPulse.Agent.Session.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/session
+
+  hosted-console:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Hosted console harness
+        run: node hosted/harness.js
 
   firebase-rules:
     runs-on: ubuntu-latest
@@ -60,3 +74,23 @@ jobs:
       - run: npm install --global firebase-tools
       - name: Firebase Realtime Database rules
         run: firebase emulators:exec --project guardpulse-parental-control-test --only database "npm --prefix firebase test"
+
+  windows-emulator-e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install --global firebase-tools
+      - name: Windows RTDB emulator E2E
+        env:
+          GUARDPULSE_RTDB_EMULATOR_URL: http://127.0.0.1:9000
+        run: firebase emulators:exec --project guardpulse-parental-control-test --only database "dotnet test windows/tests/GuardPulse.Agent.Core.Tests --filter EmulatorIntegration"

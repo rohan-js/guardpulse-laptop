@@ -2,8 +2,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 using Microsoft.Win32;
 
 /// <summary>
@@ -18,17 +20,17 @@ public static class BrowserPolicyManager
         @"SOFTWARE\Policies\Google\Chrome",
         @"SOFTWARE\Policies\Microsoft\Edge",
         @"SOFTWARE\Policies\BraveSoftware\Brave",
+        @"SOFTWARE\Policies\Opera Software",
+        @"SOFTWARE\Policies\Vivaldi",
     };
 
     public static void ApplyUrlBlocklist(IEnumerable<string> rawUrls)
     {
-        var patterns = rawUrls
-            .SelectMany(ToBrowserPatterns)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var removedAny = false;
 
-        // 1. Apply to Chromium browsers (Chrome, Edge, Brave)
+        // 1. Keep System DNS enforced (DnsOverHttpsMode = off) and remove any legacy
+        // URLBlocklist entries so browsers never cache a stale "blocked by your
+        // administrator" error after the parent unblocks a site.
         foreach (var basePath in ChromiumPolicyPaths)
         {
             try
@@ -37,55 +39,89 @@ public static class BrowserPolicyManager
                 if (baseKey == null) continue;
 
                 // Force the system resolver: with Secure DNS (DoH) enabled the browser
-                // resolves names over HTTPS and the hosts-file block is bypassed.
+                // resolves names over HTTPS and LocalDnsProxy/hosts are bypassed.
                 baseKey.SetValue("DnsOverHttpsMode", "off", RegistryValueKind.String);
 
-                if (patterns.Count == 0)
+                if (baseKey.OpenSubKey("URLBlocklist") is not null)
                 {
                     baseKey.DeleteSubKeyTree("URLBlocklist", throwOnMissingSubKey: false);
-                    continue;
-                }
-
-                using var blockKey = baseKey.CreateSubKey("URLBlocklist");
-                if (blockKey == null) continue;
-
-                // Clear old values to avoid stale entries
-                foreach (var valName in blockKey.GetValueNames())
-                {
-                    blockKey.DeleteValue(valName, false);
-                }
-
-                // Write entries: 1, 2, 3...
-                for (var i = 0; i < patterns.Count; i++)
-                {
-                    blockKey.SetValue((i + 1).ToString(), patterns[i], RegistryValueKind.String);
+                    removedAny = true;
                 }
             }
             catch { }
         }
 
-        // 2. Apply to Mozilla Firefox (WebsiteFilter + DoH off)
+        // 2. Apply to Mozilla Firefox (DoH off + remove legacy WebsiteFilter)
         try
         {
             using var ffBase = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox");
             if (ffBase != null)
             {
-                // Mozilla's policy schema maps DNSOverHTTPS to a boolean: a REG_SZ "false"
-                // is an invalid-typed policy Firefox silently ignores (DoH kept bypassing
-                // the hosts block). The registry representation of policy booleans is DWORD.
-                ffBase.SetValue("DNSOverHTTPS", 0, RegistryValueKind.DWord);
-                if (patterns.Count == 0)
+                // Mozilla's policy schema maps DNSOverHTTPS to an object subkey with
+                // Enabled=0 and Locked=1 (REG_DWORD); a top-level value is ignored.
+                ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
+                using var dohKey = ffBase.CreateSubKey("DNSOverHTTPS");
+                if (dohKey != null)
+                {
+                    dohKey.SetValue("Enabled", 0, RegistryValueKind.DWord);
+                    dohKey.SetValue("Locked", 1, RegistryValueKind.DWord);
+                }
+
+                if (ffBase.OpenSubKey("WebsiteFilter") is not null)
                 {
                     ffBase.DeleteSubKeyTree("WebsiteFilter", throwOnMissingSubKey: false);
-                }
-                else
-                {
-                    using var filterKey = ffBase.CreateSubKey("WebsiteFilter");
-                    filterKey?.SetValue("Block", patterns.ToArray(), RegistryValueKind.MultiString);
+                    removedAny = true;
                 }
             }
         }
         catch { }
+
+        // Notify running Chromium browsers once when clearing legacy URLBlocklist keys.
+        if (removedAny)
+        {
+            try
+            {
+                NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// Sets or clears DisableTaskMgr under HKU\&lt;SID&gt;\Software\Microsoft\Windows\CurrentVersion\Policies\System
+    /// ONLY for non-admin interactive sessions.
+    /// </summary>
+    public static void ApplyTaskManagerPolicy(bool disableForStandardUsers, IReadOnlyDictionary<int, bool> sessionIsAdmin)
+    {
+        foreach (var (sessionId, isAdmin) in sessionIsAdmin)
+        {
+            if (isAdmin) continue;
+            if (!NativeMethods.WTSQueryUserToken(sessionId, out var token) || token == IntPtr.Zero) continue;
+
+            try
+            {
+                using var identity = new WindowsIdentity(token);
+                var sid = identity.User?.Value;
+                if (string.IsNullOrWhiteSpace(sid)) continue;
+
+                var subKeyPath = $@"{sid}\Software\Microsoft\Windows\CurrentVersion\Policies\System";
+                if (disableForStandardUsers)
+                {
+                    using var key = Registry.Users.CreateSubKey(subKeyPath);
+                    key?.SetValue("DisableTaskMgr", 1, RegistryValueKind.DWord);
+                }
+                else
+                {
+                    using var key = Registry.Users.OpenSubKey(subKeyPath, writable: true);
+                    key?.DeleteValue("DisableTaskMgr", throwOnMissingValue: false);
+                }
+            }
+            catch { }
+            finally
+            {
+                NativeMethods.CloseHandle(token);
+            }
+        }
     }
 
     /// <summary>
@@ -107,6 +143,25 @@ public static class BrowserPolicyManager
                 : new[] { "." + s, ".www." + s };
         }
         return s.EndsWith("/*", StringComparison.Ordinal) ? new[] { s } : new[] { s, s + "/*" };
+    }
+
+    /// <summary>
+    /// Firefox WebsiteFilter\Block requires WebExtension Match Patterns:
+    /// *://host/*, *://www.host/* for domains, and *://host/path* for path rules.
+    /// </summary>
+    public static IReadOnlyList<string> ToFirefoxPatterns(string raw)
+    {
+        var s = ToBrowserPattern(raw);
+        if (string.IsNullOrWhiteSpace(s)) return Array.Empty<string>();
+        if (!s.Contains('/'))
+        {
+            return s.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+                ? new[] { $"*://{s}/*" }
+                : new[] { $"*://{s}/*", $"*://www.{s}/*" };
+        }
+        return s.EndsWith("*", StringComparison.Ordinal)
+            ? new[] { $"*://{s}" }
+            : new[] { $"*://{s}*" };
     }
 
     public static string ToBrowserPattern(string raw)
@@ -184,5 +239,80 @@ public static class BrowserPolicyManager
         }
 
         return true;
+    }
+
+    private const string DoTRuleName = "GuardPulse_Block_DoT";
+
+    /// <summary>
+    /// Creates or deletes the outbound Windows Firewall rule blocking DNS-over-TLS
+    /// (TCP/UDP port 853) so system-level DoT cannot bypass hosts-file site blocks.
+    /// </summary>
+    public static void ApplyNetworkDoTBlock(bool active)
+    {
+        RunNetsh($"advfirewall firewall delete rule name=\"{DoTRuleName}\"");
+        if (!active)
+        {
+            return;
+        }
+
+        RunNetsh($"advfirewall firewall add rule name=\"{DoTRuleName}\" dir=out action=block protocol=TCP remoteport=853");
+        RunNetsh($"advfirewall firewall add rule name=\"{DoTRuleName}\" dir=out action=block protocol=UDP remoteport=853");
+    }
+
+    /// <summary>
+    /// Enforces or clears Google SafeSearch (<c>ForceGoogleSafeSearch = 1</c>) and YouTube
+    /// Restricted Mode (<c>ForceYouTubeRestrict = 1</c>) across Chromium-based browsers
+    /// (Chrome, Edge, Brave, Opera, Vivaldi) in HKLM\SOFTWARE\Policies, then refreshes policy.
+    /// </summary>
+    public static void ApplySafeSearchPolicies(bool enabled)
+    {
+        foreach (var basePath in ChromiumPolicyPaths)
+        {
+            try
+            {
+                if (enabled)
+                {
+                    using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
+                    if (baseKey == null) continue;
+                    baseKey.SetValue("ForceGoogleSafeSearch", 1, RegistryValueKind.DWord);
+                    baseKey.SetValue("ForceYouTubeRestrict", 1, RegistryValueKind.DWord);
+                }
+                else
+                {
+                    using var baseKey = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
+                    if (baseKey == null) continue;
+                    baseKey.DeleteValue("ForceGoogleSafeSearch", throwOnMissingValue: false);
+                    baseKey.DeleteValue("ForceYouTubeRestrict", throwOnMissingValue: false);
+                }
+            }
+            catch { }
+        }
+
+        try
+        {
+            NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
+        }
+        catch { }
+    }
+
+    private static void RunNetsh(string arguments)
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = "netsh",
+                Arguments = arguments,
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            process?.WaitForExit(5_000);
+        }
+        catch
+        {
+            // best-effort firewall rule management
+        }
     }
 }

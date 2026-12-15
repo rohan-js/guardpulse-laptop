@@ -72,7 +72,8 @@ internal fun ActivityTab(
     history: List<ActivityHistoryEntry>,
     serverNow: Long,
     tamperEvents: List<TamperEvent> = emptyList(),
-    browser: BrowserState? = null
+    browser: BrowserState? = null,
+    dnsQueries: List<DnsQueryLog> = emptyList()
 ) {
     val now by visibleUsageClock(serverNow)
     var windowIndex by remember { mutableIntStateOf(0) }
@@ -93,8 +94,12 @@ internal fun ActivityTab(
         } else {
             item { NowOnDeviceCard(activity, now) }
             item { BrowserNowCard(browser, now) }
+            item { ParentChartsCard(history = history, browser = browser, serverNow = now) }
             item { WeeklyDigestCard(history, tamperEvents, now) }
             item { TodayBySiteCard(browser, now) }
+            if (dnsQueries.isNotEmpty()) {
+                item { DnsQueryLogCard(dnsQueries) }
+            }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ActivityWindow.entries.forEachIndexed { index, entry ->
@@ -125,6 +130,56 @@ internal fun ActivityTab(
                 }
             } else {
                 items(filtered) { entry -> ActivityHistoryCard(entry) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DnsQueryLogCard(dnsQueries: List<DnsQueryLog>) {
+    GuardCard {
+        Text(
+            "DNS Query Log",
+            style = MaterialTheme.typography.titleLarge,
+            color = GuardNavy,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            "Recent DNS lookups when the local DNS proxy is active.",
+            color = TextMuted,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+        )
+        dnsQueries.take(25).forEach { query ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        query.domain,
+                        color = GuardNavy,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (query.timestampMs > 0L) {
+                        Text(
+                            formatTimestamp(query.timestampMs),
+                            color = TextMuted,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+                Text(
+                    if (query.blocked) "BLOCKED" else "ALLOWED",
+                    color = if (query.blocked) AlertRed else ActionBlue,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

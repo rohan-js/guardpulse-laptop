@@ -44,11 +44,17 @@ namespace GuardPulse.Protocol
         int? Iterations = null,
         long? UpdatedAt = null);
 
+    /// <summary>A single time window in device-local minutes; start &gt; end wraps past midnight.</summary>
+    public sealed record ControlTimeWindow(
+        int StartMinute,
+        int EndMinute);
+
     /// <summary>Allowed-hours window in device-local minutes; start &gt; end wraps past midnight.</summary>
     public sealed record ControlSchedule(
         bool Enabled = false,
         int StartMinute = 0,
-        int EndMinute = 0);
+        int EndMinute = 0,
+        IReadOnlyDictionary<string, IReadOnlyList<ControlTimeWindow>>? WeeklyWindows = null);
 
     /// <summary>Whole-device daily screen-time budget in minutes.</summary>
     public sealed record ControlBudget(
@@ -69,6 +75,49 @@ namespace GuardPulse.Protocol
     public sealed record ControlCustomBlockedDomains(
         IReadOnlyList<string> Domains);
 
+    /// <summary>When enabled, Windows Administrator accounts are exempt from enforcement.</summary>
+    public sealed record ControlExemptAdmins(
+        bool Enabled = false);
+
+    /// <summary>When enabled, Task Manager is disabled in the child user's session.</summary>
+    public sealed record ControlDisableTaskManager(
+        bool Enabled = false);
+
+    /// <summary>Automatic mode activation rule by day of week and time window.</summary>
+    public sealed record ControlAutoModeRule(
+        string ModeId,
+        IReadOnlyList<string> Days,
+        int StartMinute,
+        int EndMinute);
+
+    /// <summary>Per-site rule supporting block, daily time limit, or allowed time window.</summary>
+    public sealed record ControlSiteRule(
+        string Domain,
+        bool Blocked = false,
+        int? DailyLimitMinutes = null,
+        int? StartMinute = null,
+        int? EndMinute = null);
+
+    /// <summary>Strict focus lockdown state with optional PIN/challenge requirement.</summary>
+    public sealed record ControlStrictFocus(
+        bool Enabled = false,
+        long Until = 0,
+        bool ChallengeRequired = true);
+
+    /// <summary>Additional hardening and productivity guard flags.</summary>
+    public sealed record ControlGuardFlags(
+        bool SafeSearch = false,
+        bool BlockPortableApps = false,
+        bool BlockUsbExecution = false,
+        bool DnsProxy = true,
+        int PomodoroMinutes = 0);
+
+    /// <summary>Temporary bonus screen-time grants for a given day.</summary>
+    public sealed record ControlBonusGrants(
+        int DeviceBonusMinutes = 0,
+        IReadOnlyDictionary<string, int>? AppBonusMinutes = null,
+        string? DayKey = null);
+
     /// <summary>The V2 control snapshot stored at devices/{id}/control/v2.</summary>
     public sealed record ControlSnapshotV2(
         string RevisionId,
@@ -83,7 +132,14 @@ namespace GuardPulse.Protocol
         ControlBudget? Budget = null,
         ControlContentFilter? ContentFilter = null,
         ControlAllowlist? Allowlist = null,
-        ControlCustomBlockedDomains? CustomBlockedDomains = null)
+        ControlCustomBlockedDomains? CustomBlockedDomains = null,
+        ControlExemptAdmins? ExemptAdmins = null,
+        ControlDisableTaskManager? DisableTaskManager = null,
+        IReadOnlyList<ControlAutoModeRule>? AutoModes = null,
+        IReadOnlyDictionary<string, ControlSiteRule>? SiteRules = null,
+        ControlStrictFocus? StrictFocus = null,
+        ControlGuardFlags? GuardFlags = null,
+        ControlBonusGrants? Bonus = null)
     {
         /// <summary>Convenience constructor mirroring the Kotlin defaults (empty maps, SafeMode off).</summary>
         public ControlSnapshotV2(string revisionId)

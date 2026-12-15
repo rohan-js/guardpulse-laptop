@@ -206,7 +206,7 @@ internal fun DevicesTab(
         }
         if (devices.isNotEmpty()) {
             item { GuardSectionTitle("Paired Devices", "${devices.count { it.online }} Active") }
-            items(devices) { device ->
+            items(devices, key = { it.deviceId }) { device ->
                 DeviceCard(
                     device = device,
                     selected = device.deviceId == selectedDeviceId,
@@ -321,10 +321,10 @@ internal fun DeviceCard(
             }
         }
 
-        var messageText by remember { mutableStateOf("") }
-        var sending by remember { mutableStateOf(false) }
-        var sendError by remember { mutableStateOf<String?>(null) }
-        var recentMessages by remember { mutableStateOf(listOf<Pair<String, Long>>()) }
+        var messageText by remember(device.deviceId) { mutableStateOf("") }
+        var sending by remember(device.deviceId) { mutableStateOf(false) }
+        var sendError by remember(device.deviceId) { mutableStateOf<String?>(null) }
+        var recentMessages by remember(device.deviceId) { mutableStateOf(listOf<Pair<String, Long>>()) }
         Row(
             Modifier.fillMaxWidth().padding(top = 12.dp),
             verticalAlignment = Alignment.CenterVertically

@@ -155,6 +155,15 @@ public sealed class SyncEngineReconcileTests
             this.values[key] = value;
         }
 
+        public void SetMany(IReadOnlyDictionary<string, string?> entries)
+        {
+            foreach (var (key, value) in entries)
+            {
+                if (value is null) this.values.Remove(key);
+                else Set(key, value);
+            }
+        }
+
         public void Delete(string key) => this.values.Remove(key);
     }
 

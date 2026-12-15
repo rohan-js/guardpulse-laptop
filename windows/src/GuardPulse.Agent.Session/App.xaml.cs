@@ -28,12 +28,14 @@ public partial class App : Application
     // Most recent app the SERVICE locked (survives HoldDesktop, where the wall's
     // display key is empty). Unlock restores/removes THIS key.
     private string? _lastLockedAppKey;
-    private long _suppressLockUntilTick;
 
     // Pin state from the service; remembered so a lazily created LockWindow gets the
     // latest values even if the pinState broadcast arrived before its first lock.
     private bool _pinConfigured;
     private long _pinBlockedUntilMs;
+    private bool _focusStrictActive;
+    private long _focusUntilMs;
+    private bool _focusChallengeRequired;
 
     // Service-offline fallback: when the pipe stays dead past the grace period the
     // agent locks rule-blocked apps on its own from the service's policy cache
@@ -41,6 +43,7 @@ public partial class App : Application
     private readonly DispatcherTimer _serviceWatch = new() { Interval = TimeSpan.FromSeconds(1) };
     private long _pipeDeadSinceTicks;
     private bool _fallbackLockVisible;
+    private volatile bool _isAdminSession;
     // Named Connected/pipe handlers so OnExit can unsubscribe them (Connected
     // handlers otherwise keep App alive via the pipe's event after teardown).
     private Action? _onPipeConnectedAdmin;
@@ -91,11 +94,9 @@ public partial class App : Application
         _hook.ForegroundChanged += appKey =>
         {
             if (appKey == "__agent__") return;
-            // Desktop-suppression for re-assert loops: while the service holds a
-            // lock verdict, shell minimize gestures momentarily bring the blocked
-            // app forward; suppressing local re-locks briefly avoids wall flicker
-            // while the service state (the sole unlock authority) settles.
-            if (Environment.TickCount64 < _suppressLockUntilTick) return;
+            // Brief re-entrancy guard (<=400ms) only while MinimizeBlockedApp is
+            // executing so minimizing a blocked window doesn't re-enter lock UI.
+            if (_lockWindow?.IsMinimizingBlockedApp == true) return;
 
             // While the pipe is up the service owns lock verdicts: the wall
             // follows the service's lock/unlock messages via _serviceLockedApps
@@ -115,7 +116,7 @@ public partial class App : Application
                 // Null cache = UNKNOWN policy state (service never wrote one):
                 // bypass tools stay locked (fail closed), everything else waits
                 // for the service instead of guessing from an empty list.
-                blockedReason = cache?.BlockedReasonFor(appKey) ?? PolicyCache.UnknownReasonFor(appKey);
+                blockedReason = cache?.BlockedReasonFor(appKey, _isAdminSession) ?? PolicyCache.UnknownReasonFor(appKey);
             }
 
             var isBlocked = blockedReason != null;
@@ -254,27 +255,11 @@ public partial class App : Application
         if (_lockWindow == null)
         {
             _lockWindow = new LockWindow(_pipe!);
-            _lockWindow.DesktopMinimized += OnWallDesktopMinimized;
             _lockWindow.UpdatePinState(_pinConfigured, _pinBlockedUntilMs);
+            _lockWindow.SetFocusState(_focusStrictActive, _focusUntilMs, _focusChallengeRequired);
         }
 
         return _lockWindow;
-    }
-
-    private void OnWallDesktopMinimized()
-    {
-        // 60s desktop-suppression for re-assert loops, based on service state:
-        // only suppress while the service still holds this app locked (known
-        // verdict); an unlocked app must re-lock immediately on next signal.
-        var key = _lockWindow?.CurrentAppKey;
-        if (!string.IsNullOrEmpty(key) && _serviceLockedApps.Contains(key))
-        {
-            _suppressLockUntilTick = Environment.TickCount64 + 60_000;
-        }
-        else
-        {
-            _suppressLockUntilTick = Environment.TickCount64 + 600;
-        }
     }
 
     private void OnPipeMessage(System.Text.Json.JsonElement message)
@@ -323,6 +308,31 @@ public partial class App : Application
                     _pinBlockedUntilMs = message.TryGetProperty("blockedUntilMs", out var blocked) ? blocked.GetInt64() : 0;
                     _lockWindow?.UpdatePinState(_pinConfigured, _pinBlockedUntilMs);
                     break;
+                case "focusState":
+                    _focusStrictActive = message.TryGetProperty("strictActive", out var sa) && sa.GetBoolean();
+                    _focusUntilMs = message.TryGetProperty("untilMs", out var fu) && fu.TryGetInt64(out var fuVal) ? fuVal : 0;
+                    _focusChallengeRequired = message.TryGetProperty("challengeRequired", out var cr) && cr.GetBoolean();
+                    _lockWindow?.SetFocusState(_focusStrictActive, _focusUntilMs, _focusChallengeRequired);
+                    break;
+                case "captureSnapshot":
+                {
+                    var snapReq = message.TryGetProperty("req", out var sr) ? sr.GetString() ?? "" : "";
+                    _ = Task.Run(() =>
+                    {
+                        string? imageBase64 = null;
+                        try
+                        {
+                            imageBase64 = LockWindow.CaptureBlurredDesktopBase64();
+                        }
+                        catch
+                        {
+                            // best effort
+                        }
+
+                        _pipe?.SendSnapshotResult(snapReq, imageBase64);
+                    });
+                    break;
+                }
                 case "openSetup":
                     ShowSetup();
                     break;
@@ -338,34 +348,8 @@ public partial class App : Application
                     break;
                 case "tabRules":
                 {
-                    var exactDomains = new List<string>();
-                    var domains = new List<string>();
-                    var paths = new List<string>();
-                    if (message.TryGetProperty("exactDomains", out var te) && te.ValueKind == System.Text.Json.JsonValueKind.Array)
-                    {
-                        foreach (var item in te.EnumerateArray())
-                        {
-                            if (item.GetString() is { Length: > 0 } ex) exactDomains.Add(ex);
-                        }
-                    }
-
-                    if (message.TryGetProperty("domains", out var td) && td.ValueKind == System.Text.Json.JsonValueKind.Array)
-                    {
-                        foreach (var item in td.EnumerateArray())
-                        {
-                            if (item.GetString() is { Length: > 0 } dm) domains.Add(dm);
-                        }
-                    }
-
-                    if (message.TryGetProperty("paths", out var tp) && tp.ValueKind == System.Text.Json.JsonValueKind.Array)
-                    {
-                        foreach (var item in tp.EnumerateArray())
-                        {
-                            if (item.GetString() is { Length: > 0 } pp) paths.Add(pp);
-                        }
-                    }
-
-                    _browserWatcher?.SetTabRules(new TabRules { ExactDomains = exactDomains, Domains = domains, Paths = paths });
+                    var (rules, blockPagePort) = ParseTabRulesPayload(message);
+                    _browserWatcher?.SetTabRules(rules, blockPagePort);
                     break;
                 }
                 case "showMessage":
@@ -376,6 +360,15 @@ public partial class App : Application
                     }
 
                     break;
+                case "activity":
+                {
+                    var remainingSummary = message.TryGetProperty("remainingSummary", out var rsEl)
+                        && rsEl.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? rsEl.GetString()
+                        : null;
+                    _tray?.UpdateRemainingSummary(remainingSummary);
+                    break;
+                }
             }
         });
     }
@@ -388,42 +381,58 @@ public partial class App : Application
             var reply = await _pipe.SendRequestAsync("tabRulesGet", new { }, TimeSpan.FromSeconds(4));
             if (reply is not System.Text.Json.JsonElement wrapped
                 || !wrapped.TryGetProperty("payload", out var payload)) return;
-            var exactDomains = new List<string>();
-            var domains = new List<string>();
-            var paths = new List<string>();
-            if (payload.ValueKind == System.Text.Json.JsonValueKind.Object)
-            {
-                if (payload.TryGetProperty("exactDomains", out var te) && te.ValueKind == System.Text.Json.JsonValueKind.Array)
-                {
-                    foreach (var item in te.EnumerateArray())
-                    {
-                        if (item.GetString() is { Length: > 0 } ex) exactDomains.Add(ex);
-                    }
-                }
-
-                if (payload.TryGetProperty("domains", out var td) && td.ValueKind == System.Text.Json.JsonValueKind.Array)
-                {
-                    foreach (var item in td.EnumerateArray())
-                    {
-                        if (item.GetString() is { Length: > 0 } dm) domains.Add(dm);
-                    }
-                }
-
-                if (payload.TryGetProperty("paths", out var tp) && tp.ValueKind == System.Text.Json.JsonValueKind.Array)
-                {
-                    foreach (var item in tp.EnumerateArray())
-                    {
-                        if (item.GetString() is { Length: > 0 } pp) paths.Add(pp);
-                    }
-                }
-            }
-
-            Dispatcher.Invoke(() => _browserWatcher?.SetTabRules(new TabRules { ExactDomains = exactDomains, Domains = domains, Paths = paths }));
+            var (rules, blockPagePort) = ParseTabRulesPayload(payload);
+            Dispatcher.Invoke(() => _browserWatcher?.SetTabRules(rules, blockPagePort));
         }
         catch
         {
             // service busy/unavailable; the next control apply re-broadcasts anyway
         }
+    }
+
+    private static (TabRules Rules, int BlockPagePort) ParseTabRulesPayload(System.Text.Json.JsonElement element)
+    {
+        var exactDomains = new List<string>();
+        var domains = new List<string>();
+        var paths = new List<string>();
+        var blockPagePort = 0;
+
+        if (element.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (element.TryGetProperty("exactDomains", out var te) && te.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in te.EnumerateArray())
+                {
+                    if (item.GetString() is { Length: > 0 } ex) exactDomains.Add(ex);
+                }
+            }
+
+            if (element.TryGetProperty("domains", out var td) && td.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in td.EnumerateArray())
+                {
+                    if (item.GetString() is { Length: > 0 } dm) domains.Add(dm);
+                }
+            }
+
+            if (element.TryGetProperty("paths", out var tp) && tp.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in tp.EnumerateArray())
+                {
+                    if (item.GetString() is { Length: > 0 } pp) paths.Add(pp);
+                }
+            }
+
+            if (element.TryGetProperty("blockPagePort", out var bp)
+                && bp.ValueKind == System.Text.Json.JsonValueKind.Number
+                && bp.TryGetInt32(out var port)
+                && port > 0)
+            {
+                blockPagePort = port;
+            }
+        }
+
+        return (new TabRules { ExactDomains = exactDomains, Domains = domains, Paths = paths }, blockPagePort);
     }
 
 
@@ -438,7 +447,9 @@ public partial class App : Application
         try
         {
             using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-            _pipe?.SendAdminState(GetElevationType(identity.Token) is 2 or 3);
+            var isAdmin = GetElevationType(identity.Token) is 2 or 3;
+            _isAdminSession = isAdmin;
+            _pipe?.SendAdminState(isAdmin);
         }
         catch (Exception)
         {
@@ -506,7 +517,7 @@ public partial class App : Application
         }
 
         var cache = PolicyCache.Load();
-        var reason = cache?.BlockedReasonFor(appKey) ?? PolicyCache.UnknownReasonFor(appKey);
+        var reason = cache?.BlockedReasonFor(appKey, _isAdminSession) ?? PolicyCache.UnknownReasonFor(appKey);
         if (reason is null)
         {
             // Foreground moved to an allowed app while offline: only ever lift a

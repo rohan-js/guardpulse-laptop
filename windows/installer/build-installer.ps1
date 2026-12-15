@@ -19,8 +19,6 @@ $InstallerDir = Join-Path $WinDir "installer"
 $PublishDir = Join-Path $InstallerDir "publish"
 $OutputDir = Join-Path $InstallerDir "Output"
 $Issc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-$LogoPng = Join-Path $Root "docs\assets\guardpulse-logo.png"
-$LogoIco = Join-Path $WinDir "assets\guardpulse-laptop.ico"
 
 Write-Host "=== GuardPulse Laptop Installer Build ===" -ForegroundColor Cyan
 
@@ -56,23 +54,33 @@ if ($issUrl -notlike "*$issProject*") { throw "installer.iss wizard prefill is i
 if ($propsUrl -and $propsProject -and ($propsUrl -notlike "*$propsProject*")) { throw "firebase.local.properties is incoherent: databaseUrl does not contain project '$propsProject'" }
 Write-Host "  OK (project $issProject)" -ForegroundColor Green
 
+# Version single-source: gradle.properties (guardpulse.versionName/versionCode) wins.
+$VersionName = $null
+$VersionCode = $null
+foreach ($line in (Get-Content (Join-Path $Root "gradle.properties"))) {
+    if ($line -match '^\s*guardpulse\.versionName\s*=\s*(.+?)\s*$') { $VersionName = $Matches[1] }
+    if ($line -match '^\s*guardpulse\.versionCode\s*=\s*(.+?)\s*$') { $VersionCode = $Matches[1] }
+}
+if ([string]::IsNullOrWhiteSpace($VersionName)) { throw "guardpulse.versionName not found in gradle.properties" }
+if ([string]::IsNullOrWhiteSpace($VersionCode)) { throw "guardpulse.versionCode not found in gradle.properties" }
+
 # --- 1. Publish both projects (clean: dotnet publish accumulates, so a
 #        removed feature would keep shipping from stale intermediates) ---
-Write-Host "`n[1/5] Publishing GuardPulse.Agent.Service..." -ForegroundColor Yellow
+Write-Host "`n[1/5] Publishing GuardPulse.Agent.Service ($VersionName)..." -ForegroundColor Yellow
 Remove-Item -Path (Join-Path $WinDir "publish\service") -Recurse -Force -ErrorAction SilentlyContinue
 & $DotNet publish (Join-Path $WinDir "src\GuardPulse.Agent.Service\GuardPulse.Agent.Service.csproj") `
     -c $Configuration -r win-x64 --self-contained `
-    -p:PublishReadyToRun=true --nologo -v q `
-    -o (Join-Path $WinDir "publish\service") 2>&1 | Out-Null
+    -p:PublishReadyToRun=true -p:Version=$VersionName --nologo -v q `
+    -o (Join-Path $WinDir "publish\service")
 if ($LASTEXITCODE -ne 0) { throw "Service publish failed ($LASTEXITCODE)" }
 Write-Host "  OK" -ForegroundColor Green
 
-Write-Host "[2/5] Publishing GuardPulse.Agent.Session..." -ForegroundColor Yellow
+Write-Host "[2/5] Publishing GuardPulse.Agent.Session ($VersionName)..." -ForegroundColor Yellow
 Remove-Item -Path (Join-Path $WinDir "publish\session") -Recurse -Force -ErrorAction SilentlyContinue
 & $DotNet publish (Join-Path $WinDir "src\GuardPulse.Agent.Session\GuardPulse.Agent.Session.csproj") `
     -c $Configuration -r win-x64 --self-contained `
-    -p:PublishReadyToRun=true --nologo -v q `
-    -o (Join-Path $WinDir "publish\session") 2>&1 | Out-Null
+    -p:PublishReadyToRun=true -p:Version=$VersionName --nologo -v q `
+    -o (Join-Path $WinDir "publish\session")
 if ($LASTEXITCODE -ne 0) { throw "Session publish failed ($LASTEXITCODE)" }
 Write-Host "  OK" -ForegroundColor Green
 
@@ -106,59 +114,16 @@ else {
 
 Write-Host "  OK ($((Get-ChildItem $PublishDir -File).Count) files)" -ForegroundColor Green
 
-# --- 3. Generate logo ICO if missing ---
-Write-Host "[4/5] Generating setup icon..." -ForegroundColor Yellow
-$SetupIcon = Join-Path $Root "docs\assets\guardpulse-logo.ico"
-if (-not (Test-Path $SetupIcon)) {
-    Add-Type -AssemblyName System.Drawing
-    $srcImg = [System.Drawing.Image]::FromFile($LogoPng)
-    $sizes = @(16, 24, 32, 48, 64, 128, 256)
-    $pngs = @()
-    foreach ($sz in $sizes) {
-        $bmp = New-Object System.Drawing.Bitmap($sz, $sz)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $g.Clear([System.Drawing.Color]::Transparent)
-        $g.DrawImage($srcImg, 0, 0, $sz, $sz)
-        $ms = New-Object System.IO.MemoryStream
-        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        $pngs += @{ Size = $sz; Bytes = $ms.ToArray() }
-        $bmp.Dispose(); $ms.Dispose()
-    }
-    $fs = [System.IO.File]::Create($SetupIcon)
-    $bw = New-Object System.IO.BinaryWriter($fs)
-    $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$pngs.Count)
-    $offset = 6 + 16 * $pngs.Count
-    foreach ($p in $pngs) {
-        $b = if ($p.Size -eq 256) { 0 } else { $p.Size }
-        $bw.Write([Byte]$b); $bw.Write([Byte]$b)
-        $bw.Write([Byte]0); $bw.Write([Byte]0)
-        $bw.Write([UInt16]1); $bw.Write([UInt16]32)
-        $bw.Write([UInt32]$p.Bytes.Length); $bw.Write([UInt32]$offset)
-        $offset += $p.Bytes.Length
-    }
-    foreach ($p in $pngs) { $bw.Write($p.Bytes) }
-    $bw.Close(); $fs.Close(); $srcImg.Dispose()
-    Write-Host "  Generated $SetupIcon" -ForegroundColor Green
-} else {
-    Write-Host "  Already exists" -ForegroundColor Green
-}
+# --- 3. Verify setup icon (matches SetupIconFile=..\..\docs\assets\neutral.ico in installer.iss) ---
+Write-Host "[4/5] Checking setup icon..." -ForegroundColor Yellow
+$SetupIcon = Join-Path $Root "docs\assets\neutral.ico"
+if (-not (Test-Path $SetupIcon)) { throw "Setup icon not found at $SetupIcon" }
+Write-Host "  OK ($SetupIcon)" -ForegroundColor Green
 
 # --- 4. Invoke ISCC ---
 Write-Host "[5/5] Building installer with Inno Setup..." -ForegroundColor Yellow
 $IssFile = Join-Path $InstallerDir "installer.iss"
 if (-not (Test-Path $Issc)) { throw "ISCC.exe not found at $Issc" }
-
-# Version single-source: gradle.properties (guardpulse.versionName/versionCode) wins.
-# ISCC /D overrides the #define defaults in installer.iss.
-$VersionName = $null
-$VersionCode = $null
-foreach ($line in (Get-Content (Join-Path $Root "gradle.properties"))) {
-    if ($line -match '^\s*guardpulse\.versionName\s*=\s*(.+?)\s*$') { $VersionName = $Matches[1] }
-    if ($line -match '^\s*guardpulse\.versionCode\s*=\s*(.+?)\s*$') { $VersionCode = $Matches[1] }
-}
-if ([string]::IsNullOrWhiteSpace($VersionName)) { throw "guardpulse.versionName not found in gradle.properties" }
-if ([string]::IsNullOrWhiteSpace($VersionCode)) { throw "guardpulse.versionCode not found in gradle.properties" }
 
 & $Issc /O"$OutputDir" /DAppVersion="$VersionName" /DAppVersionCode="$VersionCode" "$IssFile"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }

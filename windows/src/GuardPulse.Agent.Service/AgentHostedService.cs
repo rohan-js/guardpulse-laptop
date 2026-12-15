@@ -17,6 +17,7 @@
 // top of the contracted primitives (IFirebaseClient + FirebasePaths + PolicyConstants)
 // so this project compiles against the authoritative contract exactly.
 
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using GuardPulse.Agent.Core;
@@ -69,6 +70,15 @@ public sealed partial class AgentHostedService(
     private readonly IHostApplicationLifetime _lifetime = lifetime;
 
     private readonly object _gate = new(); // guards foreground/overlay state
+    private readonly object _enforcementGate = new(); // serializes EvaluateCurrentForeground / ApplyDecision / OnForegroundReceived
+    private readonly SemaphoreSlim _controlApplyGate = new(1, 1); // serializes HandleControlAppliedAsync writes/acks
+    private readonly SemaphoreSlim _pairPollGate = new(1, 1);
+    private readonly SemaphoreSlim _unlockPollGate = new(1, 1);
+    private readonly SemaphoreSlim _messagePollGate = new(1, 1);
+    private readonly SemaphoreSlim _commandPollGate = new(1, 1);
+    private readonly SemaphoreSlim _uninstallPermitGate = new(1, 1);
+    private readonly SemaphoreSlim _uninstallAttemptGate = new(1, 1);
+    private readonly SemaphoreSlim _sentinelEventGate = new(1, 1);
     private readonly object _labelLock = new();
     private readonly Dictionary<string, string> _labelByAppKey = new(StringComparer.OrdinalIgnoreCase);
     // Guards the SSE-vs-poll dedupe collections (_processedCommands,
@@ -105,6 +115,16 @@ public sealed partial class AgentHostedService(
     private Watchdog _watchdog = null!;
     private PinRetryGate _pinRetry = null!;
     private UninstallGate _uninstallGate = null!;
+    private LocalDnsProxy? _dnsProxy;
+    private BlockPageServer? _blockPageServer;
+    private DnsAdapterManager _dnsAdapter = null!;
+    private bool _dnsProxyActive;
+    private RecoveryCodeStore _recoveryCodes = null!;
+    private IReadOnlyList<string>? _pendingRecoveryPlainCodes;
+    private readonly HashSet<string> _knownVpnAdapters = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _lastSiteRuleBlockedDomains = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _siteRulesGate = new();
+    private bool _lastStrictFocusActive;
     private string _deviceId = "";
     private string _agentAppKey = "";
     private string? _ownerUid;
@@ -114,6 +134,8 @@ public sealed partial class AgentHostedService(
     private long _lastAgentSeenMs;
     private string? _adminTamperDayKey;
     private bool _policyCacheAclApplied;
+    private readonly ConcurrentDictionary<int, bool> _sessionIsAdmin = new();
+    private volatile int _activeSessionId;
 
     private string? _currentAppKey;
     private string _currentLabel = "";
@@ -195,6 +217,7 @@ public sealed partial class AgentHostedService(
 
             // RTDB retention sweep at startup; the interval loop below repeats it daily.
             _ = RunSafeAsync("rtdb-prune", PruneRtdbNodesAsync);
+            _ = RunSafeAsync("hardening-initial", UploadHardeningAsync);
 
             await Task.WhenAll(
                 IntervalLoopAsync("heartbeat", TimeSpan.FromMilliseconds(PolicyConstants.HEARTBEAT_INTERVAL_MS), HeartbeatAsync),
@@ -207,7 +230,10 @@ public sealed partial class AgentHostedService(
                 // 10s browser roll-up: accrue active-domain time and refresh state/browser.
                 IntervalLoopAsync("browser-rollup", TimeSpan.FromSeconds(10), BrowserRollupTickAsync),
                 IntervalLoopAsync("dead-man", DeadManCheckInterval, () => { DeadManCheck(); return Task.CompletedTask; }),
-                IntervalLoopAsync("rtdb-prune", TimeSpan.FromDays(1), PruneRtdbNodesAsync));
+                IntervalLoopAsync("hardening", TimeSpan.FromMinutes(5), UploadHardeningAsync),
+                IntervalLoopAsync("dns-queries", TimeSpan.FromMinutes(1), UploadDnsQueriesAsync),
+                IntervalLoopAsync("rtdb-prune", TimeSpan.FromDays(1), PruneRtdbNodesAsync),
+                IntervalLoopAsync("update-check", TimeSpan.FromDays(1), CheckForUpdatesAsync));
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -223,6 +249,15 @@ public sealed partial class AgentHostedService(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Device service orchestrator stopping");
+
+        try
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        }
+        catch
+        {
+            // ignore shutdown races
+        }
 
         // 0. Cancel the loops/streams FIRST so no in-flight write races the final
         // offline heartbeat (a completing online:true PATCH could otherwise
@@ -269,6 +304,22 @@ public sealed partial class AgentHostedService(
         catch
         {
             // ignore shutdown races
+        }
+
+        try
+        {
+            _dnsProxy?.Dispose();
+            _dnsProxy = null;
+            _dnsProxyActive = false;
+            _blockPageServer?.Dispose();
+            _blockPageServer = null;
+            using var dnsRestoreCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            dnsRestoreCts.CancelAfter(TimeSpan.FromSeconds(5));
+            await _dnsAdapter.RestoreAsync(dnsRestoreCts.Token);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "DNS restore during stop failed");
         }
 
         try
@@ -529,6 +580,8 @@ public sealed partial class AgentHostedService(
 
         _pinRetry = new PinRetryGate(_time, Path.Combine(_stateDir, "pin-retry.json"));
         _uninstallGate = new UninstallGate(_stateDir, _time);
+        _dnsAdapter = new DnsAdapterManager(_stateDir, _logger);
+        _recoveryCodes = new RecoveryCodeStore(_secrets);
         TrimWorkingSet(); // release JIT/startup pages; the loops allocate little
         _logger.LogInformation("Components wired for device {DeviceId}", _deviceId);
     }
@@ -623,29 +676,36 @@ public sealed partial class AgentHostedService(
         _pipeHost.BrowserReceived += snapshot =>
             _ = RunSafeAsync("browser", () => OnBrowserReceivedAsync(snapshot));
         _pipeHost.PinReceived += digits => RunSafe("pin", () => OnPinReceived(digits));
-        _pipeHost.AskParentReceived += appKey => _ = RunSafeAsync("ask-parent", () => CreateUnlockRequestAsync(appKey));
+        _pipeHost.RecoveryCodeReceived += code => RunSafe("recovery-code", () => OnRecoveryCodeReceived(code));
+        _pipeHost.FocusOverrideReceived += phrase => RunSafe("focus-override", () => OnFocusOverrideReceived(phrase));
+        _pipeHost.AskParentReceived += (appKey, note) =>
+            _ = RunSafeAsync("ask-parent", () => CreateUnlockRequestAsync(appKey, note));
         _pipeHost.SetupClosedReceived += () => _logger.LogInformation("Session agent setup window closed");
         _pipeHost.HelloReceived += (session, pid) =>
         {
+            _activeSessionId = session;
             _logger.LogDebug("Agent hello session={Session} pid={Pid}", session, pid);
             RunSafe("hello-reevaluate", () =>
             {
-                EvaluateCurrentForeground();
-                var (helloLocked, helloReason) = DecideFor(_currentAppKey ?? "");
-                if (!helloLocked)
+                lock (_enforcementGate)
                 {
-                    // Selective resume: ResumeAll here would release suspensions for
-                    // OTHER still-locked apps until the next boundary tick.
-                    if (!string.IsNullOrEmpty(_currentAppKey))
+                    EvaluateCurrentForeground();
+                    var (helloLocked, helloReason) = DecideFor(_currentAppKey ?? "");
+                    if (!helloLocked)
                     {
-                        _suspender.ResumeProcessesForApp(_currentAppKey);
-                    }
+                        // Selective resume: ResumeAll here would release suspensions for
+                        // OTHER still-locked apps until the next boundary tick.
+                        if (!string.IsNullOrEmpty(_currentAppKey))
+                        {
+                            _suspender.ResumeProcessesForApp(_currentAppKey);
+                        }
 
-                    _pipeHost.BroadcastUnlock();
-                }
-                else if (!string.IsNullOrEmpty(_currentAppKey))
-                {
-                    _pipeHost.BroadcastLock(_currentAppKey, LabelFor(_currentAppKey), helloReason);
+                        _pipeHost.BroadcastUnlock();
+                    }
+                    else if (!string.IsNullOrEmpty(_currentAppKey))
+                    {
+                        _pipeHost.BroadcastLock(_currentAppKey, LabelFor(_currentAppKey), helloReason);
+                    }
                 }
             });
             // The first hello can race owner-uid recovery (both start at service boot);
@@ -653,6 +713,9 @@ public sealed partial class AgentHostedService(
             // re-broadcasts, so the tray reflects reality without a pipe reconnect.
             _ = RunSafeAsync("owner-recover-hello", EnsureOwnerUidAsync);
             _pipeHost.BroadcastPairedState(IsPaired);
+            var snap = _syncEngine.LastValidSnapshot;
+            var strictActive = snap != null && _enforcement.IsStrictFocusActive(snap, _syncEngine.ServerNowMs());
+            _pipeHost.BroadcastFocusState(strictActive, snap?.StrictFocus?.Until ?? 0, snap?.StrictFocus?.ChallengeRequired ?? true);
         };
         _pipeHost.AdminStateReceived += (session, isAdmin) => RunSafe("admin-state", () => OnAdminStateReceived(session, isAdmin));
         // Setup window pairing credentials: served from the secret store (PairingManager),
@@ -675,7 +738,7 @@ public sealed partial class AgentHostedService(
             {
                 var (deviceId, secret, code) = _pairing.GetOrCreate();
                 return JsonSerializer.Serialize(
-                    new { t = "deviceInfo", req, deviceId, secret, code }, JsonOpts);
+                    new { t = "deviceInfo", req, deviceId, secret, code, recoveryCodes = _pendingRecoveryPlainCodes }, JsonOpts);
             }
             catch (Exception ex)
             {
@@ -689,12 +752,44 @@ public sealed partial class AgentHostedService(
         _ledger.ClockTampered += jumpMs => _ = RunSafeAsync("clock-tamper-push", () =>
             PushTamperEventAsync("clockTampered",
                 $"System clock jumped backwards by {jumpMs / 1000}s while usage was being tracked; usage preserved via monotonic clock."));
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+    }
+
+    private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
+        {
+            RunSafe("power-suspend", () =>
+            {
+                var now = NowMs();
+                _ledger?.OnSystemSuspend(now);
+                _sessions?.OnSystemSuspend(now);
+            });
+        }
+        else if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+        {
+            RunSafe("power-resume", () =>
+            {
+                var now = NowMs();
+                _ledger?.OnSystemResume(now);
+                _sessions?.OnSystemResume(now);
+            });
+        }
     }
 
 
     // ----------------------------------------------------------------- control
     private async Task HandleControlAppliedAsync(ControlSnapshotV2 snapshot)
     {
+        try
+        {
+            await _controlApplyGate.WaitAsync(_ct);
+        }
+        catch (OperationCanceledException) when (_ct.IsCancellationRequested)
+        {
+            return;
+        }
+
         try
         {
             _logger.LogInformation("Applying control revision {RevisionId}", snapshot.RevisionId);
@@ -706,40 +801,52 @@ public sealed partial class AgentHostedService(
             EvaluateCurrentForeground();
             MirrorUninstallPin(snapshot);
             ApplyContentFilterHosts(snapshot);
-            _ = Task.Run(() => WritePolicyCache(snapshot));
+            BrowserPolicyManager.ApplyTaskManagerPolicy(snapshot.DisableTaskManager?.Enabled == true, _sessionIsAdmin);
+            PortableAppGuard.ApplyUsbExecuteRegistryPolicy(snapshot.GuardFlags?.BlockUsbExecution == true);
+            var strictActive = _enforcement.IsStrictFocusActive(snapshot, _syncEngine.ServerNowMs());
+            _lastStrictFocusActive = strictActive;
+            _pipeHost.BroadcastFocusState(strictActive, snapshot.StrictFocus?.Until ?? 0, snapshot.StrictFocus?.ChallengeRequired ?? true);
+            WritePolicyCache(snapshot);
 
-            _ = Task.Run(async () =>
+            // Ack after enforcement — and ONE round-trip for everything the
+            // phone needs to see it: the ack, the per-app state diff and the
+            // latency telemetry ride a single multi-path PATCH. The parent's
+            // Sync card reflects that the block is actually on the machine
+            // when it flips to APPLIED.
+            try
             {
-                // Ack after enforcement — and ONE round-trip for everything the
-                // phone needs to see it: the ack, the per-app state diff and the
-                // latency telemetry ride a single multi-path PATCH. The parent's
-                // Sync card reflects that the block is actually on the machine
-                // when it flips to APPLIED.
+                var (extras, pendingStates) = BuildApplyExtras(snapshot);
+                await _syncEngine.NotifyEnforcementAppliedAsync(snapshot.RevisionId, extras);
+                CommitStateDiff(pendingStates);
+
+                TryWriteText(Path.Combine(_stateDir, "enforcement-state.json"),
+                    new JsonObject { ["revisionId"] = snapshot.RevisionId, ["appliedAtMs"] = NowMs() }.ToJsonString(JsonOpts));
+
+                LogPipelineLatency(snapshot);
+            }
+            catch (Exception ackEx)
+            {
+                _logger.LogWarning(ackEx, "Failed to acknowledge revision {RevisionId}", snapshot.RevisionId);
                 try
                 {
-                    await _syncEngine.NotifyEnforcementAppliedAsync(snapshot.RevisionId, BuildApplyExtras(snapshot));
-
-                    TryWriteText(Path.Combine(_stateDir, "enforcement-state.json"),
-                        new JsonObject { ["revisionId"] = snapshot.RevisionId, ["appliedAtMs"] = NowMs() }.ToJsonString(JsonOpts));
-
-                    LogPipelineLatency(snapshot);
+                    await _syncEngine.NotifyEnforcementFailedAsync(snapshot.RevisionId, ackEx.Message);
                 }
-                catch (Exception ackEx)
+                catch (Exception failEx)
                 {
-                    _logger.LogWarning(ackEx, "Failed to acknowledge revision {RevisionId}", snapshot.RevisionId);
-                    // The batched write failed: still push the state diff on its own
-                    // so the parent's chips update even without the ack.
-                    try
-                    {
-                        await UploadStatesAsync(true);
-                    }
-                    catch (Exception upEx)
-                    {
-                        _logger.LogWarning(upEx, "State upload after apply failed for {RevisionId}", snapshot.RevisionId);
-                    }
+                    _logger.LogWarning(failEx, "Failed to report enforcement failure for {RevisionId}", snapshot.RevisionId);
                 }
 
-            });
+                // The batched write failed: still push the state diff on its own
+                // so the parent's chips update even without the ack.
+                try
+                {
+                    await UploadStatesAsync(true);
+                }
+                catch (Exception upEx)
+                {
+                    _logger.LogWarning(upEx, "State upload after apply failed for {RevisionId}", snapshot.RevisionId);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -752,6 +859,10 @@ public sealed partial class AgentHostedService(
             {
                 _logger.LogWarning(ackEx, "Failed to report enforcement failure for {RevisionId}", snapshot.RevisionId);
             }
+        }
+        finally
+        {
+            _controlApplyGate.Release();
         }
     }
 
@@ -864,6 +975,7 @@ public sealed partial class AgentHostedService(
             {
                 ["writtenAtMs"] = NowMs(),
                 ["safeMode"] = safeMode,
+                ["exemptAdmins"] = snapshot?.ExemptAdmins?.Enabled == true,
                 ["blockedApps"] = blocked,
                 ["dailyBlockedApps"] = dailyBlocked,
                 ["sessionBlockedApps"] = sessionBlocked,
@@ -914,11 +1026,66 @@ public sealed partial class AgentHostedService(
             if (filter is { Gaming: true }) categories["gaming"] = HostsFileRewriter.LoadDomains(blocklistDir, "gaming");
 
             var customUrls = snapshot.CustomBlockedDomains?.Domains ?? Array.Empty<string>();
-            var pureDomains = customUrls.Where(u => !HasUrlPath(u)).ToList();
-            var custom = NormalizeCustomBlockedDomains(pureDomains);
-            if (custom.Count > 0) categories["custom"] = custom;
+            var siteRuleBlocked = GetSiteRuleBlockedDomains(snapshot);
+            lock (_siteRulesGate)
+            {
+                _lastSiteRuleBlockedDomains.Clear();
+                foreach (var d in siteRuleBlocked) _lastSiteRuleBlockedDomains.Add(d);
+            }
 
-            var block = categories.Count > 0 ? HostsFileRewriter.BuildBlock(categories) : null;
+            var effectiveCustomUrls = customUrls
+                .Concat(siteRuleBlocked)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
+            BrowserPolicyManager.ApplySafeSearchPolicies(includeSafeSearch);
+
+            var wantDnsProxy = snapshot.GuardFlags?.DnsProxy != false;
+            var curatedCategories = categories.Values.SelectMany(v => v).ToList();
+            var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
+
+            _blockPageServer ??= new BlockPageServer(logger: _logger);
+            _blockPageServer.UpdateRuleChecker(url => MatchesTabRules(url, tabExactDomains, tabDomains, tabPaths));
+            if (!_blockPageServer.IsRunning)
+            {
+                _blockPageServer.TryStart();
+            }
+
+            if (wantDnsProxy)
+            {
+                _dnsProxy ??= new LocalDnsProxy(port: 53, logger: _logger);
+                var proxyBlocked = curatedCategories.Concat(siteRuleBlocked).Distinct(StringComparer.OrdinalIgnoreCase);
+                _dnsProxy.UpdateRules(proxyBlocked, tabExactDomains, includeSafeSearch);
+                try { NativeMethods.DnsFlushResolverCache(); } catch { }
+                if (!_dnsProxy.IsRunning)
+                {
+                    if (_dnsProxy.TryStart())
+                    {
+                        _dnsProxyActive = true;
+                        var serviceExe = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
+                        _ = RunSafeAsync("dns-adapter-apply", () => _dnsAdapter.ApplyLoopbackDnsAsync(serviceExe, _ct));
+                    }
+                    else
+                    {
+                        _dnsProxyActive = false;
+                        _dnsProxy.Dispose();
+                        _dnsProxy = null;
+                        _logger.LogWarning("LocalDnsProxy failed to bind port 53; falling back to hosts file + SafeSearch");
+                    }
+                }
+            }
+            else if (_dnsProxyActive || _dnsProxy is not null)
+            {
+                _dnsProxy?.Dispose();
+                _dnsProxy = null;
+                _dnsProxyActive = false;
+                _ = RunSafeAsync("dns-adapter-restore", () => _dnsAdapter.RestoreAsync(_ct));
+            }
+
+            var block = (categories.Count > 0 || includeSafeSearch)
+                ? HostsFileRewriter.BuildBlock(categories, includeSafeSearch)
+                : null;
             var current = File.Exists(hostsPath) ? File.ReadAllText(hostsPath) : "";
             var rewritten = HostsFileRewriter.ApplyBlock(current, block);
             if (rewritten != current)
@@ -928,25 +1095,19 @@ public sealed partial class AgentHostedService(
                 _logger.LogInformation("Content filter hosts block updated ({Count} categories)", categories.Count);
             }
 
-            BrowserPolicyManager.ApplyUrlBlocklist(customUrls);
+            BrowserPolicyManager.ApplyUrlBlocklist(effectiveCustomUrls);
+            BrowserPolicyManager.ApplyNetworkDoTBlock(categories.Count > 0 || effectiveCustomUrls.Count > 0);
 
             // Real-time layer: push per-tab rules to the session agent (UIA tab close).
             // Parent-typed domains are exact (+www canonical); curated category lists
             // keep the agent's suffix walk. Custom host-only entries ride `exactDomains`
             // so an old agent that ignores the field simply loses custom tab closing
-            // (hosts still blocks the apex + www at DNS level) instead of over-blocking.
-            // The hosts' "custom" bucket must NOT join the category set: its entries
-            // (apex + www variants) already ride `customUrls` as exact rules — feeding
-            // them back in as categories would re-introduce suffix coverage and block
-            // music.youtube.com again (the 0.2.44 regression).
-            var curatedCategories = categories
-                .Where(kv => !string.Equals(kv.Key, "custom", StringComparison.Ordinal))
-                .SelectMany(kv => kv.Value);
-            var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(customUrls, curatedCategories);
-            _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths);
+            // instead of over-blocking.
+            var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
+            _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort);
             TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
                 System.Text.Json.JsonSerializer.Serialize(
-                    new { exactDomains = tabExactDomains, domains = tabDomains, paths = tabPaths }, JsonOpts));
+                    new { exactDomains = tabExactDomains, domains = tabDomains, paths = tabPaths, blockPagePort }, JsonOpts));
         }
         catch (Exception ex)
         {
@@ -954,58 +1115,75 @@ public sealed partial class AgentHostedService(
         }
     }
 
-    private static bool HasUrlPath(string raw)
+    /// <summary>Evaluates whether a URL matches the current exact-domain, category-domain, or path rules.</summary>
+    private static bool MatchesTabRules(
+        string url,
+        IReadOnlyList<string> exactDomains,
+        IReadOnlyList<string> domains,
+        IReadOnlyList<string> paths)
     {
-        var s = raw.Trim();
-        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(7);
-        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s.Substring(8);
-        var slash = s.IndexOf('/');
-        return slash >= 0 && slash < s.Length - 1;
-    }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        var host = uri.Host.TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(host)) return false;
 
-    private static IReadOnlyList<string> NormalizeCustomBlockedDomains(IReadOnlyList<string>? domains)
-    {
-        if (domains == null || domains.Count == 0) return Array.Empty<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var result = new List<string>();
-        foreach (var raw in domains)
+        var hostNoWww = host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host;
+        foreach (var exact in exactDomains)
         {
-            var normalized = NormalizeCustomDomain(raw);
-            if (normalized == null || !seen.Add(normalized)) continue;
-            result.Add(normalized);
-            var www = "www." + normalized;
-            if (seen.Add(www)) result.Add(www);
+            var rule = exact.Trim().ToLowerInvariant();
+            var ruleNoWww = rule.StartsWith("www.", StringComparison.Ordinal) ? rule[4..] : rule;
+            if (string.Equals(hostNoWww, ruleNoWww, StringComparison.Ordinal)) return true;
         }
 
-        return result;
-    }
-
-    private static string? NormalizeCustomDomain(string raw)
-    {
-        var s = raw.Trim().ToLowerInvariant();
-        if (s.StartsWith("http://", StringComparison.Ordinal)) s = s.Substring(7);
-        else if (s.StartsWith("https://", StringComparison.Ordinal)) s = s.Substring(8);
-        var slash = s.IndexOf('/');
-        if (slash >= 0) s = s.Substring(0, slash);
-        s = s.TrimEnd('.');
-        if (s.Length == 0 || s.Length > 253 || s.Contains("..") || s.StartsWith("-") || s.StartsWith(".")) return null;
-        var labels = s.Split('.');
-        if (labels.Length < 2) return null;
-        foreach (var label in labels)
+        var current = host;
+        while (!string.IsNullOrEmpty(current))
         {
-            if (label.Length == 0 || label.Length > 63 || label.StartsWith("-") || label.EndsWith("-")) return null;
-            foreach (var ch in label) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return null;
+            if (domains.Contains(current, StringComparer.OrdinalIgnoreCase)) return true;
+            var dot = current.IndexOf('.');
+            current = dot >= 0 && dot + 1 < current.Length ? current[(dot + 1)..] : null;
         }
 
-        var tld = labels[labels.Length - 1];
-        if (tld.Length < 2) return null;
-        foreach (var ch in tld) if (ch < 'a' || ch > 'z') return null;
-        return s;
+        var reqPath = Uri.UnescapeDataString(uri.AbsolutePath).ToLowerInvariant();
+        if (reqPath.Length > 1) reqPath = reqPath.TrimEnd('/');
+
+        current = host;
+        while (!string.IsNullOrEmpty(current))
+        {
+            foreach (var p in paths)
+            {
+                var rule = p.Trim().ToLowerInvariant();
+                var slash = rule.IndexOf('/');
+                if (slash <= 0) continue;
+                var rHost = rule[..slash];
+                var rPath = rule[slash..];
+                if (rPath.Length > 1) rPath = rPath.TrimEnd('/');
+                if (!string.Equals(current, rHost, StringComparison.Ordinal)) continue;
+                if (string.Equals(reqPath, rPath, StringComparison.Ordinal)
+                    || (reqPath.Length > rPath.Length
+                        && reqPath.StartsWith(rPath, StringComparison.Ordinal)
+                        && reqPath[rPath.Length] == '/'))
+                {
+                    return true;
+                }
+            }
+            var dot = current.IndexOf('.');
+            current = dot >= 0 && dot + 1 < current.Length ? current[(dot + 1)..] : null;
+        }
+
+        return false;
     }
 
     /// <summary>Flush the DNS cache so removed blocks take effect immediately.</summary>
     private async Task FlushDnsAsync()
     {
+        try
+        {
+            NativeMethods.DnsFlushResolverCache();
+        }
+        catch (Exception)
+        {
+            // fall back to ipconfig /flushdns below
+        }
+
         try
         {
             var psi = new System.Diagnostics.ProcessStartInfo
@@ -1072,24 +1250,41 @@ public sealed partial class AgentHostedService(
     // ------------------------------------------------------------- enforcement
     private void EvaluateCurrentForeground()
     {
-        string? appKey;
-        lock (_gate)
+        lock (_enforcementGate)
         {
-            appKey = _currentAppKey;
-        }
+            string? appKey;
+            lock (_gate)
+            {
+                appKey = _currentAppKey;
+            }
 
-        if (string.IsNullOrEmpty(appKey))
-        {
-            return;
-        }
+            if (string.IsNullOrEmpty(appKey))
+            {
+                return;
+            }
 
-        var (locked, reason) = DecideFor(appKey);
-        if (locked && string.Equals(reason, "dailyLimit", StringComparison.OrdinalIgnoreCase))
-        {
-            _ledger.MarkDailyBlocked(appKey);
-        }
+            var snapshot = _syncEngine.LastValidSnapshot;
+            if (snapshot != null)
+            {
+                var effectiveApps = snapshot.EffectiveApps();
+                if (!effectiveApps.ContainsKey(appKey))
+                {
+                    var aliasKey = InventoryScanner.ResolveBlockedAliasKey(appKey, effectiveApps);
+                    if (!string.IsNullOrEmpty(aliasKey))
+                    {
+                        appKey = aliasKey;
+                    }
+                }
+            }
 
-        ApplyDecision(appKey, locked, reason);
+            var (locked, reason) = DecideFor(appKey);
+            if (locked && string.Equals(reason, "dailyLimit", StringComparison.OrdinalIgnoreCase))
+            {
+                _ledger.MarkDailyBlocked(appKey);
+            }
+
+            ApplyDecision(appKey, locked, reason);
+        }
     }
 
     // --------------------------------------------------------------- dead-man lock
@@ -1100,51 +1295,54 @@ public sealed partial class AgentHostedService(
     /// </summary>
     private void DeadManCheck()
     {
-        bool lockWanted;
-        lock (_gate)
+        lock (_enforcementGate)
         {
-            lockWanted = _currentOverlay == "locked";
-        }
-
-        if (!lockWanted)
-        {
-            if (_lockdownActive)
+            bool lockWanted;
+            lock (_gate)
             {
-                ExitLockdownState("lock no longer active");
+                lockWanted = _currentOverlay == "locked";
             }
 
-            return;
-        }
-
-        if (_pipeHost.ConnectedAgents > 0)
-        {
-            _lastAgentSeenMs = NowMs();
-            if (_lockdownActive)
+            if (!lockWanted)
             {
-                // Re-apply the current decision first so still-locked apps get
-                // retagged; ExitLockdown then resumes only the rest.
-                EvaluateCurrentForeground();
-                ExitLockdownState("agent reconnected");
+                if (_lockdownActive)
+                {
+                    ExitLockdownState("lock no longer active");
+                }
+
+                return;
             }
 
-            return;
-        }
+            if (_pipeHost.ConnectedAgents > 0)
+            {
+                _lastAgentSeenMs = NowMs();
+                if (_lockdownActive)
+                {
+                    // Re-apply the current decision first so still-locked apps get
+                    // retagged; ExitLockdown then resumes only the rest.
+                    EvaluateCurrentForeground();
+                    ExitLockdownState("agent reconnected");
+                }
 
-        if (_lockdownActive)
-        {
-            // Sweep again: processes launched while the overlay is gone get caught too.
-            _suspender.SuspendAllForLockdown();
-        }
-        else if (NowMs() - _lastAgentSeenMs > DeadManGrace.TotalMilliseconds)
-        {
-            _lockdownActive = true;
-            var count = _suspender.SuspendAllForLockdown();
-            _logger.LogWarning(
-                "DEAD-MAN LOCKDOWN: no session agent for over {Grace}s while a lock is active; suspended {Count} processes",
-                DeadManGrace.TotalSeconds, count);
-            _ = RunSafeAsync("tamper-push", () => PushTamperEventAsync("agentMissing",
-                $"The protection agent stopped responding for over {DeadManGrace.TotalSeconds:N0}s while an app was locked. " +
-                "The device was locked down as a precaution until the agent returned."));
+                return;
+            }
+
+            if (_lockdownActive)
+            {
+                // Sweep again: processes launched while the overlay is gone get caught too.
+                _suspender.SuspendAllForLockdown();
+            }
+            else if (NowMs() - _lastAgentSeenMs > DeadManGrace.TotalMilliseconds)
+            {
+                _lockdownActive = true;
+                var count = _suspender.SuspendAllForLockdown();
+                _logger.LogWarning(
+                    "DEAD-MAN LOCKDOWN: no session agent for over {Grace}s while a lock is active; suspended {Count} processes",
+                    DeadManGrace.TotalSeconds, count);
+                _ = RunSafeAsync("tamper-push", () => PushTamperEventAsync("agentMissing",
+                    $"The protection agent stopped responding for over {DeadManGrace.TotalSeconds:N0}s while an app was locked. " +
+                    "The device was locked down as a precaution until the agent returned."));
+            }
         }
     }
 
@@ -1161,7 +1359,23 @@ public sealed partial class AgentHostedService(
     /// </summary>
     private void OnAdminStateReceived(int session, bool isAdmin)
     {
+        _sessionIsAdmin[session] = isAdmin;
+        _activeSessionId = session;
+
+        var snapshot = _syncEngine.LastValidSnapshot;
+        BrowserPolicyManager.ApplyTaskManagerPolicy(snapshot?.DisableTaskManager?.Enabled == true, _sessionIsAdmin);
+
+        if (isAdmin)
+        {
+            EvaluateCurrentForeground();
+        }
+
         if (!isAdmin)
+        {
+            return;
+        }
+
+        if (snapshot?.ExemptAdmins?.Enabled == true)
         {
             return;
         }
@@ -1193,73 +1407,97 @@ public sealed partial class AgentHostedService(
             return (false, "none");
         }
 
+        if (snapshot.ExemptAdmins?.Enabled == true
+            && _sessionIsAdmin.TryGetValue(_activeSessionId, out var isAdmin)
+            && isAdmin)
+        {
+            return (false, "none");
+        }
+
         // Server clock: safeMode.Until and unlock deadlines are written against the
         // RTDB/server time, so a skewed local clock must not mis-arm Safe Mode or
         // extend/truncate timed unlocks.
         var serverNowMs = _syncEngine.ServerNowMs();
+        if (!string.Equals(appKey, _agentAppKey, StringComparison.OrdinalIgnoreCase)
+            && !_enforcement.SafeModeActive(snapshot, serverNowMs)
+            && snapshot.GuardFlags is { } gf
+            && (gf.BlockPortableApps || gf.BlockUsbExecution))
+        {
+            var allowedKeys = new HashSet<string>(
+                snapshot.EffectiveApps().Where(kv => !kv.Value.ManualBlocked).Select(kv => kv.Key),
+                StringComparer.OrdinalIgnoreCase);
+            if (PortableAppGuard.IsBlockedUserSpaceOrUsb(appKey, gf.BlockPortableApps, gf.BlockUsbExecution, allowedKeys))
+            {
+                return (true, PolicyConstants.BLOCK_REASON_NOT_APPROVED);
+            }
+        }
+
         var decision = _enforcement.Decide(snapshot, appKey, _ledger, _unlocks, _agentAppKey, serverNowMs, _sessions, NowMs());
         return (decision.Locked, decision.Reason);
     }
 
     private void ApplyDecision(string appKey, bool locked, string reason)
     {
-        var wasLocked = false;
-        lock (_gate)
+        lock (_enforcementGate)
         {
-            wasLocked = _currentOverlay == "locked";
-        }
-
-        if (locked)
-        {
-            if (reason is PolicyConstants.BLOCK_REASON_SCHEDULE or PolicyConstants.BLOCK_REASON_BUDGET)
+            var wasLocked = false;
+            lock (_gate)
             {
-                // Whole-device lock: the overlay covers the desktop and the lockdown
-                // whitelist suspends everything non-essential (same rules as the
-                // dead-man lockdown; OS essentials and our own exes stay alive).
-                var lockedDown = _suspender.SuspendAllForLockdown();
-                _logger.LogInformation("Locked {AppKey} (reason={Reason}, lockdown suspended={Suspended})", appKey, reason, lockedDown);
+                wasLocked = _currentOverlay == "locked";
+            }
+
+            if (locked)
+            {
+                if (reason is PolicyConstants.BLOCK_REASON_SCHEDULE or PolicyConstants.BLOCK_REASON_BUDGET)
+                {
+                    // Whole-device lock: the overlay covers the desktop and the lockdown
+                    // whitelist suspends everything non-essential (same rules as the
+                    // dead-man lockdown; OS essentials and our own exes stay alive).
+                    var lockedDown = _suspender.SuspendAllForLockdown();
+                    _logger.LogInformation("Locked {AppKey} (reason={Reason}, lockdown suspended={Suspended})", appKey, reason, lockedDown);
+                }
+                else
+                {
+                    var suspended = _suspender.SuspendProcessesForApp(appKey);
+                    if (suspended == 0 && _suspender.HasMatchingProcesses(appKey))
+                    {
+                        _suspender.TerminateFallback(appKey);
+                    }
+
+                    _logger.LogInformation("Locked {AppKey} (reason={Reason}, suspended={Suspended})", appKey, reason, suspended);
+                }
+
+                // Record the lock state BEFORE broadcasting: if a broadcast throws, the
+                // dead-man still sees "locked" and must not resume the suspended apps.
+                lock (_gate)
+                {
+                    _currentOverlay = "locked";
+                }
+
+                _pipeHost.BroadcastLock(appKey, LabelFor(appKey), reason);
+                _pipeHost.BroadcastPinState(_syncEngine.LastValidSnapshot?.Pin is not null, _pinRetry.BlockedUntilMs());
+                _activity.SetOverlayState("locked");
             }
             else
             {
-                var suspended = _suspender.SuspendProcessesForApp(appKey);
-                if (suspended == 0 && _suspender.HasMatchingProcesses(appKey))
+                lock (_gate)
                 {
-                    _suspender.TerminateFallback(appKey);
+                    _currentOverlay = "none";
                 }
 
-                _logger.LogInformation("Locked {AppKey} (reason={Reason}, suspended={Suspended})", appKey, reason, suspended);
+                if (wasLocked)
+                {
+                    _suspender.ResumeAll();
+                    _pipeHost.BroadcastUnlock();
+                }
+
+                _activity.SetOverlayState("none");
             }
 
-            // Record the lock state BEFORE broadcasting: if a broadcast throws, the
-            // dead-man still sees "locked" and must not resume the suspended apps.
-            lock (_gate)
-            {
-                _currentOverlay = "locked";
-            }
-
-            _pipeHost.BroadcastLock(appKey, LabelFor(appKey), reason);
-            _pipeHost.BroadcastPinState(_syncEngine.LastValidSnapshot?.Pin is not null, _pinRetry.BlockedUntilMs());
-            _activity.SetOverlayState("locked");
+            _ = RunSafeAsync("activity-flush", () => FlushActivityAsync(true));
+            _ = RunSafeAsync("state-upload", () => UploadStatesAsync(true));
+            _pipeHost.BroadcastActivity(LabelFor(appKey), locked ? "locked" : "none", BuildRemainingSummary(appKey));
         }
-        else
-        {
-            lock (_gate)
-            {
-                _currentOverlay = "none";
-            }
-
-            if (wasLocked)
-            {
-                _suspender.ResumeAll();
-                _pipeHost.BroadcastUnlock();
-            }
-
-            _activity.SetOverlayState("none");
-        }
-
-        _ = RunSafeAsync("activity-flush", () => FlushActivityAsync(true));
-        _ = RunSafeAsync("state-upload", () => UploadStatesAsync(true));
-        _pipeHost.BroadcastActivity(LabelFor(appKey), locked ? "locked" : "none");
     }
 
     private void OnForegroundReceived(string rawAppKey, string? exePath, string? windowTitle)
@@ -1278,61 +1516,64 @@ public sealed partial class AgentHostedService(
             return;
         }
 
-        bool sameApp;
-        lock (_gate)
+        lock (_enforcementGate)
         {
-            sameApp = string.Equals(_currentAppKey, appKey, StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (sameApp)
-        {
-            // Same app — but it may have just relaunched while a lock decision was
-            // active; returning here would let the fresh process free-run until the
-            // next periodic evaluation. Re-verify immediately. When the decision is
-            // "unlocked" this is a no-op, so ordinary window switches inside one app
-            // don't trigger repeated flushes/uploads.
-            var (locked, reason) = DecideFor(appKey);
-            if (locked)
+            bool sameApp;
+            lock (_gate)
             {
-                if (string.Equals(reason, "dailyLimit", StringComparison.OrdinalIgnoreCase))
-                {
-                    _ledger.MarkDailyBlocked(appKey);
-                }
-
-                ApplyDecision(appKey, locked, reason);
+                sameApp = string.Equals(_currentAppKey, appKey, StringComparison.OrdinalIgnoreCase);
             }
 
-            return;
+            if (sameApp)
+            {
+                // Same app — but it may have just relaunched while a lock decision was
+                // active; returning here would let the fresh process free-run until the
+                // next periodic evaluation. Re-verify immediately. When the decision is
+                // "unlocked" this is a no-op, so ordinary window switches inside one app
+                // don't trigger repeated flushes/uploads.
+                var (locked, reason) = DecideFor(appKey);
+                if (locked)
+                {
+                    if (string.Equals(reason, "dailyLimit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ledger.MarkDailyBlocked(appKey);
+                    }
+
+                    ApplyDecision(appKey, locked, reason);
+                }
+
+                return;
+            }
+
+            var now = NowMs();
+            string? previous;
+            var label = LabelFor(appKey);
+            lock (_gate)
+            {
+                previous = _currentAppKey;
+                _currentAppKey = appKey;
+                _currentLabel = label;
+                _currentStartedAtMs = now;
+            }
+
+            _activity.CloseCurrent(now);
+            if (previous is not null)
+            {
+                // Only untimed (one-visit) grants die on a foreground switch; a timed
+                // grant ("30 minutes of game X") must live to its deadline regardless
+                // of the child alt-tabbing away and back.
+                _unlocks.ClearOneVisit(previous);
+            }
+
+            _ledger.OnForegroundChanged(appKey, now);
+            _activity.StartApp(appKey, label, now);
+            _logger.LogDebug("Foreground -> {AppKey}", appKey);
+
+            EvaluateCurrentForeground();
         }
-
-        var now = NowMs();
-        string? previous;
-        var label = LabelFor(appKey);
-        lock (_gate)
-        {
-            previous = _currentAppKey;
-            _currentAppKey = appKey;
-            _currentLabel = label;
-            _currentStartedAtMs = now;
-        }
-
-        _activity.CloseCurrent(now);
-        if (previous is not null)
-        {
-            // Only untimed (one-visit) grants die on a foreground switch; a timed
-            // grant ("30 minutes of game X") must live to its deadline regardless
-            // of the child alt-tabbing away and back.
-            _unlocks.ClearOneVisit(previous);
-        }
-
-        _ledger.OnForegroundChanged(appKey, now);
-        _activity.StartApp(appKey, label, now);
-        _logger.LogDebug("Foreground -> {AppKey}", appKey);
-
-        EvaluateCurrentForeground();
     }
 
-    private static string ResolveAppKey(string rawAppKey, string? exePath, string? windowTitle)
+    private string ResolveAppKey(string rawAppKey, string? exePath, string? windowTitle)
     {
         // The agent's self-marker must never be resolved to a file path.
         if (string.Equals(rawAppKey, "__agent__", StringComparison.Ordinal))
@@ -1359,14 +1600,69 @@ public sealed partial class AgentHostedService(
             // scanner hiccups fall through to path-based keying
         }
 
+        string candidateKey;
         try
         {
-            return InventoryScanner.AppKeyForProcess(path);
+            candidateKey = InventoryScanner.AppKeyForProcess(path);
         }
         catch
         {
-            return path.ToLowerInvariant();
+            candidateKey = path.ToLowerInvariant();
         }
+
+        var snapshot = _syncEngine.LastValidSnapshot;
+        if (snapshot != null)
+        {
+            var effectiveApps = snapshot.EffectiveApps();
+            if (!effectiveApps.ContainsKey(candidateKey))
+            {
+                var aliasKey = InventoryScanner.ResolveBlockedAliasKey(path, effectiveApps);
+                if (!string.IsNullOrEmpty(aliasKey))
+                {
+                    return aliasKey;
+                }
+            }
+        }
+
+        return candidateKey;
+    }
+
+    private string? BuildRemainingSummary(string appKey)
+    {
+        var snapshot = _syncEngine.LastValidSnapshot;
+        if (snapshot is null || string.IsNullOrEmpty(appKey) || appKey == "__agent__")
+        {
+            return null;
+        }
+
+        int? remainingAppMin = null;
+        if (snapshot.EffectiveApps().TryGetValue(appKey, out var rule)
+            && rule.DailyLimitMinutes is int appLimit && appLimit > 0)
+        {
+            var remMs = (long)appLimit * 60_000L - _ledger.EffectiveUsageMsToday(appKey);
+            remainingAppMin = Math.Max(0, (int)Math.Ceiling(remMs / 60_000.0));
+        }
+
+        int? remainingBudgetMin = null;
+        if (snapshot.Budget is { DailyLimitMinutes: > 0 } budget)
+        {
+            long totalUsedMs = 0;
+            foreach (var key in _ledger.UsageMsToday().Keys)
+            {
+                totalUsedMs += _ledger.EffectiveUsageMsToday(key);
+            }
+
+            var remBudgetMs = (long)budget.DailyLimitMinutes * 60_000L - totalUsedMs;
+            remainingBudgetMin = Math.Max(0, (int)Math.Ceiling(remBudgetMs / 60_000.0));
+        }
+
+        return (remainingAppMin, remainingBudgetMin) switch
+        {
+            (int a, int b) => $"{a}m app / {b}m daily",
+            (int a, null) => $"{a}m left today",
+            (null, int b) => $"{b}m daily left",
+            _ => null,
+        };
     }
 
     private string LabelFor(string appKey)
@@ -1398,7 +1694,15 @@ public sealed partial class AgentHostedService(
     // --------------------------------------------------------------------- PIN
     private void OnPinReceived(string digits)
     {
-        var pin = _syncEngine.LastValidSnapshot?.Pin;
+        var snapshot = _syncEngine.LastValidSnapshot;
+        if (snapshot is not null && _enforcement.IsStrictFocusActive(snapshot, _syncEngine.ServerNowMs()))
+        {
+            _pipeHost.BroadcastFocusState(true, snapshot.StrictFocus!.Until, snapshot.StrictFocus.ChallengeRequired);
+            _logger.LogInformation("PIN rejected: strict focus is active");
+            return;
+        }
+
+        var pin = snapshot?.Pin;
         if (_pinRetry.IsBlocked())
         {
             _pipeHost.BroadcastPinState(pin is not null, _pinRetry.BlockedUntilMs());
@@ -1420,37 +1724,7 @@ public sealed partial class AgentHostedService(
 
         if (ok)
         {
-            _pinRetry.RecordSuccess();
-            string? appKey;
-            lock (_gate)
-            {
-                appKey = _currentAppKey;
-            }
-
-            if (!string.IsNullOrEmpty(appKey))
-            {
-                // Server clock: timed-expiry bookkeeping stays consistent with RTDB
-                // timestamps even when the laptop clock is skewed (one-visit grants
-                // carry no deadline, so this is a no-op for them).
-                _unlocks.GrantAt(appKey, _syncEngine.ServerNowMs());
-                // The approved visit starts a FRESH session: without this the session
-                // accumulator (still >= limit) would re-lock the app immediately.
-                _sessions.Reset(appKey);
-            }
-
-            _suspender.ResumeAll();
-            _pipeHost.BroadcastUnlock();
-            _activity.SetOverlayState("none");
-            lock (_gate)
-            {
-                _currentOverlay = "none";
-            }
-
-            _logger.LogInformation("PIN accepted; one-visit unlock granted for {AppKey}", appKey);
-            // Same foreground re-evaluation the unlock-approval path uses: the grant can
-            // flip the decision for the focused app (and refresh any still-locked ones).
-            EvaluateCurrentForeground();
-            _ = RunSafeAsync("state-upload", () => UploadStatesAsync(true));
+            GrantLockScreenUnlock("PIN");
         }
         else
         {
@@ -1460,8 +1734,69 @@ public sealed partial class AgentHostedService(
         }
     }
 
+    private void OnRecoveryCodeReceived(string code)
+    {
+        if (_recoveryCodes.VerifyAndConsume(code))
+        {
+            GrantLockScreenUnlock("recovery-code");
+            return;
+        }
+
+        _pinRetry.RecordFailure();
+        var pin = _syncEngine.LastValidSnapshot?.Pin;
+        _pipeHost.BroadcastPinState(pin is not null, _pinRetry.BlockedUntilMs());
+        _logger.LogInformation("Recovery code rejected");
+    }
+
+    private void OnFocusOverrideReceived(string phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase) || phrase.Trim().Length < 6)
+        {
+            _logger.LogInformation("Focus override phrase rejected");
+            return;
+        }
+
+        GrantLockScreenUnlock("focus-override");
+        _pipeHost.BroadcastFocusState(false, 0, false);
+    }
+
+    private void GrantLockScreenUnlock(string source)
+    {
+        _pinRetry.RecordSuccess();
+        string? appKey;
+        lock (_gate)
+        {
+            appKey = _currentAppKey;
+        }
+
+        if (!string.IsNullOrEmpty(appKey))
+        {
+            // Server clock: timed-expiry bookkeeping stays consistent with RTDB
+            // timestamps even when the laptop clock is skewed (one-visit grants
+            // carry no deadline, so this is a no-op for them).
+            _unlocks.GrantAt(appKey, _syncEngine.ServerNowMs());
+            // The approved visit starts a FRESH session: without this the session
+            // accumulator (still >= limit) would re-lock the app immediately.
+            _sessions.Reset(appKey);
+        }
+
+        _suspender.ResumeAll();
+        _pipeHost.BroadcastUnlock();
+        _activity.SetOverlayState("none");
+        lock (_gate)
+        {
+            _currentOverlay = "none";
+        }
+
+        _logger.LogInformation("Unlock ({Source}) accepted; one-visit unlock granted for {AppKey}", source, appKey);
+        // Same foreground re-evaluation the unlock-approval path uses: the grant can
+        // flip the decision for the focused app (and refresh any still-locked ones).
+        EvaluateCurrentForeground();
+        _ = RunSafeAsync("state-upload", () => UploadStatesAsync(true));
+    }
+
     // ---------------------------------------------------------- unlock requests
-    private async Task CreateUnlockRequestAsync(string appKey)
+    private async Task CreateUnlockRequestAsync(string appKey, string? note = null)
     {
         if (string.IsNullOrEmpty(appKey))
         {
@@ -1481,6 +1816,11 @@ public sealed partial class AgentHostedService(
             // resurrect requests.
             ["expiresAt"] = _syncEngine.ServerNowMs() + 10 * 60_000L
         };
+        if (!string.IsNullOrWhiteSpace(note))
+        {
+            payload["note"] = note.Trim();
+        }
+
         await _firebase.PutAsync(FirebasePaths.DeviceUnlockRequest(_deviceId, requestId), payload.ToJsonString(JsonOpts), _ct);
         _logger.LogInformation("Created parent unlock request {RequestId} for {AppKey}", requestId, appKey);
     }
@@ -1931,9 +2271,137 @@ public sealed partial class AgentHostedService(
                 await UnpairAsync();
                 return;
 
+            case PolicyConstants.COMMAND_FETCH_LOGS:
+                await FetchAndUploadDiagnosticsLogsAsync();
+                return;
+
+            case PolicyConstants.COMMAND_CAPTURE_SNAPSHOT:
+                await CaptureAndUploadSnapshotAsync();
+                return;
+
             default:
                 throw new ArgumentException($"Unknown command type: {type}");
         }
+    }
+
+    private async Task FetchAndUploadDiagnosticsLogsAsync()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine("[GuardPulseSentinel]");
+        sb.AppendLine(ReadSentinelTaskStatus());
+        sb.AppendLine();
+
+        try
+        {
+            if (Directory.Exists(StatePaths.LogsDirectory))
+            {
+                var latestLog = Directory.GetFiles(StatePaths.LogsDirectory, "service-*.log")
+                    .OrderByDescending(File.GetLastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (latestLog != null)
+                {
+                    sb.AppendLine($"[{Path.GetFileName(latestLog)}]");
+                    foreach (var line in ReadTailLines(latestLog, 100))
+                    {
+                        sb.AppendLine(line);
+                    }
+                }
+                else
+                {
+                    sb.AppendLine("(no service-*.log files found)");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"(log read failed: {ex.Message})");
+        }
+
+        var logsText = sb.ToString();
+        const int maxChars = 48_000;
+        if (logsText.Length > maxChars)
+        {
+            logsText = logsText[^maxChars..];
+        }
+
+        var payload = new JsonObject
+        {
+            ["logs"] = logsText,
+            ["updatedAt"] = Sv(),
+        };
+        await _firebase.PutAsync(
+            FirebasePaths.DeviceDiagnosticsLogs(_deviceId),
+            payload.ToJsonString(JsonOpts),
+            _ct);
+        _logger.LogInformation("Uploaded diagnostics logs ({Length} chars)", logsText.Length);
+    }
+
+    private static string ReadSentinelTaskStatus()
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"),
+                Arguments = "/query /tn GuardPulseSentinel /fo LIST",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            if (proc is null)
+            {
+                return "schtasks failed to start";
+            }
+
+            var output = proc.StandardOutput.ReadToEnd();
+            var error = proc.StandardError.ReadToEnd();
+            if (!proc.WaitForExit(5_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return "schtasks /query timed out";
+            }
+
+            var combined = string.IsNullOrWhiteSpace(output) ? error : output;
+            return string.IsNullOrWhiteSpace(combined) ? $"exit={proc.ExitCode}" : combined.Trim();
+        }
+        catch (Exception ex)
+        {
+            return $"error: {ex.Message}";
+        }
+    }
+
+    private static List<string> ReadTailLines(string path, int count)
+    {
+        var queue = new Queue<string>(count);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        while (reader.ReadLine() is { } line)
+        {
+            if (queue.Count == count)
+            {
+                queue.Dequeue();
+            }
+
+            queue.Enqueue(line);
+        }
+
+        return [.. queue];
+    }
+
+    private async Task CheckForUpdatesAsync()
+    {
+        var manifestUrl = _config.UpdateManifestUrl;
+        if (string.IsNullOrWhiteSpace(manifestUrl))
+        {
+            return;
+        }
+
+        var currentVersion = typeof(AgentHostedService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        var checker = new UpdateChecker();
+        var result = await checker.CheckAndApplyAsync(manifestUrl, currentVersion, _ct);
+        _logger.LogInformation("Update check completed: {Status} (target={TargetVersion})",
+            result.Status, result.TargetVersion ?? "none");
     }
 
     private async Task FinishCommandAsync(string commandId, string status, string? error)
@@ -2264,6 +2732,23 @@ public sealed partial class AgentHostedService(
         _pairing.Rotate();
         WriteDeviceJson();
         _pipeHost.BroadcastPairedState(IsPaired); // tray hides once paired
+
+        try
+        {
+            var (plainCodes, publicHashes) = _recoveryCodes.GenerateNewSet();
+            _pendingRecoveryPlainCodes = plainCodes;
+            var hashesArray = new JsonArray();
+            foreach (var h in publicHashes) hashesArray.Add(h);
+            await _firebase.PutAsync(
+                FirebasePaths.DeviceSecurityRecoveryHashes(_deviceId),
+                hashesArray.ToJsonString(JsonOpts),
+                _ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Recovery code generation/upload failed");
+        }
+
         _logger.LogInformation("Pairing completed with parent {ParentUid}", parentUid);
     }
 
@@ -2442,7 +2927,9 @@ public sealed partial class AgentHostedService(
     /// since the last upload are included (an idle device's state is static, so the
     /// steady-state upload is a no-op). Maintains the dedupe cache as a side effect.
     /// </summary>
-    private JsonObject BuildStateDiff(HashSet<string> tracked, string? revisionId)
+    private (JsonObject ChangedStates, Dictionary<string, string> PendingCache) BuildStateDiff(
+        HashSet<string> tracked,
+        string? revisionId)
     {
         var states = new JsonObject();
         foreach (var appKey in tracked)
@@ -2468,6 +2955,7 @@ public sealed partial class AgentHostedService(
         }
 
         var changedStates = new JsonObject();
+        var pendingCache = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (encodedKey, entry) in states)
         {
             var json = entry.ToJsonString(JsonOpts);
@@ -2476,12 +2964,28 @@ public sealed partial class AgentHostedService(
                 if (!_lastUploadedAppStates.TryGetValue(encodedKey, out var previous) || previous != json)
                 {
                     changedStates[encodedKey] = entry.DeepClone();
-                    _lastUploadedAppStates[encodedKey] = json;
+                    pendingCache[encodedKey] = json;
                 }
             }
         }
 
-        return changedStates;
+        return (changedStates, pendingCache);
+    }
+
+    private void CommitStateDiff(Dictionary<string, string> pendingCache)
+    {
+        if (pendingCache.Count == 0)
+        {
+            return;
+        }
+
+        lock (_dedupeGate)
+        {
+            foreach (var (encodedKey, json) in pendingCache)
+            {
+                _lastUploadedAppStates[encodedKey] = json;
+            }
+        }
     }
 
     /// <summary>
@@ -2490,10 +2994,10 @@ public sealed partial class AgentHostedService(
     /// previously never written; pipelineLatencyMs is the measured phone→laptop ms).
     /// Paths are RELATIVE to devices/{id}.
     /// </summary>
-    private JsonObject BuildApplyExtras(ControlSnapshotV2 snapshot)
+    private (JsonObject Extras, Dictionary<string, string> PendingStates) BuildApplyExtras(ControlSnapshotV2 snapshot)
     {
         var extras = new JsonObject();
-        var changedStates = BuildStateDiff(BuildTrackedApps(), snapshot.RevisionId);
+        var (changedStates, pendingStates) = BuildStateDiff(BuildTrackedApps(), snapshot.RevisionId);
         if (changedStates.Count > 0)
         {
             extras["state/apps"] = changedStates;
@@ -2511,7 +3015,7 @@ public sealed partial class AgentHostedService(
         }
 
         extras["sync/runtime"] = runtime;
-        return extras;
+        return (extras, pendingStates);
     }
 
     private async Task UploadStatesAsync(bool force)
@@ -2538,7 +3042,7 @@ public sealed partial class AgentHostedService(
         }
 
         var snapshot = _syncEngine.LastValidSnapshot;
-        var changedStates = BuildStateDiff(BuildTrackedApps(), snapshot?.RevisionId);
+        var (changedStates, pendingStates) = BuildStateDiff(BuildTrackedApps(), snapshot?.RevisionId);
 
         // Refresh the offline fail-closed cache FIRST and unconditionally:
         // exactly when the cloud is unreachable (both PATCHes below throw) the
@@ -2549,7 +3053,7 @@ public sealed partial class AgentHostedService(
         if (changedStates.Count > 0)
         {
             await _firebase.PatchAsync(FirebasePaths.DeviceStateApps(_deviceId), changedStates.ToJsonString(JsonOpts), _ct);
-            // (usage/status upload; nothing further needed locally)
+            CommitStateDiff(pendingStates);
         }
 
         // Always kept fresh: the phone's Sync Health card reads this timestamp even
@@ -2633,6 +3137,21 @@ public sealed partial class AgentHostedService(
         {
             await UploadBrowserStateAsync(force: false);
         }
+
+        if (_syncEngine.LastValidSnapshot is { SiteRules.Count: > 0 } currentSnap)
+        {
+            var blockedNow = GetSiteRuleBlockedDomains(currentSnap);
+            bool changed;
+            lock (_siteRulesGate)
+            {
+                changed = !blockedNow.SetEquals(_lastSiteRuleBlockedDomains);
+            }
+
+            if (changed)
+            {
+                ApplyContentFilterHosts(currentSnap);
+            }
+        }
     }
 
     private async Task UploadBrowserStateAsync(bool force)
@@ -2674,11 +3193,11 @@ public sealed partial class AgentHostedService(
             return;
         }
 
+        await _firebase.PatchAsync(FirebasePaths.DeviceStateBrowser(_deviceId), json, _ct);
         _lastBrowserUploadAtMs = now;
         _lastUploadedBrowserJson = json;
         _browserUploadPending = false;
 
-        await _firebase.PatchAsync(FirebasePaths.DeviceStateBrowser(_deviceId), json, _ct);
         var runtime = new JsonObject { ["lastBrowserWriteAt"] = Sv() };
         await _firebase.PatchAsync(FirebasePaths.DeviceSyncRuntime(_deviceId), runtime.ToJsonString(JsonOpts), _ct);
     }
@@ -2948,29 +3467,42 @@ public sealed partial class AgentHostedService(
             Environment.GetFolderPath(Environment.SpecialFolder.System), "GuardPulse", "sentinel.ps1");
         if (File.Exists(scriptPath))
         {
-            var result = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            try
             {
-                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"),
-                Arguments = "/query /tn GuardPulseSentinel",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true
-            });
-            if (result is null || result.ExitCode != 0)
-            {
-                // Recreate by running the script in self-registration mode.
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                using var result = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
-                    Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\" -Register",
+                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"),
+                    Arguments = "/query /tn GuardPulseSentinel",
                     CreateNoWindow = true,
-                    UseShellExecute = false
-                })?.Dispose();
-                _logger.LogWarning("GuardPulseSentinel task was missing; re-registered it");
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true
+                });
+                var exited = result != null && result.WaitForExit(5_000);
+                if (result != null && !exited)
+                {
+                    try { result.Kill(entireProcessTree: true); } catch { }
+                    _logger.LogWarning("schtasks /query timed out after 5s");
+                }
+                else if (result is null || result.ExitCode != 0)
+                {
+                    // Recreate by running the script in self-registration mode.
+                    using var regProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
+                        Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\" -Register",
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    });
+                    if (regProc != null && !regProc.WaitForExit(5_000))
+                    {
+                        try { regProc.Kill(entireProcessTree: true); } catch { }
+                    }
+                    _logger.LogWarning("GuardPulseSentinel task was missing; re-registered it");
+                }
             }
-            else
+            catch (Exception ex)
             {
-                result.Dispose();
+                _logger.LogDebug(ex, "Sentinel task check failed");
             }
         }
 
@@ -3039,14 +3571,18 @@ public sealed partial class AgentHostedService(
         {
             if (!File.Exists(path)) return;
             payload = File.ReadAllText(path);
-            File.Delete(path);
         }
         catch
         {
             return; // locked mid-write or ACL: try again next tick
         }
 
-        if (string.IsNullOrWhiteSpace(payload) || payload.Trim() == "null") return;
+        if (string.IsNullOrWhiteSpace(payload) || payload.Trim() == "null")
+        {
+            try { File.Delete(path); } catch { }
+            return;
+        }
+
         var count = 0;
         long latestAt = 0;
         try
@@ -3059,10 +3595,16 @@ public sealed partial class AgentHostedService(
         {
         }
 
-        if (count <= 0) return;
+        if (count <= 0)
+        {
+            try { File.Delete(path); } catch { }
+            return;
+        }
+
         await PushTamperEventAsync("uninstallAttempt",
             $"Someone entered a wrong parent PIN in the uninstaller {count} time(s)" +
             (latestAt > 0 ? $" (last at {DateTimeOffset.FromUnixTimeMilliseconds(latestAt).ToLocalTime():HH:mm:ss})." : "."));
+        try { File.Delete(path); } catch { }
     }
 
     // ------------------------------------------------------------------- tamper
@@ -3129,6 +3671,8 @@ public sealed partial class AgentHostedService(
                     _logger.LogInformation("RTDB retention sweep deleted {Count} stale {Label} nodes", stalePaths.Count, label);
                 }
             }
+
+            await PruneExpiredSnapshotAsync(now);
         }
         catch (OperationCanceledException) when (_ct.IsCancellationRequested)
         {
@@ -3392,6 +3936,15 @@ public sealed partial class AgentHostedService(
         }
         _ledger.FlushDirty();
         CheckScreenTimeWarnings();
+        if (_syncEngine.LastValidSnapshot is { } snap)
+        {
+            var strictNow = _enforcement.IsStrictFocusActive(snap, _syncEngine.ServerNowMs());
+            if (strictNow != _lastStrictFocusActive)
+            {
+                _lastStrictFocusActive = strictNow;
+                _pipeHost.BroadcastFocusState(strictNow, snap.StrictFocus?.Until ?? 0, snap.StrictFocus?.ChallengeRequired ?? true);
+            }
+        }
         if (string.IsNullOrEmpty(_ownerUid))
         {
             // Keep device.json in sync with lazy secret rotation so the tray QR
@@ -3399,24 +3952,41 @@ public sealed partial class AgentHostedService(
             // get rejected with no recovery until a service restart).
             RefreshPairingArtifactsIfNeeded();
             TryStartPairStreamIfNeeded();
-            _ = RunSafeAsync("pairing-boundary", PollPairRequestsAsync);
+            _ = RunSingleFlightAsync("pairing-boundary", _pairPollGate, PollPairRequestsAsync);
         }
         else
         {
             StopPairStreamIfPaired();
         }
-        _ = RunSafeAsync("unlock-boundary", PollUnlockRequestsAsync);
-        _ = RunSafeAsync("message-boundary", PollMessagesAsync);
+        _ = RunSingleFlightAsync("unlock-boundary", _unlockPollGate, PollUnlockRequestsAsync);
+        _ = RunSingleFlightAsync("message-boundary", _messagePollGate, PollMessagesAsync);
         // Commands have no other poll fallback: if the commands SSE stream is down,
         // owner-sent rescanApps/resetToday/unpair/openSetup would never arrive.
-        _ = RunSafeAsync("commands-boundary", PollCommandsAsync);
+        _ = RunSingleFlightAsync("commands-boundary", _commandPollGate, PollCommandsAsync);
         // Uninstall-gate watchers: an admin entered the parent PIN in the
         // uninstaller (permit → graceful parent-removed goodbye) or guessed wrong
         // (attempt file → tamper alarm to the phone).
-        _ = RunSafeAsync("uninstall-permit", CheckUninstallPermitAsync);
-        _ = RunSafeAsync("uninstall-attempts", CheckUninstallAttemptsAsync);
-        _ = RunSafeAsync("sentinel-events", CheckSentinelEventsAsync);
+        _ = RunSingleFlightAsync("uninstall-permit", _uninstallPermitGate, CheckUninstallPermitAsync);
+        _ = RunSingleFlightAsync("uninstall-attempts", _uninstallAttemptGate, CheckUninstallAttemptsAsync);
+        _ = RunSingleFlightAsync("sentinel-events", _sentinelEventGate, CheckSentinelEventsAsync);
         return Task.CompletedTask;
+    }
+
+    private async Task RunSingleFlightAsync(string name, SemaphoreSlim gate, Func<Task> action)
+    {
+        if (!gate.Wait(0))
+        {
+            return;
+        }
+
+        try
+        {
+            await RunSafeAsync(name, action);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private void CheckScreenTimeWarnings()
@@ -3535,6 +4105,191 @@ public sealed partial class AgentHostedService(
                     _pipeHost.BroadcastWarningToast("GuardPulse Screen Time", "You have 5 minutes of daily screen time remaining. Please save your work.");
                 }
             }
+        }
+
+        // 4. Pomodoro continuous-use break nudge
+        if (snapshot.GuardFlags is { PomodoroMinutes: > 0 } gf
+            && !string.IsNullOrEmpty(activeKey)
+            && activeKey != "__agent__")
+        {
+            var sessionMs = _sessions.EffectiveSessionMs(activeKey, NowMs());
+            var pomodoroMs = (long)gf.PomodoroMinutes * 60_000L;
+            var cycle = (int)(sessionMs / pomodoroMs);
+            if (cycle > 0)
+            {
+                var sessionBucket = _sessions.SessionStartedAtMs(activeKey) / 60_000L;
+                var keyPom = $"pomodoro_{activeKey}_{sessionBucket}_{cycle}";
+                if (_sentWarningToastsToday.Add(keyPom))
+                {
+                    _pipeHost.BroadcastWarningToast(
+                        "Break Time",
+                        $"You have been using {LabelFor(activeKey)} for {gf.PomodoroMinutes} minutes. Consider taking a short break.");
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------- wave2 helpers
+    private HashSet<string> GetSiteRuleBlockedDomains(ControlSnapshotV2 snapshot)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (snapshot.SiteRules is not { Count: > 0 } rules)
+        {
+            return result;
+        }
+
+        Dictionary<string, long> domainUsage;
+        lock (_browserGate)
+        {
+            domainUsage = new Dictionary<string, long>(_browserDomains, StringComparer.OrdinalIgnoreCase);
+        }
+
+        var serverNowMs = _syncEngine.ServerNowMs();
+        foreach (var rule in rules.Values)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Domain)) continue;
+            var domain = rule.Domain.Trim().ToLowerInvariant();
+            var usedMs = domainUsage.TryGetValue(domain, out var ms) ? ms : 0L;
+            if (_enforcement.IsSiteBlockedByRule(snapshot, domain, usedMs, serverNowMs))
+            {
+                result.Add(domain);
+            }
+        }
+
+        return result;
+    }
+
+    private async Task UploadHardeningAsync()
+    {
+        var standardAccount = !(_sessionIsAdmin.TryGetValue(_activeSessionId, out var isAdmin) && isAdmin);
+        var report = HardeningInspector.Inspect(standardAccount);
+        var adaptersArray = new JsonArray();
+        foreach (var adapter in report.VpnAdapters)
+        {
+            adaptersArray.Add(adapter);
+        }
+
+        var payload = new JsonObject
+        {
+            ["bitlocker"] = report.BitLockerActive,
+            ["secureBoot"] = report.SecureBootEnabled,
+            ["uacEnabled"] = report.UacEnabled,
+            ["standardAccount"] = report.StandardAccount,
+            ["vpnAdapters"] = adaptersArray,
+            ["score"] = report.Score,
+            ["updatedAt"] = Sv(),
+        };
+
+        await _firebase.PutAsync(
+            FirebasePaths.DeviceDiagnosticsHardening(_deviceId),
+            payload.ToJsonString(JsonOpts),
+            _ct);
+
+        var newlyDetected = new List<string>();
+        foreach (var adapter in report.VpnAdapters)
+        {
+            if (_knownVpnAdapters.Add(adapter))
+            {
+                newlyDetected.Add(adapter);
+            }
+        }
+
+        if (newlyDetected.Count > 0)
+        {
+            await PushTamperEventAsync(
+                "vpnAdapterDetected",
+                $"VPN adapter detected: {string.Join(", ", newlyDetected)}");
+        }
+    }
+
+    private async Task UploadDnsQueriesAsync()
+    {
+        if (_dnsProxy is not { IsRunning: true } proxy)
+        {
+            return;
+        }
+
+        var queries = proxy.GetRecentQueries(50);
+        if (queries.Count == 0)
+        {
+            return;
+        }
+
+        var list = new JsonArray();
+        foreach (var (domain, blocked, timestampMs) in queries)
+        {
+            list.Add(new JsonObject
+            {
+                ["domain"] = domain,
+                ["blocked"] = blocked,
+                ["timestampMs"] = timestampMs,
+            });
+        }
+
+        var payload = new JsonObject
+        {
+            ["queries"] = list,
+            ["updatedAt"] = Sv(),
+        };
+
+        await _firebase.PutAsync(
+            FirebasePaths.DeviceDiagnosticsDnsQueries(_deviceId),
+            payload.ToJsonString(JsonOpts),
+            _ct);
+    }
+
+    private async Task CaptureAndUploadSnapshotAsync()
+    {
+        var imageBase64 = await _pipeHost.RequestScreenSnapshotAsync(TimeSpan.FromSeconds(15), _ct);
+        if (string.IsNullOrEmpty(imageBase64))
+        {
+            throw new InvalidOperationException("Screen snapshot timed out or returned empty");
+        }
+
+        var now = _syncEngine.ServerNowMs();
+        var expiresAt = now + 5 * 60_000L;
+        var payload = new JsonObject
+        {
+            ["imageBase64"] = imageBase64,
+            ["capturedAt"] = now,
+            ["expiresAt"] = expiresAt,
+        };
+
+        await _firebase.PutAsync(
+            FirebasePaths.DeviceDiagnosticsSnapshot(_deviceId),
+            payload.ToJsonString(JsonOpts),
+            _ct);
+        _logger.LogInformation("Uploaded screen snapshot ({Bytes} chars base64)", imageBase64.Length);
+    }
+
+    private async Task PruneExpiredSnapshotAsync(long nowMs)
+    {
+        try
+        {
+            var path = FirebasePaths.DeviceDiagnosticsSnapshot(_deviceId);
+            var json = await _firebase.GetAsync(path, _ct);
+            if (string.IsNullOrWhiteSpace(json) || json.Trim() == "null")
+            {
+                return;
+            }
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            var expiresAt = GetLong(doc.RootElement, "expiresAt");
+            if (expiresAt > 0 && expiresAt < nowMs)
+            {
+                var patch = new JsonObject { [path] = null };
+                await _firebase.PatchAsync("", patch.ToJsonString(JsonOpts), _ct);
+                _logger.LogInformation("Pruned expired diagnostics snapshot");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Snapshot prune check failed");
         }
     }
 

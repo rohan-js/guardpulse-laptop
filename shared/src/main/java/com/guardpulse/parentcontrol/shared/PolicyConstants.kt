@@ -21,6 +21,9 @@ object PolicyConstants {
     const val COMMAND_RESET_TODAY = "resetToday"
     const val COMMAND_UNPAIR = "unpair"
     const val COMMAND_OPEN_SETUP = "openSetup"
+    const val COMMAND_FETCH_LOGS = "fetchLogs"
+    const val COMMAND_CAPTURE_SNAPSHOT = "captureSnapshot"
+    const val COMMAND_GRANT_BONUS = "grantBonus"
 
     const val PLATFORM_ANDROID_TV = "androidTv"
     const val PLATFORM_WINDOWS = "windows"
@@ -33,6 +36,8 @@ object PolicyConstants {
 
     const val BLOCK_REASON_MANUAL = "manual"
     const val BLOCK_REASON_DAILY_LIMIT = "dailyLimit"
+    const val BLOCK_REASON_SESSION_LIMIT = "sessionLimit"
+    const val BLOCK_REASON_BLOCKED_SITE = "blockedSite"
     const val BLOCK_REASON_RISKY_SETTINGS = "riskySettings"
     const val BLOCK_REASON_NETWORK_FILTER_MISSING = "networkFilterMissing"
     const val BLOCK_REASON_SOURCE_LOCK = "sourceLock"
@@ -81,6 +86,13 @@ object PolicyConstants {
     const val REVISION_CONTENT_FILTER = "contentFilter"
     const val REVISION_ALLOWLIST = "allowlist"
     const val REVISION_CUSTOM_DOMAINS = "customBlockedDomains"
+    const val REVISION_EXEMPT_ADMINS = "exemptAdmins"
+    const val REVISION_DISABLE_TASK_MANAGER = "disableTaskManager"
+    const val REVISION_AUTO_MODES = "autoModes"
+    const val REVISION_SITE_RULES = "siteRules"
+    const val REVISION_STRICT_FOCUS = "strictFocus"
+    const val REVISION_GUARD_FLAGS = "guardFlags"
+    const val REVISION_BONUS = "bonus"
 
     const val TAMPER_ADMIN_DISABLE_REQUESTED = "adminDisableRequested"
     const val TAMPER_ADMIN_DISABLED = "adminDisabled"

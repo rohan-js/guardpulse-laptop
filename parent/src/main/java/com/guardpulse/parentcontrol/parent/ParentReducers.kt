@@ -52,11 +52,9 @@ internal fun effectiveUsageMs(state: ParentState, serverNow: Long): Long {
 internal const val OPTIMISTIC_POLICY_TTL_MS = 10_000L
 
 internal fun pruneOptimisticPolicies(
-    optimistic: Map<String, ParentPolicy>,
-    writtenAt: Long?,
+    optimistic: Map<String, OptimisticPolicy>,
     now: Long
-): Map<String, ParentPolicy> {
+): Map<String, OptimisticPolicy> {
     if (optimistic.isEmpty()) return optimistic
-    if (writtenAt == null || now - writtenAt >= OPTIMISTIC_POLICY_TTL_MS) return emptyMap()
-    return optimistic
+    return optimistic.filterValues { now - it.timestamp < OPTIMISTIC_POLICY_TTL_MS }
 }

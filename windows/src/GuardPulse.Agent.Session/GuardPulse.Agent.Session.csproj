@@ -9,7 +9,24 @@
     <AssemblyName>GuardPulse.Agent.Session</AssemblyName>
     <Product>Device Service</Product>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <UiAccess Condition="'$(UiAccess)' == ''">false</UiAccess>
   </PropertyGroup>
+
+  <Target Name="_GenerateUiAccessManifest"
+          BeforeTargets="SetWin32ManifestProperties;CoreCompile"
+          Condition="'$(UiAccess)' == 'true'">
+    <PropertyGroup>
+      <_UiAccessManifest>$(IntermediateOutputPath)app.uiaccess.manifest</_UiAccessManifest>
+      <_ManifestText>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\app.manifest').Replace('uiAccess="false"', 'uiAccess="true"'))</_ManifestText>
+      <ApplicationManifest>$(_UiAccessManifest)</ApplicationManifest>
+      <Win32Manifest>$(_UiAccessManifest)</Win32Manifest>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(_UiAccessManifest)"
+                      Lines="$(_ManifestText)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+  </Target>
 
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />

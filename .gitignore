@@ -12,6 +12,7 @@ node_modules/
 *.log
 *.apk
 *.aab
+*.idsig
 *.jks
 *.keystore
 google-services.json

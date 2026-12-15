@@ -14,7 +14,7 @@ using GuardPulse.Protocol;
 ///    enforcement, and only while the revision is still the latest control revision;
 ///  - a fresh sessionId is minted on every reconnect and recorded in sync/runtime.
 /// </summary>
-public sealed class SyncEngine
+public sealed class SyncEngine : IDisposable
 {
     private const int ControlDebounceMs = 20;
     private const int DesiredSettleRetryMs = 25;
@@ -71,6 +71,7 @@ public sealed class SyncEngine
     private long _serverOffsetMs;
     private int _dispatchGeneration;
     private bool _started;
+    private bool _disposed;
     // Per-stream liveness: RTDB over REST has NO .info/connected events (the attach
     // value is null and rules deny that path), so stream health is derived from actual
     // traffic — keep-alives every ~30s per CONNECTION while idle. PER-STREAM matters:
@@ -176,6 +177,9 @@ public sealed class SyncEngine
     /// <summary>Fired with the path + exception when one of the engine's SSE streams errors; reconnection is internal.</summary>
     public event Action<string, Exception>? StreamError;
 
+    /// <summary>Fired with (context, exception) when a non-fatal background operation fails.</summary>
+    public event Action<string, Exception>? DiagnosticError;
+
     /// <summary>Raw JSON of the pairRequests node (value-event semantics).</summary>
     public event Action<string>? PairRequestReceived;
 
@@ -209,9 +213,10 @@ public sealed class SyncEngine
         {
             _serverOffsetMs = await _firebase.FetchServerTimeOffsetMsAsync(ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // offset stays 0; refreshed on reconnect and hourly
+            ReportDiagnosticError("Start.FetchServerTimeOffset", ex);
         }
 
         _registrar = new DeviceRegistrar(_firebase, _deviceId);
@@ -219,9 +224,10 @@ public sealed class SyncEngine
         {
             await _registrar.RegisterAsync(ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // registration is best-effort (Kotlin registerDevice is fire-and-forget)
+            ReportDiagnosticError("Start.Register", ex);
         }
 
         // Targeted child streams instead of one device-root stream: the root re-delivered
@@ -267,83 +273,104 @@ public sealed class SyncEngine
                 return; // already acknowledged in this session
             }
 
+            if (_pendingAppliedRevision == revisionId)
+            {
+                return; // single-flight: another ack for this revision is already in progress
+            }
+
             sessionId = SessionId;
             _pendingAppliedRevision = revisionId;
         }
 
-        var payload = new JsonObject
+        try
         {
-            ["revisionId"] = revisionId,
-            ["status"] = PolicyConstants.SYNC_STATUS_APPLIED,
-            ["appliedAt"] = ServerTimestamp(),
-            ["sessionId"] = sessionId,
-            // Clear any error left by a previous failed ack of an older revision.
-            ["error"] = null,
-        };
+            var payload = new JsonObject
+            {
+                ["revisionId"] = revisionId,
+                ["status"] = PolicyConstants.SYNC_STATUS_APPLIED,
+                ["appliedAt"] = ServerTimestamp(),
+                ["sessionId"] = sessionId,
+                // Clear any error left by a previous failed ack of an older revision.
+                ["error"] = null,
+            };
 
-        // With extraPaths the ack rides ONE atomic multi-path root PATCH together
-        // with the caller's nodes (per-app state diff, sync/runtime telemetry) —
-        // enforcement confirmation and the phone's chips land in a single
-        // round-trip instead of two. Paths must be RELATIVE to devices/{id}.
-        var patchPath = FirebasePaths.DeviceSyncApplied(_deviceId);
-        var body = payload.ToJsonString();
-        if (extraPaths is { Count: > 0 })
-        {
-            var rootBody = new JsonObject { ["sync/applied"] = payload.DeepClone() };
-            foreach (var (key, value) in extraPaths)
+            // With extraPaths the ack rides ONE atomic multi-path root PATCH together
+            // with the caller's nodes (per-app state diff, sync/runtime telemetry) —
+            // enforcement confirmation and the phone's chips land in a single
+            // round-trip instead of two. Paths must be RELATIVE to devices/{id}.
+            var patchPath = FirebasePaths.DeviceSyncApplied(_deviceId);
+            var body = payload.ToJsonString();
+            if (extraPaths is { Count: > 0 })
             {
-                rootBody[key] = value?.DeepClone();
-            }
-
-            patchPath = "devices/" + _deviceId;
-            body = rootBody.ToJsonString();
-        }
-
-        // Retry the ack a bounded number of times: the dispatch dedup never re-applies
-        // this revision, so a single transient PATCH failure would otherwise leave the
-        // parent on "Waiting for laptop" until the next control write.
-        var lastError = (Exception?)null;
-        for (var attempt = 1; attempt <= AckMaxAttempts; attempt++)
-        {
-            try
-            {
-                await _firebase.PatchAsync(patchPath, body, CancellationToken.None).ConfigureAwait(false);
-                lastError = null;
-                break;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                lastError = ex;
-                if (attempt < AckMaxAttempts)
+                var rootBody = new JsonObject { ["sync/applied"] = payload.DeepClone() };
+                foreach (var (key, value) in extraPaths)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(attempt), CancellationToken.None).ConfigureAwait(false);
+                    rootBody[key] = value?.DeepClone();
+                }
+
+                patchPath = "devices/" + _deviceId;
+                body = rootBody.ToJsonString();
+            }
+
+            // Retry the ack a bounded number of times: the dispatch dedup never re-applies
+            // this revision, so a single transient PATCH failure would otherwise leave the
+            // parent on "Waiting for laptop" until the next control write.
+            var lastError = (Exception?)null;
+            for (var attempt = 1; attempt <= AckMaxAttempts; attempt++)
+            {
+                lock (_gate)
+                {
+                    if (_lastValidRevision != revisionId)
+                    {
+                        return; // superseded by a newer control revision before PATCH
+                    }
+                }
+
+                try
+                {
+                    await _firebase.PatchAsync(patchPath, body, CancellationToken.None).ConfigureAwait(false);
+                    lastError = null;
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    if (attempt < AckMaxAttempts)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(attempt), CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            if (lastError != null)
+            {
+                // Let the host report NotifyEnforcementFailedAsync (the parent sees a clear
+                // "rejected" state instead of a silent hang) only after retries are exhausted.
+                throw lastError;
+            }
+
+            lock (_gate)
+            {
+                if (_lastValidRevision == revisionId)
+                {
+                    _lastAppliedRevision = revisionId;
+                    _lastAppliedSessionId = sessionId;
+                    PersistAppliedLocked();
                 }
             }
         }
-
-        if (lastError != null)
+        finally
         {
-            // Let the host report NotifyEnforcementFailedAsync (the parent sees a clear
-            // "rejected" state instead of a silent hang) only after retries are exhausted.
-            throw lastError;
-        }
-
-        lock (_gate)
-        {
-            if (_lastValidRevision == revisionId)
+            lock (_gate)
             {
-                _lastAppliedRevision = revisionId;
-                _lastAppliedSessionId = sessionId;
                 if (_pendingAppliedRevision == revisionId)
                 {
                     _pendingAppliedRevision = null;
                 }
-
-                PersistAppliedLocked();
             }
         }
     }
@@ -374,9 +401,10 @@ public sealed class SyncEngine
         {
             await _firebase.PatchAsync(FirebasePaths.DeviceSyncApplied(_deviceId), payload.ToJsonString(), CancellationToken.None).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             // reporting a failure must never crash the engine
+            ReportDiagnosticError("NotifyEnforcementFailed", ex);
         }
 
         lock (_gate)
@@ -529,15 +557,69 @@ public sealed class SyncEngine
                 error => StreamError?.Invoke(path, error),
                 ct,
                 onActivity: () => NoteStreamActivity(path));
+            var shouldDispose = false;
             lock (_gate)
             {
-                _streams.Add(stream);
+                if (_disposed)
+                {
+                    shouldDispose = true;
+                }
+                else
+                {
+                    _streams.Add(stream);
+                }
+            }
+
+            if (shouldDispose)
+            {
+                stream.Dispose();
             }
         }
-        catch
+        catch (Exception ex)
         {
             // StreamAsync only fails synchronously on programming errors; the
             // client reconnects on its own for transport failures.
+            ReportDiagnosticError($"StartStream:{path}", ex);
+        }
+    }
+
+    public void Dispose()
+    {
+        List<IDisposable> toDispose;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            toDispose = new List<IDisposable>(_streams);
+            _streams.Clear();
+        }
+
+        foreach (var stream in toDispose)
+        {
+            try
+            {
+                stream.Dispose();
+            }
+            catch (Exception ex)
+            {
+                ReportDiagnosticError("Dispose.Stream", ex);
+            }
+        }
+    }
+
+    private void ReportDiagnosticError(string context, Exception ex)
+    {
+        try
+        {
+            DiagnosticError?.Invoke(context, ex);
+        }
+        catch
+        {
+            // diagnostic listeners must never crash the engine
         }
     }
 
@@ -558,9 +640,10 @@ public sealed class SyncEngine
             {
                 _serverOffsetMs = await _firebase.FetchServerTimeOffsetMsAsync(ct).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 // keep the cached offset
+                ReportDiagnosticError("RefreshOffset", ex);
             }
         }
     }
@@ -601,9 +684,10 @@ public sealed class SyncEngine
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
                 // transient REST failure; the next poll or the stream retries
+                ReportDiagnosticError("ControlPoll", ex);
             }
         }
     }
@@ -640,9 +724,10 @@ public sealed class SyncEngine
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
                 // transient REST failure; the next cycle retries
+                ReportDiagnosticError("Reconcile.Desired", ex);
             }
 
             try
@@ -653,33 +738,39 @@ public sealed class SyncEngine
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
                 // transient REST failure; the next cycle retries
+                ReportDiagnosticError("Reconcile.Control", ex);
             }
 
             string? target;
+            bool needsAck;
             lock (_gate)
             {
                 target = _pendingDesired?.RevisionId;
+                needsAck = target != null
+                    && LastValidSnapshot?.RevisionId == target
+                    && (_lastAppliedRevision != target || _lastAppliedSessionId != SessionId);
             }
 
             // The snapshot is already enforced at the desired revision but its ack
             // never landed (transient failures exhaust the 3-attempt budget). Re-ack
             // directly — NotifyEnforcementAppliedAsync's own guards keep this safe.
-            if (target != null && LastValidSnapshot?.RevisionId == target && LastAppliedRevision != target)
+            if (needsAck)
             {
                 try
                 {
-                    await NotifyEnforcementAppliedAsync(target).ConfigureAwait(false);
+                    await NotifyEnforcementAppliedAsync(target!).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     return;
                 }
-                catch
+                catch (Exception ex)
                 {
                     // the next cycle retries; the host already logs ack failures
+                    ReportDiagnosticError("Reconcile.Ack", ex);
                 }
             }
 
@@ -750,9 +841,10 @@ public sealed class SyncEngine
                 {
                     _secrets.Set(SnapshotSecretKey, raw!);
                 }
-                catch
+                catch (Exception ex)
                 {
                     // secret store hiccup; in-memory snapshot still enforces
+                    ReportDiagnosticError("PersistSnapshot", ex);
                 }
 
                 _dispatchGeneration++;
@@ -849,9 +941,10 @@ public sealed class SyncEngine
 
                 await DispatchAsync(generation).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
                 // dispatch must never crash the engine; rejection paths log via events
+                ReportDiagnosticError("Dispatch", ex);
             }
         });
     }
@@ -950,9 +1043,10 @@ public sealed class SyncEngine
         {
             _secrets.Set(AppliedSecretKey, payload.ToJsonString());
         }
-        catch
+        catch (Exception ex)
         {
             // markers only dedupe acks; in-memory copies remain authoritative
+            ReportDiagnosticError("PersistApplied", ex);
         }
     }
 

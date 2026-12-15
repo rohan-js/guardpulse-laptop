@@ -67,57 +67,190 @@
                                HorizontalAlignment="Center" Height="22"
                                Visibility="Collapsed"/>
 
-                    <!-- PIN dots -->
-                    <StackPanel x:Name="PinRow" Orientation="Horizontal" HorizontalAlignment="Center"
-                                Margin="0,2,0,12" RenderTransformOrigin="0.5,0.5">
-                        <StackPanel.RenderTransform>
-                            <TranslateTransform x:Name="PinRowShake" X="0"/>
-                        </StackPanel.RenderTransform>
-                        <Ellipse x:Name="PinDot0" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
-                        <Ellipse x:Name="PinDot1" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
-                        <Ellipse x:Name="PinDot2" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
-                        <Ellipse x:Name="PinDot3" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
-                        <Ellipse x:Name="PinDot4" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
-                        <Ellipse x:Name="PinDot5" Width="12" Height="12" Margin="8,0"
-                                 Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                    <StackPanel x:Name="PinSection">
+                        <!-- PIN dots -->
+                        <StackPanel x:Name="PinRow" Orientation="Horizontal" HorizontalAlignment="Center"
+                                    Margin="0,2,0,12" RenderTransformOrigin="0.5,0.5">
+                            <StackPanel.RenderTransform>
+                                <TranslateTransform x:Name="PinRowShake" X="0"/>
+                            </StackPanel.RenderTransform>
+                            <Ellipse x:Name="PinDot0" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                            <Ellipse x:Name="PinDot1" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                            <Ellipse x:Name="PinDot2" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                            <Ellipse x:Name="PinDot3" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                            <Ellipse x:Name="PinDot4" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                            <Ellipse x:Name="PinDot5" Width="12" Height="12" Margin="8,0"
+                                     Stroke="{StaticResource Brush.Primary}" StrokeThickness="2" Fill="Transparent"/>
+                        </StackPanel>
+
+                        <!-- Wrong-PIN slot -->
+                        <TextBlock x:Name="ErrorText" Text="Wrong PIN. Try again." Height="22"
+                                   Style="{StaticResource Text.BodyMd}"
+                                   Foreground="{StaticResource Brush.Error}"
+                                   HorizontalAlignment="Center" Opacity="0"/>
+
+                        <!-- Keypad -->
+                        <UniformGrid x:Name="KeypadGrid" Columns="3" Rows="4" Margin="0,4,0,8">
+                            <Button Content="1" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="2" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="3" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="4" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="5" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="6" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="7" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="8" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Content="9" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Style="{StaticResource Button.Keypad}" Click="OnKeyClear"
+                                    Foreground="{StaticResource Brush.OnSurfaceVariant}">
+                                <TextBlock Text="&#xE711;" FontFamily="{StaticResource Font.Icons}" FontSize="26"/>
+                            </Button>
+                            <Button Content="0" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
+                            <Button Style="{StaticResource Button.Keypad}" Click="OnKeyBack"
+                                    Foreground="{StaticResource Brush.OnSurfaceVariant}">
+                                <TextBlock Text="&#xE750;" FontFamily="{StaticResource Font.Icons}" FontSize="26"/>
+                            </Button>
+                        </UniformGrid>
+
+                        <TextBlock Text="PHYSICAL KEYBOARD ENTRY ALSO WORKS"
+                                   Style="{StaticResource Text.LabelSmCaps}" HorizontalAlignment="Center"
+                                   Margin="0,0,0,12"/>
+
+                        <!-- Offline Recovery Code toggle + 10-char input -->
+                        <Button x:Name="RecoveryToggleButton" Content="Use Offline Recovery Code"
+                                Background="Transparent" BorderThickness="0" Cursor="Hand"
+                                Foreground="{StaticResource Brush.Primary}"
+                                FontFamily="{StaticResource Font.Sans.SemiBold}" FontSize="12"
+                                HorizontalAlignment="Center" Margin="0,0,0,10" Focusable="False"
+                                Click="OnRecoveryToggleClick"/>
+
+                        <StackPanel x:Name="RecoveryPanel" Visibility="Collapsed" Margin="0,0,0,14">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                <Border CornerRadius="10" BorderThickness="1"
+                                        BorderBrush="{StaticResource Brush.OutlineVariant}"
+                                        Background="#B3FFFFFF" Padding="10,6" Width="180">
+                                    <TextBox x:Name="RecoveryCodeBox"
+                                             MaxLength="10"
+                                             FontFamily="Consolas"
+                                             FontSize="14"
+                                             CharacterCasing="Upper"
+                                             Foreground="{StaticResource Brush.OnSurface}"
+                                             Background="Transparent"
+                                             BorderThickness="0"
+                                             Padding="0"
+                                             VerticalContentAlignment="Center"
+                                             KeyDown="OnRecoveryCodeKeyDown"/>
+                                </Border>
+                                <Button x:Name="RecoverySubmitButton" Content="Verify Code"
+                                        Style="{StaticResource Button.Pill}" Padding="14,6" FontSize="12"
+                                        Margin="8,0,0,0" Click="OnRecoverySubmitClick"/>
+                            </StackPanel>
+                            <TextBlock x:Name="RecoveryStatusText" Text="" Style="{StaticResource Text.LabelMd}"
+                                       Foreground="{StaticResource Brush.OnSurfaceVariant}"
+                                       HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed"/>
+                        </StackPanel>
                     </StackPanel>
 
-                    <!-- Wrong-PIN slot -->
-                    <TextBlock x:Name="ErrorText" Text="Wrong PIN. Try again." Height="22"
-                               Style="{StaticResource Text.BodyMd}"
-                               Foreground="{StaticResource Brush.Error}"
-                               HorizontalAlignment="Center" Opacity="0"/>
+                    <!-- Strict Focus Lock mode -->
+                    <StackPanel x:Name="FocusLockPanel" Visibility="Collapsed" Margin="0,4,0,16">
+                        <Border CornerRadius="16" Background="#80E5F1FF"
+                                BorderBrush="#330058BC" BorderThickness="1"
+                                Padding="16,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock x:Name="FocusCountdownText" Text="Strict Focus Lock active"
+                                           FontFamily="{StaticResource Font.Sans.SemiBold}" FontSize="15"
+                                           Foreground="{StaticResource Brush.Primary}"
+                                           HorizontalAlignment="Center" TextAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
 
-                    <!-- Keypad -->
-                    <UniformGrid x:Name="KeypadGrid" Columns="3" Rows="4" Margin="0,4,0,8">
-                        <Button Content="1" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="2" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="3" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="4" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="5" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="6" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="7" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="8" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Content="9" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Style="{StaticResource Button.Keypad}" Click="OnKeyClear"
-                                Foreground="{StaticResource Brush.OnSurfaceVariant}">
-                            <TextBlock Text="&#xE711;" FontFamily="{StaticResource Font.Icons}" FontSize="26"/>
-                        </Button>
-                        <Button Content="0" Style="{StaticResource Button.Keypad}" Click="OnKeypad"/>
-                        <Button Style="{StaticResource Button.Keypad}" Click="OnKeyBack"
-                                Foreground="{StaticResource Brush.OnSurfaceVariant}">
-                            <TextBlock Text="&#xE750;" FontFamily="{StaticResource Font.Icons}" FontSize="26"/>
-                        </Button>
-                    </UniformGrid>
+                        <Button x:Name="FocusOverrideButton"
+                                Content="Emergency Override (60s cooldown)"
+                                Style="{StaticResource Button.Pill}"
+                                HorizontalAlignment="Center"
+                                Click="OnFocusOverrideClick"/>
 
-                    <TextBlock Text="PHYSICAL KEYBOARD ENTRY ALSO WORKS"
-                               Style="{StaticResource Text.LabelSmCaps}" HorizontalAlignment="Center"
-                               Margin="0,0,0,24"/>
+                        <StackPanel x:Name="FocusChallengePanel" Visibility="Collapsed" Margin="0,12,0,0">
+                            <TextBlock x:Name="FocusChallengePromptLabel"
+                                       Text="Type this phrase to override:"
+                                       Style="{StaticResource Text.LabelMd}"
+                                       HorizontalAlignment="Center" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="FocusChallengePhraseText" Text=""
+                                       FontFamily="{StaticResource Font.Sans.SemiBold}" FontSize="15"
+                                       Foreground="{StaticResource Brush.OnSurface}"
+                                       HorizontalAlignment="Center" TextAlignment="Center"
+                                       TextWrapping="Wrap" Margin="0,0,0,8"/>
+                            <Border CornerRadius="10" BorderThickness="1"
+                                    BorderBrush="{StaticResource Brush.OutlineVariant}"
+                                    Background="#B3FFFFFF" Padding="10,6" MaxWidth="320" Margin="0,0,0,8">
+                                <TextBox x:Name="FocusChallengeBox"
+                                         MaxLength="80"
+                                         FontFamily="{StaticResource Font.Sans}" FontSize="13"
+                                         Foreground="{StaticResource Brush.OnSurface}"
+                                         Background="Transparent" BorderThickness="0" Padding="0"
+                                         VerticalContentAlignment="Center"
+                                         KeyDown="OnFocusChallengeKeyDown"/>
+                            </Border>
+                            <TextBlock x:Name="FocusChallengeErrorText"
+                                       Text="Phrase does not match. Try again."
+                                       Style="{StaticResource Text.LabelMd}"
+                                       Foreground="{StaticResource Brush.Error}"
+                                       HorizontalAlignment="Center" Margin="0,0,0,8"
+                                       Visibility="Collapsed"/>
+                            <Button x:Name="FocusSubmitOverrideButton"
+                                    Content="Submit Override"
+                                    Style="{StaticResource Button.Pill}"
+                                    HorizontalAlignment="Center"
+                                    Click="OnFocusSubmitOverrideClick"/>
+                        </StackPanel>
+
+                        <TextBlock x:Name="FocusStatusText" Text=""
+                                   Style="{StaticResource Text.LabelMd}"
+                                   Foreground="{StaticResource Brush.OnSurfaceVariant}"
+                                   HorizontalAlignment="Center" Margin="0,10,0,0"
+                                   Visibility="Collapsed"/>
+                    </StackPanel>
+
+                    <StackPanel x:Name="AskReasonPanel" Margin="0,0,0,12">
+                        <WrapPanel HorizontalAlignment="Center" Margin="0,0,0,8">
+                            <Button Content="Finishing homework" Tag="Finishing homework"
+                                    Style="{StaticResource Button.Pill}" Padding="12,5" FontSize="11"
+                                    Margin="3,2" Focusable="False" Click="OnReasonChipClick"/>
+                            <Button Content="Last match" Tag="Last match"
+                                    Style="{StaticResource Button.Pill}" Padding="12,5" FontSize="11"
+                                    Margin="3,2" Focusable="False" Click="OnReasonChipClick"/>
+                            <Button Content="School research" Tag="School research"
+                                    Style="{StaticResource Button.Pill}" Padding="12,5" FontSize="11"
+                                    Margin="3,2" Focusable="False" Click="OnReasonChipClick"/>
+                        </WrapPanel>
+                        <Border CornerRadius="12" BorderThickness="1"
+                                BorderBrush="{StaticResource Brush.OutlineVariant}"
+                                Background="#B3FFFFFF" Padding="10,6" MaxWidth="340">
+                            <Grid>
+                                <TextBlock x:Name="AskNotePlaceholder"
+                                           Text="Optional note for parent..."
+                                           FontFamily="{StaticResource Font.Sans}"
+                                           FontSize="12"
+                                           Foreground="{StaticResource Brush.Outline}"
+                                           IsHitTestVisible="False"
+                                           VerticalAlignment="Center"/>
+                                <TextBox x:Name="AskNoteBox"
+                                         MaxLength="120"
+                                         FontFamily="{StaticResource Font.Sans}"
+                                         FontSize="12"
+                                         Foreground="{StaticResource Brush.OnSurface}"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         Padding="0"
+                                         VerticalContentAlignment="Center"
+                                         TextChanged="OnAskNoteTextChanged"/>
+                            </Grid>
+                        </Border>
+                    </StackPanel>
 
                     <Button x:Name="AskParentButton" Content="Ask Parent to Unlock"
                             Style="{StaticResource Button.Pill}" HorizontalAlignment="Center"

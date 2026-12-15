@@ -121,7 +121,7 @@ val verifyParentReleaseConfiguration = tasks.register("verifyParentReleaseConfig
             .digest(certificate.encoded)
             .joinToString("") { "%02x".format(it) }
         require(actual.equals(signingProperties.getProperty("expectedSha256").replace(":", ""), true)) {
-            "Release signing certificate SHA-256 does not match the installed TV certificate"
+            "Release signing certificate SHA-256 does not match the installed parent certificate"
         }
     }
 }

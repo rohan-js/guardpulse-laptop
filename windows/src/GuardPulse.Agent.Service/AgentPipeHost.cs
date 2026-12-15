@@ -4,6 +4,7 @@
 // go to every connected agent; agent->service messages raise events. Tracks the last
 // hello per session. The pipe ACL grants Everyone read/write so per-user agents can connect.
 
+using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -30,6 +31,7 @@ internal sealed class AgentPipeHost : IDisposable
     private readonly ILogger _logger;
     private readonly List<ClientConnection> _clients = [];
     private readonly Dictionary<int, (int Pid, DateTime SeenAt)> _lastHello = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<string?>> _pendingSnapshots = new(StringComparer.Ordinal);
     private readonly object _gate = new();
     private Func<IReadOnlyCollection<int>>? _knownAgentPids;
     private CancellationTokenSource? _cts;
@@ -57,8 +59,14 @@ internal sealed class AgentPipeHost : IDisposable
     /// <summary>PIN digits collected by the agent; the service verifies.</summary>
     public event Action<string>? PinReceived;
 
-    /// <summary>Child asked for a parent unlock for an app.</summary>
-    public event Action<string>? AskParentReceived;
+    /// <summary>One-time recovery code submitted by the user on the lock screen.</summary>
+    public event Action<string>? RecoveryCodeReceived;
+
+    /// <summary>Strict-focus override phrase submitted by the user on the lock screen.</summary>
+    public event Action<string>? FocusOverrideReceived;
+
+    /// <summary>Child asked for a parent unlock for an app, with optional trimmed note.</summary>
+    public event Action<string, string?>? AskParentReceived;
 
     /// <summary>The agent's setup window was closed.</summary>
     public event Action? SetupClosedReceived;
@@ -195,7 +203,7 @@ internal sealed class AgentPipeHost : IDisposable
                 continue;
             }
 
-            var client = new ClientConnection(server, _logger);
+            var client = new ClientConnection(server, unchecked((int)clientPid), _logger);
             lock (_gate)
             {
                 _clients.Add(client);
@@ -263,18 +271,25 @@ internal sealed class AgentPipeHost : IDisposable
                 return;
             }
 
-            switch (typeEl.GetString())
+            var msgType = typeEl.GetString();
+            if (!client.IsAuthenticated && !string.Equals(msgType, "hello", StringComparison.Ordinal))
+            {
+                _logger.LogWarning("Dropping unauthenticated pipe message '{Type}' from pid {Pid}",
+                    msgType, client.ClientPid);
+                return;
+            }
+
+            switch (msgType)
             {
                 case "hello":
                 {
-                    var pid = GetInt(root, "pid");
+                    var pid = client.ClientPid;
                     var session = GetInt(root, "session");
 
-                    // Accept only agents whose PID our watchdog has actually launched or
-                    // observed. GetNamedPipeClientProcessId already verified the client
-                    // image, but a child can rename any binary to match, so the PID must
-                    // ALSO be one we know — otherwise a spoofed connection could keep
-                    // ConnectedAgents > 0 and defeat the dead-man lockdown.
+                    // Accept only agents whose kernel-verified PID our watchdog has actually
+                    // launched or observed. GetNamedPipeClientProcessId cannot be spoofed by
+                    // the client, and checking clientPid (not the JSON "pid" field) prevents an
+                    // unprivileged process from impersonating a known agent PID.
                     if (_knownAgentPids != null && !_knownAgentPids().Contains(pid))
                     {
                         _logger.LogWarning("Rejecting pipe client with unknown pid {Pid}", pid);
@@ -282,6 +297,7 @@ internal sealed class AgentPipeHost : IDisposable
                         break;
                     }
 
+                    client.IsAuthenticated = true;
                     client.Session = session;
                     lock (_gate)
                     {
@@ -329,12 +345,50 @@ internal sealed class AgentPipeHost : IDisposable
                     break;
                 }
 
+                case "recoveryCode":
+                {
+                    var code = GetString(root, "code");
+                    if (!string.IsNullOrEmpty(code))
+                    {
+                        RecoveryCodeReceived?.Invoke(code);
+                    }
+
+                    break;
+                }
+
+                case "focusOverride":
+                {
+                    var phrase = GetString(root, "phrase");
+                    if (!string.IsNullOrEmpty(phrase))
+                    {
+                        FocusOverrideReceived?.Invoke(phrase);
+                    }
+
+                    break;
+                }
+
+                case "snapshotResult":
+                {
+                    var req = GetString(root, "req");
+                    if (!string.IsNullOrEmpty(req) && _pendingSnapshots.TryRemove(req, out var tcs))
+                    {
+                        var imageBase64 = GetString(root, "imageBase64");
+                        tcs.TrySetResult(string.IsNullOrEmpty(imageBase64) ? null : imageBase64);
+                    }
+
+                    break;
+                }
+
                 case "askParent":
                 {
                     var appKey = GetString(root, "appKey");
                     if (!string.IsNullOrEmpty(appKey))
                     {
-                        AskParentReceived?.Invoke(appKey);
+                        var rawNote = GetString(root, "note").Trim();
+                        var note = rawNote.Length == 0
+                            ? null
+                            : (rawNote.Length > 120 ? rawNote[..120] : rawNote);
+                        AskParentReceived?.Invoke(appKey, note);
                     }
 
                     break;
@@ -428,6 +482,9 @@ internal sealed class AgentPipeHost : IDisposable
         JsonSerializer.Serialize(new { t, req, ok = false, error }, JsonOpts);
 
     // ------------------------------------------------------------ verification
+    private static readonly string ExpectedAgentExePath =
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Session.exe"));
+
     private bool IsSessionAgent(SafePipeHandle pipe, out uint pid, out string image)
     {
         pid = 0;
@@ -440,8 +497,13 @@ internal sealed class AgentPipeHost : IDisposable
             }
 
             image = QueryImagePath(pid) ?? "";
-            return string.Equals(Path.GetFileName(image), "guardpulse.agent.session.exe",
-                StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(image))
+            {
+                return false;
+            }
+
+            var canonicalImage = Path.GetFullPath(image);
+            return string.Equals(canonicalImage, ExpectedAgentExePath, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex)
         {
@@ -498,19 +560,50 @@ internal sealed class AgentPipeHost : IDisposable
 
     public void BroadcastPairedState(bool paired) => Broadcast(new { t = "pairedState", paired });
 
-    public void BroadcastActivity(string appLabel, string overlayState) =>
-        Broadcast(new { t = "activity", appLabel, overlayState });
+    public void BroadcastActivity(string appLabel, string overlayState, string? remainingSummary = null) =>
+        Broadcast(new { t = "activity", appLabel, overlayState, remainingSummary });
 
     public void BroadcastWarningToast(string title, string message) =>
         Broadcast(new { t = "warningToast", title, message });
 
-    /// <summary>Pushes the per-tab blocked-site rules to the session agent (real-time
-    /// tab enforcement — the agent closes matching tabs via UIA on the next scan).</summary>
-    public void BroadcastTabRules(IReadOnlyList<string> exactDomains, IReadOnlyList<string> domains, IReadOnlyList<string> paths) =>
-        Broadcast(new { t = "tabRules", domains, exactDomains, paths });
+    /// <summary>Pushes the per-tab blocked-site rules and loopback block-page port to the session agent.</summary>
+    public void BroadcastTabRules(
+        IReadOnlyList<string> exactDomains,
+        IReadOnlyList<string> domains,
+        IReadOnlyList<string> paths,
+        int blockPagePort = 0) =>
+        Broadcast(new { t = "tabRules", domains, exactDomains, paths, blockPagePort });
 
     public void BroadcastShowMessage(string text) =>
         Broadcast(new { t = "showMessage", text });
+
+    public void BroadcastFocusState(bool strictActive, long untilMs, bool challengeRequired) =>
+        Broadcast(new { t = "focusState", strictActive, untilMs, challengeRequired });
+
+    public async Task<string?> RequestScreenSnapshotAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        if (ConnectedAgents == 0)
+        {
+            return null;
+        }
+
+        var req = Guid.NewGuid().ToString("N");
+        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingSnapshots[req] = tcs;
+
+        try
+        {
+            Broadcast(new { t = "captureSnapshot", req });
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            using var reg = timeoutCts.Token.Register(() => tcs.TrySetResult(null));
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            _pendingSnapshots.TryRemove(req, out _);
+        }
+    }
 
     /// <summary>Per-tab blocked-site action: the session agent navigates (or closes) the
     /// offending tab. appKey guards that the keystrokes go to the right browser.</summary>
@@ -679,9 +772,10 @@ internal sealed class AgentPipeHost : IDisposable
                     FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest,
                 });
 
-        public ClientConnection(NamedPipeServerStream stream, ILogger logger)
+        public ClientConnection(NamedPipeServerStream stream, int clientPid, ILogger logger)
         {
             Stream = stream;
+            ClientPid = clientPid;
             _logger = logger;
             _writer = new StreamWriter(stream, new UTF8Encoding(false));
             _ = WriterLoopAsync();
@@ -689,6 +783,8 @@ internal sealed class AgentPipeHost : IDisposable
 
         public NamedPipeServerStream Stream { get; }
         public int Id { get; } = Environment.TickCount;
+        public int ClientPid { get; }
+        public bool IsAuthenticated { get; set; }
         public int Session { get; set; }
 
         public bool IsConnected

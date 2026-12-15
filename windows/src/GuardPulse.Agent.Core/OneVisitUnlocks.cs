@@ -22,7 +22,7 @@ public sealed class OneVisitUnlocks
     private readonly string stateFilePath;
     private readonly TimeProvider time;
     private readonly object gate = new();
-    private readonly Dictionary<string, long?> entries = new();
+    private readonly Dictionary<string, long?> entries = new(StringComparer.OrdinalIgnoreCase);
 
     public OneVisitUnlocks(string stateDirectory, TimeProvider time)
     {

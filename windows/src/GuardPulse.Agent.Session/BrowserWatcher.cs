@@ -42,6 +42,12 @@ public sealed class BrowserWatcher : IDisposable
         "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "chromium.exe",
     };
 
+    private static readonly HashSet<string> BrowserWindowClasses = new(StringComparer.Ordinal)
+    {
+        "Chrome_WidgetWin_1",
+        "MozillaWindowClass",
+    };
+
     private static readonly string[] BrowserSuffixes =
     {
         "Google Chrome", "Chrome", "Microsoft Edge", "Edge", "Brave", "Mozilla Firefox", "Firefox", "Opera", "Vivaldi",
@@ -64,6 +70,7 @@ public sealed class BrowserWatcher : IDisposable
     private long _lastSentAtMs;
     private nint _lastBrowserHwnd;
     private TabRules _tabRules = new();
+    private int _blockPagePort;
     // Per-(window,url) close-attempt guards: a failed close clears its guard so the
     // next scan retries; a vanished window/URL clears it too.
     private readonly HashSet<(nint hwnd, string url)> _closeAttempted = new();
@@ -82,7 +89,7 @@ public sealed class BrowserWatcher : IDisposable
     // Recently-seen browser top-level windows (most recent first). Enforcement walks
     // all of them each scan so blocked tabs close even in background windows.
     private readonly List<nint> _recentBrowserHwnds = new();
-    private const int MaxTrackedBrowserWindows = 6;
+    private const int MaxTrackedBrowserWindows = 32;
 
     private delegate bool EnumWindowsProc(nint hwnd, nint lParam);
 
@@ -98,8 +105,29 @@ public sealed class BrowserWatcher : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(nint hwnd, StringBuilder text, int count);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(nint hwnd, StringBuilder className, int maxCount);
+
+    private static string? GetWindowClassName(nint hwnd)
+    {
+        var sb = new StringBuilder(256);
+        var len = GetClassName(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString() : null;
+    }
+
+    private static bool IsBrowserWindow(nint hwnd, string? exeName)
+    {
+        if (!string.IsNullOrEmpty(exeName) && BrowserExes.Contains(exeName))
+        {
+            return true;
+        }
+
+        var className = GetWindowClassName(hwnd);
+        return className is not null && BrowserWindowClasses.Contains(className);
+    }
+
     /// <summary>Enumerates visible top-level windows belonging to known browser
-    /// processes (background windows included), newest-first by discovery order.</summary>
+    /// processes or browser window classes (background windows included), newest-first by discovery order.</summary>
     private List<nint> EnumerateBrowserWindows()
     {
         var result = new List<nint>();
@@ -115,16 +143,20 @@ public sealed class BrowserWatcher : IDisposable
                 }
             }
 
-            if (browserPids.Count == 0) return result;
-
             EnumWindows((hwnd, _) =>
             {
                 try
                 {
                     if (!IsWindowVisible(hwnd)) return true;
                     GetWindowThreadProcessId(hwnd, out var pid);
-                    if (pid == 0 || !browserPids.Contains((int)pid)) return true;
+                    if (pid == 0) return true;
                     if (GetWindowTextLength(hwnd) == 0) return true;
+                    if (!browserPids.Contains((int)pid))
+                    {
+                        var className = GetWindowClassName(hwnd);
+                        if (className is null || !BrowserWindowClasses.Contains(className)) return true;
+                    }
+
                     result.Add(hwnd);
                 }
                 catch
@@ -162,9 +194,10 @@ public sealed class BrowserWatcher : IDisposable
     // Named handlers (not `_ =>` lambdas): a lambda parameter named `_` would turn
     // the `_ = Task` discard into an assignment to that parameter.
     /// <summary>Replaces the blocked-site rule set (service pushes on every policy apply).</summary>
-    public void SetTabRules(TabRules rules)
+    public void SetTabRules(TabRules rules, int blockPagePort = 0)
     {
         _tabRules = rules ?? new TabRules();
+        _blockPagePort = blockPagePort;
     }
 
     private void OnTick() => _ = ScanAsync(immediate: false);
@@ -297,7 +330,7 @@ public sealed class BrowserWatcher : IDisposable
         {
             windows = _recentBrowserHwnds.Where(IsWindowVisible).ToList();
             // Recency rotation: most recently seen first, foreground pinned at
-            // the head so the 6-window cap never evicts the window in use.
+            // the head so the cap never evicts the window in use.
             try
             {
                 foregroundHwnd = GetForegroundWindow();
@@ -376,6 +409,11 @@ public sealed class BrowserWatcher : IDisposable
             // dotted host rather than a bare page title).
             if (snapshot is null || !IsEnforceableUrl(snapshot)) continue;
             var url = snapshot.ActiveUrl!;
+            if (_blockPagePort > 0
+                && url.StartsWith($"http://127.0.0.1:{_blockPagePort}/blocked", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             seenUrls.Add(url);
 
             var match = _tabRules.Match(url);
@@ -404,14 +442,30 @@ public sealed class BrowserWatcher : IDisposable
             }
 
             var capturedUrl = url;
+            var capturedMatch = match;
+            var blockPagePort = _blockPagePort;
             _ = Task.Run(() =>
             {
                 try
                 {
-                    if (!TabEnforcer.CloseSelectedTab(hwnd))
+                    bool enforced;
+                    if (blockPagePort > 0)
                     {
-                        // Close failed (localized strip, no button found...): clear the
-                        // guard so the next scan retries instead of stalling forever.
+                        var normalizedUrl = capturedUrl.Contains("://", StringComparison.Ordinal)
+                            ? capturedUrl
+                            : $"https://{capturedUrl}";
+                        var redirectUrl = $"http://127.0.0.1:{blockPagePort}/blocked?url={Uri.EscapeDataString(normalizedUrl)}&rule={Uri.EscapeDataString(capturedMatch)}";
+                        enforced = TabEnforcer.RedirectSelectedTab(hwnd, redirectUrl);
+                    }
+                    else
+                    {
+                        enforced = TabEnforcer.CloseSelectedTab(hwnd);
+                    }
+
+                    if (!enforced)
+                    {
+                        // Enforcement skipped/failed (e.g. background window or localized strip):
+                        // clear the guard so the next scan/focus retries cleanly.
                         lock (_guardGate) _closeAttempted.Remove((hwnd, capturedUrl));
                         return;
                     }
@@ -475,7 +529,7 @@ public sealed class BrowserWatcher : IDisposable
         GetWindowThreadProcessId(hwnd, out var pid);
         var exePath = pid == 0 ? null : ForegroundHook.GetProcessImagePath(pid);
         var exeName = Path.GetFileName(exePath ?? string.Empty).ToLowerInvariant();
-        if (exePath is null || !BrowserExes.Contains(exeName))
+        if (exePath is null || !IsBrowserWindow(hwnd, exeName))
         {
             return new ScanResult(null, nint.Zero, null);
         }
@@ -618,7 +672,8 @@ public sealed class BrowserWatcher : IDisposable
                 return null;
             }
 
-            var n = Math.Min(edits.Count, 12);
+            string? fallbackUrl = null;
+            var n = Math.Min(edits.Count, 64);
             for (var i = 0; i < n; i++)
             {
                 try
@@ -635,10 +690,17 @@ public sealed class BrowserWatcher : IDisposable
                     }
 
                     var value = vp.Current.Value?.Trim();
-                    if (LooksLikeUrl(value))
+                    if (!LooksLikeUrl(value))
+                    {
+                        continue;
+                    }
+
+                    if (IsAddressBarEdit(el))
                     {
                         return value;
                     }
+
+                    fallbackUrl ??= value;
                 }
                 catch (InvalidOperationException)
                 {
@@ -649,6 +711,8 @@ public sealed class BrowserWatcher : IDisposable
                     // tree churn; try the next one
                 }
             }
+
+            return fallbackUrl;
         }
         catch (Exception)
         {
@@ -657,6 +721,19 @@ public sealed class BrowserWatcher : IDisposable
 
         return null;
     }
+
+    private static bool IsAddressBarEdit(AutomationElement el)
+    {
+        var automationId = el.Current.AutomationId ?? string.Empty;
+        var name = el.Current.Name ?? string.Empty;
+        return ContainsAddressBarToken(automationId) || ContainsAddressBarToken(name);
+    }
+
+    private static bool ContainsAddressBarToken(string text) =>
+        text.Contains("address", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("omnibox", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("urlbar", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("search or enter", StringComparison.OrdinalIgnoreCase);
 
     internal static bool LooksLikeUrl(string? value)
     {

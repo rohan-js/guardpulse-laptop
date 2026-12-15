@@ -19,7 +19,7 @@
 #ifexist "firebase-local.iss"
 #include "firebase-local.iss"
 #else
-#define FirebaseApiKey "AIzaSyB8GZ4zLIWTjUX9I6vxHcozCn6FgZ0F6VA"
+#define FirebaseApiKey "REPLACE_WITH_YOUR_FIREBASE_API_KEY"
 #endif
 
 [Setup]
@@ -705,22 +705,55 @@ end;
 
 // Runs the elevated PowerShell verify helper: verifies Pin against
 // uninstall-pin.json; on success writes uninstall-permit.json; on failure
-// records uninstall-attempt.json for tamper reporting. Exit code: 0 granted,
-// 2 wrong PIN, 4 pin file missing (gate open -> allowed).
-function TryVerifyPin(const Pin: string): Boolean;
+// records uninstall-attempt.json (tamper reporting) and uninstall-attempts.json
+// (persistent lockout across uninstaller restarts). Exit code: 0 granted,
+// 2 wrong PIN, 3 locked out, 4 pin file missing (gate open -> allowed).
+function VerifyPinCode(const Pin: string): Integer;
 var
   HelperScript, PsCmd: string;
-  ResultCode: Integer;
+  ResultCode, i: Integer;
   Q: Char;
 begin
+  if Length(Pin) <> 6 then
+  begin
+    Result := 2;
+    Exit;
+  end;
+  for i := 1 to 6 do
+  begin
+    if (Pin[i] < '0') or (Pin[i] > '9') then
+    begin
+      Result := 2;
+      Exit;
+    end;
+  end;
+
   Q := Chr(39); // single quote
   HelperScript := ExpandConstant('{tmp}') + '\verify-pin.ps1';
   SaveStringToFile(HelperScript,
     'param([string]$Pin)' + #13#10 +
     '$ErrorActionPreference = ' + Q + 'Stop' + Q + #13#10 +
+    'if ($Pin -notmatch ' + Q + '^\d{6}$' + Q + ') { exit 2 }' + #13#10 +
     '$state = Join-Path $env:ProgramData ' + Q + 'GuardPulse\Laptop' + Q + #13#10 +
     '$pinFile = Join-Path $state ' + Q + 'uninstall-pin.json' + Q + #13#10 +
     'if (-not (Test-Path $pinFile)) { exit 4 }' + #13#10 +
+    '$now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()' + #13#10 +
+    '$attemptsFile = Join-Path $state ' + Q + 'uninstall-attempts.json' + Q + #13#10 +
+    '$attObj = @{ Attempts = @(); RejectedUntilMs = [int64]0; RejectionCount = 0 }' + #13#10 +
+    'if (Test-Path $attemptsFile) {' + #13#10 +
+    '  try {' + #13#10 +
+    '    $rawAtt = Get-Content $attemptsFile -Raw | ConvertFrom-Json' + #13#10 +
+    '    if ($rawAtt) {' + #13#10 +
+    '      $list = @()' + #13#10 +
+    '      if ($rawAtt.Attempts) { foreach ($a in $rawAtt.Attempts) { if (($now - [int64]$a) -le 900000) { $list += [int64]$a } } }' + #13#10 +
+    '      $attObj.Attempts = $list' + #13#10 +
+    '      if ($rawAtt.RejectedUntilMs) { $attObj.RejectedUntilMs = [int64]$rawAtt.RejectedUntilMs }' + #13#10 +
+    '      if ($rawAtt.RejectionCount) { $attObj.RejectionCount = [int]$rawAtt.RejectionCount }' + #13#10 +
+    '    }' + #13#10 +
+    '  } catch { }' + #13#10 +
+    '}' + #13#10 +
+    'if (($attObj.RejectedUntilMs -gt 0) -and ($attObj.RejectedUntilMs -le $now)) { $attObj.Attempts = @() }' + #13#10 +
+    'if ($attObj.RejectedUntilMs -gt $now) { exit 3 }' + #13#10 +
     '$pin = Get-Content $pinFile -Raw | ConvertFrom-Json' + #13#10 +
     'function B64Url([string]$s) { $p = $s.Replace(' + Q + '-' + Q + ',' + Q + '+' + Q + ').Replace(' + Q + '_' + Q + ',' + Q + '/' + Q + '); switch ($p.Length % 4) { 2 { $p = $p + ' + Q + '==' + Q + ' } 3 { $p = $p + ' + Q + '=' + Q + ' } } [Convert]::FromBase64String($p) }' + #13#10 +
     '$ok = $false' + #13#10 +
@@ -739,18 +772,29 @@ begin
     '  }' + #13#10 +
     '} catch { $ok = $false }' + #13#10 +
     'if (-not $ok) {' + #13#10 +
+    '  $attObj.Attempts = @($attObj.Attempts) + $now' + #13#10 +
+    '  if ($attObj.Attempts.Count -ge 5) {' + #13#10 +
+    '    $attObj.RejectionCount = [Math]::Max(1, [int]$attObj.RejectionCount + 1)' + #13#10 +
+    '    $shift = [Math]::Min($attObj.RejectionCount - 1, 4)' + #13#10 +
+    '    $dur = [int64][Math]::Min(60000 * [Math]::Pow(2, $shift), 900000)' + #13#10 +
+    '    $attObj.RejectedUntilMs = [Math]::Max($now, [int64]$attObj.RejectedUntilMs) + $dur' + #13#10 +
+    '  }' + #13#10 +
+    '  Set-Content -Path $attemptsFile -Value ($attObj | ConvertTo-Json -Compress) -Force' + #13#10 +
+    '  icacls $attemptsFile /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F | Out-Null' + #13#10 +
     '  $attFile = Join-Path $state ' + Q + 'uninstall-attempt.json' + Q + #13#10 +
-    '  $count = 1; $latest = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $prev = $null' + #13#10 +
+    '  $count = 1; $prev = $null' + #13#10 +
     '  try { $prev = Get-Content $attFile -Raw | ConvertFrom-Json } catch { }' + #13#10 +
     '  if ($prev -and $prev.count) { $count = [int]$prev.count + 1 }' + #13#10 +
-    '  if ($prev -and $prev.latestAtMs) { $latest = [int64]$prev.latestAtMs }' + #13#10 +
-    '  $payload = @{ count = $count; latestAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } | ConvertTo-Json -Compress' + #13#10 +
+    '  $payload = @{ count = $count; latestAtMs = $now } | ConvertTo-Json -Compress' + #13#10 +
     '  Set-Content -Path $attFile -Value $payload -Force' + #13#10 +
     '  icacls $attFile /grant:r *S-1-5-18:F *S-1-5-32-544:F | Out-Null' + #13#10 +
     '  exit 2' + #13#10 +
     '}' + #13#10 +
+    '$attObj.Attempts = @(); $attObj.RejectedUntilMs = [int64]0' + #13#10 +
+    'Set-Content -Path $attemptsFile -Value ($attObj | ConvertTo-Json -Compress) -Force' + #13#10 +
+    'icacls $attemptsFile /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F | Out-Null' + #13#10 +
     '$permitPath = Join-Path $state ' + Q + 'uninstall-permit.json' + Q + #13#10 +
-    '$permit = @{ issuedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); nonce = [Guid]::NewGuid().ToString(' + Q + 'N' + Q + ') } | ConvertTo-Json -Compress' + #13#10 +
+    '$permit = @{ issuedAtMs = $now; nonce = [Guid]::NewGuid().ToString(' + Q + 'N' + Q + ') } | ConvertTo-Json -Compress' + #13#10 +
     'Set-Content -Path $permitPath -Value $permit -Force' + #13#10 +
     'icacls $permitPath /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F | Out-Null' + #13#10 +
     'exit 0', False);
@@ -758,7 +802,12 @@ begin
   Exec(ExpandConstant('{sys}') + '\WindowsPowerShell\v1.0\powershell.exe',
     PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   DeleteFile(HelperScript);
-  Result := (ResultCode = 0);
+  Result := ResultCode;
+end;
+
+function TryVerifyPin(const Pin: string): Boolean;
+begin
+  Result := (VerifyPinCode(Pin) = 0);
 end;
 
 function InitializeUninstall(): Boolean;
@@ -796,8 +845,14 @@ begin
       Exit;
     end;
 
-    if (Length(Pin) = 6) and TryVerifyPin(Pin) then
-      Break;
+    case VerifyPinCode(Pin) of
+      0: Break;
+      3: begin
+        MsgBox('Too many wrong PIN attempts. Uninstall is temporarily locked. Try again later.', mbError, MB_OK);
+        Result := False;
+        Exit;
+      end;
+    end;
 
     // Gate might have opened meanwhile (parent cleared the PIN).
     if not PinFileExists then
@@ -824,11 +879,15 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 
 var
   ResultCode: Integer;
+  I: Integer;
+  SidSubkeys: TArrayOfString;
+  HadDnsBackup: Boolean;
 begin
   case CurUninstallStep of
     usUninstall:
     begin
       StopAgentStack;
+      HadDnsBackup := FileExists(ExpandConstant('{commonappdata}\GuardPulse\Laptop\dns-backup.json'));
 
       // Optional data wipe: secrets, usage ledger, activity log and pairing state
       // under %ProgramData% are otherwise left behind after uninstall.
@@ -864,6 +923,27 @@ begin
         'http delete urlacl url=http://127.0.0.1:37841/',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
+      // Remove DoT and external DNS firewall block rules if present; result ignored.
+      Exec(ExpandConstant('{sys}\netsh.exe'),
+        'advfirewall firewall delete rule name="GuardPulse_Block_DoT"',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\netsh.exe'),
+        'advfirewall firewall delete rule name="GuardPulse_Block_ExternalDns"',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+      // Clear removable storage execute-deny policy if present.
+      RegDeleteValue(HKEY_LOCAL_MACHINE,
+        'SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}',
+        'Deny_Execute');
+
+      // If dns-backup.json exists (or existed before data wipe), reset active IPv4 adapters back to DHCP.
+      if HadDnsBackup or FileExists(ExpandConstant('{commonappdata}\GuardPulse\Laptop\dns-backup.json')) then
+      begin
+        Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -Command "$p=Join-Path $env:ProgramData ''GuardPulse\Laptop\dns-backup.json''; Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq ''Up''} | ForEach-Object { & netsh.exe interface ipv4 set dnsservers \"name=$($_.Name)\" source=dhcp | Out-Null }; Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; & ipconfig.exe /flushdns | Out-Null"',
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+
       // Leftover hidden-uninstaller folder (its exe is pending self-delete;
       // DelTree silently skips anything still locked).
       DelTree(ExpandConstant('{commonappdata}\GuardPulse\Laptop\sys'), True, True, True);
@@ -896,11 +976,24 @@ begin
       RegDeleteValue(HKEY_LOCAL_MACHINE,
         'SOFTWARE\Policies\Mozilla\Firefox', 'DNSOverHTTPS');
 
+      // Clean up per-user DisableTaskMgr policy value written when
+      // disableTaskManager is enabled, iterating loaded HKU SID subkeys safely.
+      if RegGetSubkeyNames(HKEY_USERS, '', SidSubkeys) then
+      begin
+        for I := 0 to GetArrayLength(SidSubkeys) - 1 do
+        begin
+          if (Length(SidSubkeys[I]) > 0) and (Pos('_Classes', SidSubkeys[I]) = 0) then
+            RegDeleteValue(HKEY_USERS,
+              SidSubkeys[I] + '\Software\Microsoft\Windows\CurrentVersion\Policies\System',
+              'DisableTaskMgr');
+        end;
+      end;
+
       // Hosts-file GuardPulse content-filter block: strip the marked section so
       // blocked sites resolve again (Inno has no in-place file editing, so the
       // rewrite runs through PowerShell). Result ignored: no block = nothing to do.
       Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -Command "$p=''C:\Windows\System32\drivers\etc\hosts''; $c=Get-Content $p -Raw -ErrorAction SilentlyContinue; $m=''# END GUARDPULSE CONTENT FILTER''; $b=$c.IndexOf(''# BEGIN GUARDPULSE''); $e=$c.IndexOf($m); if(($null -ne $c) -and ($b -ge 0) -and ($e -ge 0)){Set-Content -Path $p -Value $c.Remove($b,($e+$m.Length)-$b) -Encoding ASCII -Force; ipconfig /flushdns | Out-Null}"',
+        '-NoProfile -Command "$p=''C:\Windows\System32\drivers\etc\hosts''; $c=Get-Content $p -Raw -ErrorAction SilentlyContinue; if($null -ne $c){ $m=''# END GUARDPULSE CONTENT FILTER''; $b=$c.IndexOf(''# BEGIN GUARDPULSE''); $e=$c.IndexOf($m); if(($b -ge 0) -and ($e -ge 0)){Set-Content -Path $p -Value $c.Remove($b,($e+$m.Length)-$b) -Encoding ASCII -Force; ipconfig /flushdns | Out-Null}}"',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
   end;

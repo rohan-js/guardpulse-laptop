@@ -92,6 +92,15 @@ public sealed class SyncEngineStreamHealthTests
 
         public void Set(string key, string value) => this.values[key] = value;
 
+        public void SetMany(IReadOnlyDictionary<string, string?> entries)
+        {
+            foreach (var (key, value) in entries)
+            {
+                if (value is null) this.values.Remove(key);
+                else this.values[key] = value;
+            }
+        }
+
         public void Delete(string key) => this.values.Remove(key);
     }
 

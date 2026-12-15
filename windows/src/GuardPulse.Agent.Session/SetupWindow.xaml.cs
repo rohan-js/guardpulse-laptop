@@ -18,11 +18,13 @@ public partial class SetupWindow : Window
     private string? _deviceId;
     private string? _secret;
     private string? _code;
+    private string? _recoveryCodesKey;
 
     public SetupWindow(PipeClient pipe)
     {
         _pipe = pipe;
         InitializeComponent();
+        RecoveryCodesHeader.Text = Localization.Get("setup.recoveryTitle", "OFFLINE RECOVERY CODES (ONE-TIME)");
         MachineNameText.Text = Environment.MachineName;
         _pipe.MessageReceived += OnPipeMessage;
         _pipe.Connected += LoadDevice;
@@ -113,6 +115,36 @@ public partial class SetupWindow : Window
                 StatusText.Text = _pipe.IsConnected
                     ? "Waiting for pairing..."
                     : "Connecting to service...";
+            }
+
+            var recoveryCodes = new List<string>();
+            if (info.TryGetProperty("recoveryCodes", out var rcEl) && rcEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in rcEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String
+                        && item.GetString() is { Length: > 0 } rc)
+                    {
+                        recoveryCodes.Add(rc);
+                        if (recoveryCodes.Count >= 5) break;
+                    }
+                }
+            }
+
+            var recoveryKey = string.Join(",", recoveryCodes);
+            if (recoveryKey != _recoveryCodesKey)
+            {
+                _recoveryCodesKey = recoveryKey;
+                if (recoveryCodes.Count > 0)
+                {
+                    RecoveryCodesList.ItemsSource = recoveryCodes;
+                    RecoveryCodesCard.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    RecoveryCodesList.ItemsSource = null;
+                    RecoveryCodesCard.Visibility = Visibility.Collapsed;
+                }
             }
         }
         catch (Exception ex)

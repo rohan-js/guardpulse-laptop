@@ -493,7 +493,7 @@ async function dbGetQuery(path, query){
   const tok = await auth.ensure();
   return dbRequestRaw("GET", dbUrl(path, tok) + "&" + query, null);
 }
-async function dbRequestRaw(method, url, json){
+async function dbRequestRaw(method, url, json, _retried){
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 25000);
   let res;
@@ -505,10 +505,10 @@ async function dbRequestRaw(method, url, json){
   } catch (e){
     throw new Error((e && e.name === "AbortError") ? "Request timed out (25s)" : (e.message || "network error"));
   } finally { clearTimeout(timer); }
-  if (res.status === 401){
+  if (res.status === 401 && !_retried){
     auth.invalidate();
     const tok2 = await auth.ensure();
-    return dbRequestRaw(method, dbUrlFromToken(method, url, tok2), json);
+    return dbRequestRaw(method, dbUrlFromToken(method, url, tok2), json, true);
   }
   if (!res.ok){
     const t = await res.text().catch(() => "");
@@ -550,6 +550,9 @@ const POLICY = {
   WINDOWS_INSTALLERS: "guardpulse.windows.installers",
   COMMAND_RESCAN_APPS: "rescanApps", COMMAND_RESET_TODAY: "resetToday",
   COMMAND_UNPAIR: "unpair", COMMAND_OPEN_SETUP: "openSetup",
+  COMMAND_FETCH_LOGS: "fetchLogs",
+  COMMAND_CAPTURE_SNAPSHOT: "captureSnapshot",
+  COMMAND_GRANT_BONUS: "grantBonus",
   UNLOCK_PENDING: "pending", UNLOCK_APPROVED: "approved", UNLOCK_DENIED: "denied", UNLOCK_EXPIRED: "expired",
   UNLOCK_APPROVAL_ONE_VISIT: "oneVisit", UNLOCK_APPROVAL_TIMED: "timed",
   SYNC_STATUS_APPLIED: "applied", SYNC_STATUS_FAILED: "failed",
@@ -670,7 +673,29 @@ function parseControl(raw){
       const en = bool(root.schedule.enabled), st = num(root.schedule.startMinute), en2 = num(root.schedule.endMinute);
       if (en == null || st == null || en2 == null) throw new Error("Schedule window is missing");
       if (st < 0 || st > 1439 || en2 < 0 || en2 > 1439) throw new Error("Schedule window is out of range");
-      schedule = { enabled: en, startMinute: st, endMinute: en2 };
+      let weeklyWindows = null;
+      const wwRaw = root.schedule.weeklyWindows;
+      if (wwRaw && typeof wwRaw === "object" && !Array.isArray(wwRaw)){
+        const validDays = new Set(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
+        const ww = {};
+        for (const [rawDay, rawList] of Object.entries(wwRaw)){
+          const dayKey = String(rawDay).trim().toLowerCase();
+          if (!validDays.has(dayKey)) continue;
+          const items = Array.isArray(rawList) ? rawList : (rawList && typeof rawList === "object" ? Object.values(rawList) : null);
+          if (!items) continue;
+          const wins = [];
+          for (const item of items){
+            if (!item || typeof item !== "object") continue;
+            const ws = num(item.startMinute), we = num(item.endMinute);
+            if (ws == null || we == null) throw new Error("Schedule window is missing");
+            if (ws < 0 || ws > 1439 || we < 0 || we > 1439) throw new Error("Schedule window is out of range");
+            wins.push({ startMinute: ws, endMinute: we });
+          }
+          if (wins.length) ww[dayKey] = wins;
+        }
+        if (Object.keys(ww).length) weeklyWindows = ww;
+      }
+      schedule = { enabled: en, startMinute: st, endMinute: en2, weeklyWindows };
     }
     let budget = null;
     if (root.budget){
@@ -692,6 +717,16 @@ function parseControl(raw){
       if (en == null) throw new Error("Allowlist enabled flag is missing");
       allowlist = { enabled: en };
     }
+    let exemptAdmins = null;
+    if (root.exemptAdmins && typeof root.exemptAdmins === "object"){
+      const en = bool(root.exemptAdmins.enabled);
+      if (en != null) exemptAdmins = { enabled: en };
+    }
+    let disableTaskManager = null;
+    if (root.disableTaskManager && typeof root.disableTaskManager === "object"){
+      const en = bool(root.disableTaskManager.enabled);
+      if (en != null) disableTaskManager = { enabled: en };
+    }
     let customDomains = null;
     if (Array.isArray(root.customBlockedDomains)){
       const seen = new Set();
@@ -704,9 +739,94 @@ function parseControl(raw){
       }
       if (!customDomains.length) customDomains = null;
     }
+    let autoModes = null;
+    const amItems = Array.isArray(root.autoModes) ? root.autoModes : (root.autoModes && typeof root.autoModes === "object" ? Object.values(root.autoModes) : null);
+    if (amItems){
+      const amList = [];
+      for (const item of amItems){
+        if (!item || typeof item !== "object") continue;
+        const modeId = (str(item.modeId) || "").trim();
+        if (!modeId) continue;
+        const daysItems = Array.isArray(item.days) ? item.days : (item.days && typeof item.days === "object" ? Object.values(item.days) : null);
+        if (!daysItems) continue;
+        const days = [];
+        for (const d of daysItems){
+          if (typeof d !== "string") continue;
+          const day = d.trim().toLowerCase();
+          if (day) days.push(day);
+        }
+        if (!days.length) continue;
+        const st = num(item.startMinute), en = num(item.endMinute);
+        if (st == null || en == null || st < 0 || st > 1439 || en < 0 || en > 1439) continue;
+        amList.push({ modeId, days, startMinute: st, endMinute: en });
+      }
+      if (amList.length) autoModes = amList;
+    }
+    let siteRules = null;
+    if (root.siteRules && typeof root.siteRules === "object" && !Array.isArray(root.siteRules)){
+      const srMap = {};
+      for (const [, item] of Object.entries(root.siteRules)){
+        if (!item || typeof item !== "object") continue;
+        const rawDomain = str(item.domain);
+        if (!rawDomain || !rawDomain.trim()) continue;
+        const domain = normalizeDomainUi(rawDomain);
+        if (!domain) continue;
+        const blocked = bool(item.blocked) === true;
+        let dailyLimitMinutes = null;
+        if (item.dailyLimitMinutes != null){
+          const m = num(item.dailyLimitMinutes);
+          if (m != null && m >= 1 && m <= POLICY.MAX_DAILY_LIMIT_MINUTES) dailyLimitMinutes = m;
+        }
+        let startMinute = null, endMinute = null;
+        const rs = num(item.startMinute), re = num(item.endMinute);
+        if (rs != null && re != null && rs >= 0 && rs <= 1439 && re >= 0 && re <= 1439){
+          startMinute = rs; endMinute = re;
+        }
+        srMap[domain] = { domain, blocked, dailyLimitMinutes, startMinute, endMinute };
+      }
+      if (Object.keys(srMap).length) siteRules = srMap;
+    }
+    let strictFocus = null;
+    if (root.strictFocus && typeof root.strictFocus === "object" && !Array.isArray(root.strictFocus)){
+      const en = bool(root.strictFocus.enabled) === true;
+      const until = num(root.strictFocus.until) ?? 0;
+      const cr = bool(root.strictFocus.challengeRequired);
+      strictFocus = { enabled: en, until, challengeRequired: cr !== null ? cr : true };
+    }
+    let guardFlags = null;
+    if (root.guardFlags && typeof root.guardFlags === "object" && !Array.isArray(root.guardFlags)){
+      const rawPom = num(root.guardFlags.pomodoroMinutes) ?? 0;
+      guardFlags = {
+        safeSearch: bool(root.guardFlags.safeSearch) === true,
+        blockPortableApps: bool(root.guardFlags.blockPortableApps) === true,
+        blockUsbExecution: bool(root.guardFlags.blockUsbExecution) === true,
+        dnsProxy: bool(root.guardFlags.dnsProxy) !== false,
+        pomodoroMinutes: (rawPom >= 0 && rawPom <= 240) ? rawPom : 0,
+      };
+    }
+    let bonus = null;
+    if (root.bonus && typeof root.bonus === "object" && !Array.isArray(root.bonus)){
+      const rawDev = num(root.bonus.deviceBonusMinutes) ?? 0;
+      const deviceBonusMinutes = (rawDev >= 0 && rawDev <= POLICY.MAX_DAILY_LIMIT_MINUTES) ? rawDev : 0;
+      let appBonusMinutes = null;
+      if (root.bonus.appBonusMinutes && typeof root.bonus.appBonusMinutes === "object" && !Array.isArray(root.bonus.appBonusMinutes)){
+        const aMap = {};
+        for (const [k, v] of Object.entries(root.bonus.appBonusMinutes)){
+          const mins = num(v);
+          if (mins == null || mins < 0 || mins > POLICY.MAX_DAILY_LIMIT_MINUTES) continue;
+          let pkg = k;
+          try { pkg = b64urlDecode(k) || k; } catch (e){ /* keep raw */ }
+          aMap[pkg] = mins;
+        }
+        if (Object.keys(aMap).length) appBonusMinutes = aMap;
+      }
+      bonus = { deviceBonusMinutes, appBonusMinutes, dayKey: str(root.bonus.dayKey) };
+    }
     return { status: "valid", snapshot: {
       revisionId, updatedAt: num(root.updatedAt), updatedBy: str(root.updatedBy),
-      apps, modes, activeMode, safeMode, pin, schedule, budget, contentFilter, allowlist, customDomains,
+      apps, modes, activeMode, safeMode, pin, schedule, budget, contentFilter, allowlist,
+      exemptAdmins, disableTaskManager, customDomains,
+      autoModes, siteRules, strictFocus, guardFlags, bonus,
     }, error: null };
   } catch (e){
     return { status: "invalid", snapshot: null, error: e.message };
@@ -838,7 +958,7 @@ function parsePendingUnlocks(unlocks, labelByPkg){
     const expiresAt = num(r.expiresAt);
     if (expiresAt != null && expiresAt <= now) continue;
     const pkg = str(r.packageName) || "";
-    out.push({ requestId, packageName: pkg, label: (labelByPkg && labelByPkg[pkg]) || labelFor(pkg), reason: str(r.reason), createdAt: num(r.createdAt), expiresAt });
+    out.push({ requestId, packageName: pkg, label: (labelByPkg && labelByPkg[pkg]) || labelFor(pkg), reason: str(r.reason), note: str(r.note), createdAt: num(r.createdAt), expiresAt });
   }
   return out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 50);
 }
@@ -871,7 +991,7 @@ function parseInventory(appsNode){
 function buildAppsList(snapshot, inventory){
   const merged = {}; // key -> row
   for (const inv of inventory || []){
-    merged[inv.key] = { key: inv.key, packageName: inv.packageName, label: inv.label, blockable: inv.blockable, protectedReason: inv.protectedReason, blocked: false, dailyLimitMinutes: null };
+    merged[inv.key] = { key: inv.key, packageName: inv.packageName, label: inv.label, blockable: inv.blockable, protectedReason: inv.protectedReason, blocked: false, dailyLimitMinutes: null, sessionLimitMinutes: null };
   }
   if (snapshot){
     for (const [pkg, rule] of Object.entries(effectiveApps(snapshot))){
@@ -883,6 +1003,7 @@ function buildAppsList(snapshot, inventory){
         blockable: existing ? existing.blockable : null,
         protectedReason: existing ? existing.protectedReason : null,
         blocked: !!rule.manualBlocked, dailyLimitMinutes: rule.dailyLimitMinutes,
+        sessionLimitMinutes: rule.sessionLimitMinutes ?? null,
       };
     }
   }
@@ -894,40 +1015,99 @@ function buildModesList(snapshot){
   for (const [modeId, m] of Object.entries(snapshot.modes || {})){
     const apps = [];
     for (const [pkg, rule] of Object.entries(m.apps || {})){
-      apps.push({ key: b64urlEncode(pkg), packageName: pkg, label: labelFor(pkg), blocked: !!rule.manualBlocked, dailyLimitMinutes: rule.dailyLimitMinutes });
+      apps.push({ key: b64urlEncode(pkg), packageName: pkg, label: labelFor(pkg), blocked: !!rule.manualBlocked, dailyLimitMinutes: rule.dailyLimitMinutes, sessionLimitMinutes: rule.sessionLimitMinutes ?? null });
     }
     out.push({ modeId, name: m.name, createdAt: m.createdAt, updatedAt: m.updatedAt, appCount: apps.length, apps });
   }
   const activeName = activeId && snapshot.modes[activeId] ? snapshot.modes[activeId].name : null;
   return { modes: out, activeId, activeName };
 }
+function parseCoOwners(raw){
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  return Object.entries(raw).filter(([k, v]) => v === true && k).map(([k]) => k).sort();
+}
+function parseDiagnosticsLogs(raw){
+  if (!raw || typeof raw !== "object" || typeof raw.logs !== "string") return null;
+  return { logs: raw.logs, updatedAt: num(raw.updatedAt) };
+}
+function parseHardening(raw){
+  if (!raw || typeof raw !== "object") return null;
+  let vpnAdapters = [];
+  if (Array.isArray(raw.vpnAdapters)) vpnAdapters = raw.vpnAdapters.map(x => String(x));
+  else if (raw.vpnAdapters && typeof raw.vpnAdapters === "object") vpnAdapters = Object.values(raw.vpnAdapters).map(x => String(x));
+  else if (typeof raw.vpnAdapters === "string" && raw.vpnAdapters.trim()) vpnAdapters = [raw.vpnAdapters.trim()];
+  else if (typeof raw.vpnAdapters === "number" && raw.vpnAdapters > 0) vpnAdapters = [raw.vpnAdapters + " detected"];
+  return {
+    bitlocker: bool(raw.bitlocker),
+    secureBoot: bool(raw.secureBoot),
+    uacEnabled: bool(raw.uacEnabled),
+    standardAccount: bool(raw.standardAccount),
+    vpnAdapters,
+    score: num(raw.score),
+    updatedAt: num(raw.updatedAt),
+  };
+}
+function parseSnapshotDiag(raw){
+  if (!raw || typeof raw !== "object" || typeof raw.imageBase64 !== "string") return null;
+  return { imageBase64: raw.imageBase64, capturedAt: num(raw.capturedAt), expiresAt: num(raw.expiresAt) };
+}
+function parseDnsQueries(raw){
+  if (!raw || typeof raw !== "object") return [];
+  const out = [];
+  for (const [id, v] of Object.entries(raw)){
+    if (!v || typeof v !== "object") continue;
+    out.push({
+      id,
+      domain: str(v.domain) || "",
+      blocked: bool(v.blocked) === true,
+      timestamp: num(v.timestamp) || 0,
+      reason: str(v.reason) || "",
+    });
+  }
+  out.sort((a, b) => b.timestamp - a.timestamp);
+  return out;
+}
 // Composes the exact state DTO the console UI consumes.
 async function composeDeviceState(deviceId){
   const cache = devCache[deviceId] || (devCache[deviceId] = {});
-  const rawControl = await getRaw(deviceId, "control", "devices/" + deviceId + "/control/v2", cache);
+  const [
+    rawControl, rawInventory, rawStateApps, browser,
+    syncApplied, syncDesired, syncRuntime, security,
+    unlocks, tamper, rawCustomSites, ud, activity, history,
+    rawCoOwners, rawDiagLogs,
+    rawDiagHardening, rawDiagSnapshot, rawDiagDnsQueries,
+  ] = await Promise.all([
+    getRaw(deviceId, "control", "devices/" + deviceId + "/control/v2", cache),
+    getRaw(deviceId, "inventory", "devices/" + deviceId + "/apps", cache),
+    getRaw(deviceId, "stateApps", "devices/" + deviceId + "/state/apps", cache),
+    getRaw(deviceId, "browser", "devices/" + deviceId + "/state/browser", cache),
+    getRaw(deviceId, "syncApplied", "devices/" + deviceId + "/sync/applied", cache),
+    getRaw(deviceId, "syncDesired", "devices/" + deviceId + "/sync/desired", cache),
+    getRaw(deviceId, "syncRuntime", "devices/" + deviceId + "/sync/runtime", cache),
+    getRaw(deviceId, "security", "devices/" + deviceId + "/security/runtime", cache),
+    getRaw(deviceId, "unlocks", "devices/" + deviceId + "/unlockRequests", cache),
+    getRaw(deviceId, "tamper", "devices/" + deviceId + "/tamperEvents", cache),
+    getRaw(deviceId, "customSites", "devices/" + deviceId + "/customSites", cache),
+    getRaw(deviceId, "userDevice", "users/" + auth.uid + "/devices/" + deviceId, cache),
+    getRaw(deviceId, "activity", "devices/" + deviceId + "/activity/current", cache).catch(() => null),
+    dbGetQuery("devices/" + deviceId + "/activity/history", 'orderBy="startedAt"&limitToLast=500')
+      .then(raw => parseHistory((raw && raw.trim() !== "null") ? JSON.parse(raw) : null))
+      .catch(() => []),
+    getRaw(deviceId, "coOwners", "devices/" + deviceId + "/coOwners", cache).catch(() => null),
+    getRaw(deviceId, "diagLogs", "devices/" + deviceId + "/diagnostics/logs", cache).catch(() => null),
+    getRaw(deviceId, "diagHardening", "devices/" + deviceId + "/diagnostics/hardening", cache).catch(() => null),
+    getRaw(deviceId, "diagSnapshot", "devices/" + deviceId + "/diagnostics/snapshot", cache).catch(() => null),
+    dbGetQuery("devices/" + deviceId + "/diagnostics/dnsQueries", 'orderBy="timestamp"&limitToLast=50')
+      .then(raw => (raw && raw.trim() !== "null") ? JSON.parse(raw) : null)
+      .catch(() => null),
+  ]);
   const snapshot = parseControl(rawControl ? JSON.stringify(rawControl) : null).status === "valid"
     ? parseControl(JSON.stringify(rawControl)).snapshot : null;
-  const inventory = parseInventory(await getRaw(deviceId, "inventory", "devices/" + deviceId + "/apps", cache));
+  const inventory = parseInventory(rawInventory);
   const labelByPkg = {};
   for (const inv of inventory) labelByPkg[inv.packageName] = inv.label;
-  const usage = parseAppsState(await getRaw(deviceId, "stateApps", "devices/" + deviceId + "/state/apps", cache), labelByPkg);
-  const browser = await getRaw(deviceId, "browser", "devices/" + deviceId + "/state/browser", cache);
-  const syncApplied = await getRaw(deviceId, "syncApplied", "devices/" + deviceId + "/sync/applied", cache);
-  const syncDesired = await getRaw(deviceId, "syncDesired", "devices/" + deviceId + "/sync/desired", cache);
-  const syncRuntime = await getRaw(deviceId, "syncRuntime", "devices/" + deviceId + "/sync/runtime", cache);
-  const security = await getRaw(deviceId, "security", "devices/" + deviceId + "/security/runtime", cache);
-  const unlocks = await getRaw(deviceId, "unlocks", "devices/" + deviceId + "/unlockRequests", cache);
-  const tamper = await getRaw(deviceId, "tamper", "devices/" + deviceId + "/tamperEvents", cache);
-  const customSites = parseCustomSites(await getRaw(deviceId, "customSites", "devices/" + deviceId + "/customSites", cache));
-  const ud = await getRaw(deviceId, "userDevice", "users/" + auth.uid + "/devices/" + deviceId, cache);
-  let activity = null, history = [];
-  try {
-    activity = await getRaw(deviceId, "activity", "devices/" + deviceId + "/activity/current", cache);
-  } catch (e){ /* node may be absent */ }
-  try {
-    const raw = await dbGetQuery("devices/" + deviceId + "/activity/history", 'orderBy="startedAt"&limitToLast=500');
-    history = parseHistory((raw && raw.trim() !== "null") ? JSON.parse(raw) : null);
-  } catch (e){ history = []; }
+  const usage = parseAppsState(rawStateApps, labelByPkg);
+  const customSites = parseCustomSites(rawCustomSites);
   const modes = buildModesList(snapshot || { activeMode: null, modes: {}, apps: {} });
   const safe = snapshot ? snapshot.safeMode : { enabled: false, until: 0, startedAt: null };
   let syncStatus = null, syncAppliedAt = null, syncRevisionId = null;
@@ -970,8 +1150,15 @@ async function composeDeviceState(deviceId){
     safeMode: { enabled: !!safe.enabled, until: safe.until || 0, startedAt: safe.startedAt },
     budgetMinutes: snapshot && snapshot.budget ? snapshot.budget.dailyLimitMinutes : null,
     allowlistEnabled: !!(snapshot && snapshot.allowlist && snapshot.allowlist.enabled),
+    exemptAdminsEnabled: !!(snapshot && snapshot.exemptAdmins && snapshot.exemptAdmins.enabled),
+    disableTaskManagerEnabled: !!(snapshot && snapshot.disableTaskManager && snapshot.disableTaskManager.enabled),
     customDomains: snapshot && snapshot.customDomains ? snapshot.customDomains : [],
-    schedule: snapshot && snapshot.schedule ? { enabled: snapshot.schedule.enabled, startMinute: snapshot.schedule.startMinute, endMinute: snapshot.schedule.endMinute } : null,
+    schedule: snapshot && snapshot.schedule ? { enabled: snapshot.schedule.enabled, startMinute: snapshot.schedule.startMinute, endMinute: snapshot.schedule.endMinute, weeklyWindows: snapshot.schedule.weeklyWindows || null } : null,
+    autoModes: snapshot && snapshot.autoModes ? snapshot.autoModes : [],
+    siteRules: snapshot && snapshot.siteRules ? snapshot.siteRules : {},
+    strictFocus: snapshot && snapshot.strictFocus ? snapshot.strictFocus : { enabled: false, until: 0, challengeRequired: true },
+    guardFlags: snapshot && snapshot.guardFlags ? snapshot.guardFlags : { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 },
+    bonus: snapshot && snapshot.bonus ? snapshot.bonus : { deviceBonusMinutes: 0, appBonusMinutes: null, dayKey: null },
     contentFilter: snapshot && snapshot.contentFilter ? snapshot.contentFilter : null,
     usage,
     browser,
@@ -982,6 +1169,11 @@ async function composeDeviceState(deviceId){
     syncStatus, syncAppliedAt, syncRevisionId,
     pendingUnlocks: parsePendingUnlocks(unlocks, labelByPkg),
     tamperEvents: parseTamperEvents(tamper),
+    coOwners: parseCoOwners(rawCoOwners),
+    diagnosticsLogs: parseDiagnosticsLogs(rawDiagLogs),
+    diagnosticsHardening: parseHardening(rawDiagHardening),
+    diagnosticsSnapshot: parseSnapshotDiag(rawDiagSnapshot),
+    diagnosticsDnsQueries: parseDnsQueries(rawDiagDnsQueries),
   };
 }
 
@@ -1053,13 +1245,7 @@ async function writeControl(deviceId, patch, kind, target, extraPaths){
   kind = kind || "appPolicy";
   for (let attempt = 0; attempt < 3; attempt++){
     const cache = devCache[deviceId] || (devCache[deviceId] = {});
-    let currentRaw = cache.control;
-    // The cache may hold either the raw REST string (fresh read) or a parsed object
-    // (previous write); normalize to string for JSON.parse below.
-    if (currentRaw !== undefined && currentRaw !== null && typeof currentRaw !== "string") currentRaw = JSON.stringify(currentRaw);
-    if (attempt > 0 || currentRaw === undefined){
-      currentRaw = await dbGet("devices/" + deviceId + "/control/v2");
-    }
+    const currentRaw = await dbGet("devices/" + deviceId + "/control/v2");
     let root = {};
     if (currentRaw && currentRaw.trim() !== "null"){
       try { root = JSON.parse(currentRaw); } catch (e){ root = {}; }
@@ -1101,7 +1287,24 @@ async function writeControl(deviceId, patch, kind, target, extraPaths){
       return { ok: false, error: e.message };
     }
     cache.control = (stored && stored.trim() === "null") ? null : (() => { try { return JSON.parse(stored); } catch (e){ return null; } })();
-    if (stored && extractRevisionId(stored) === revisionId) return { ok: true, error: null, revisionId };
+    if (stored && extractRevisionId(stored) === revisionId){
+      if (STATE && STATE.deviceId === deviceId){
+        if (Array.isArray(root.customBlockedDomains)) STATE.customDomains = root.customBlockedDomains.slice();
+        else if (patch && "customBlockedDomains" in patch && patch.customBlockedDomains === null) STATE.customDomains = [];
+        if (extraPaths && "customSites" in extraPaths){
+          STATE.customSites = Array.isArray(extraPaths.customSites) ? extraPaths.customSites.slice() : [];
+        }
+        if (parsed.snapshot){
+          STATE.schedule = parsed.snapshot.schedule ? { enabled: parsed.snapshot.schedule.enabled, startMinute: parsed.snapshot.schedule.startMinute, endMinute: parsed.snapshot.schedule.endMinute, weeklyWindows: parsed.snapshot.schedule.weeklyWindows || null } : null;
+          STATE.autoModes = parsed.snapshot.autoModes || [];
+          STATE.siteRules = parsed.snapshot.siteRules || {};
+          STATE.strictFocus = parsed.snapshot.strictFocus || { enabled: false, until: 0, challengeRequired: true };
+          STATE.guardFlags = parsed.snapshot.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 };
+          STATE.bonus = parsed.snapshot.bonus || { deviceBonusMinutes: 0, appBonusMinutes: null, dayKey: null };
+        }
+      }
+      return { ok: true, error: null, revisionId };
+    }
   }
   return { ok: false, error: "Control write conflicted with another writer. Refresh and try again." };
 }
@@ -1141,13 +1344,52 @@ async function setPin(deviceId, pin){
   return w;
 }
 
+async function addCoOwner(deviceId, uid){
+  const clean = String(uid || "").trim();
+  if (!clean || /[\/.$#\[\]]/.test(clean)) throw new Error("Invalid co-parent UID.");
+  await dbPut("devices/" + deviceId + "/coOwners/" + encodeURIComponent(clean), "true");
+  return clean;
+}
+async function removeCoOwner(deviceId, uid){
+  const clean = String(uid || "").trim();
+  if (!clean) throw new Error("Invalid co-parent UID.");
+  await dbPatch("devices/" + deviceId + "/coOwners", JSON.stringify({ [clean]: null }));
+  return clean;
+}
+function minuteToHHMM(m){
+  const n = Math.max(0, Math.min(1439, Number(m) || 0));
+  const h = String(Math.floor(n / 60)).padStart(2, "0");
+  const mm = String(n % 60).padStart(2, "0");
+  return h + ":" + mm;
+}
+function hhmmToMinute(s){
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || "").trim());
+  if (!m) return null;
+  const h = parseInt(m[1], 10), min = parseInt(m[2], 10);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
 // ------------------------------------------------------------------ expose for tests / debugging
 window.GP = {
   auth, dbGet, dbPut, dbPatch, dbGetQuery, parseControl, effectiveApps, composeDeviceState,
   writeControl, legacyMirrors, sendCommand, respondUnlock, setPin, devCache, serverNow,
   deriveSyncStatus, freshness, weekStartMs, normalizeDomainUi, parseHistory, parseCustomSites,
   parsePairPayload, buildModesList, buildAppsList, appRuleFor,
-  __test: { FB },
+  parseCoOwners, parseDiagnosticsLogs, parseHardening, parseSnapshotDiag, parseDnsQueries,
+  addCoOwner, removeCoOwner, minuteToHHMM, hhmmToMinute, b64urlEncode, b64urlDecode,
+  __test: {
+    FB, dbRequestRaw, fmtAge, fmtDurationAgo: (...a) => fmtDurationAgo(...a),
+    clearBudget: (...a) => clearBudget(...a), saveSchedule: (...a) => saveSchedule(...a), clearSchedule: (...a) => clearSchedule(...a),
+    toggleContentFilter: (...a) => toggleContentFilter(...a), toggleExemptAdmins: (...a) => toggleExemptAdmins(...a), toggleDisableTaskManager: (...a) => toggleDisableTaskManager(...a),
+    grantBonus: (...a) => grantBonus(...a), addWeeklyWindow: (...a) => addWeeklyWindow(...a), removeWeeklyWindow: (...a) => removeWeeklyWindow(...a),
+    addAutoMode: (...a) => addAutoMode(...a), removeAutoMode: (...a) => removeAutoMode(...a),
+    saveSiteRule: (...a) => saveSiteRule(...a), removeSiteRule: (...a) => removeSiteRule(...a),
+    toggleGuardFlag: (...a) => toggleGuardFlag(...a), savePomodoro: (...a) => savePomodoro(...a),
+    startStrictFocus: (...a) => startStrictFocus(...a), stopStrictFocus: (...a) => stopStrictFocus(...a),
+    captureSnapshot: (...a) => captureSnapshot(...a), clearSnapshot: (...a) => clearSnapshot(...a),
+    setScope: s => { SCOPE = s; }, setState: s => { STATE = s; },
+  },
 };
 
 // =====================================================================
@@ -1277,8 +1519,14 @@ function openModal(opts){
   return new Promise(resolve => {
     modalResolve = resolve;
     $("mTitle").textContent = opts.title || "";
-    $("mBody").textContent = opts.body || "";
-    $("mBody").classList.toggle("hidden", !opts.body);
+    if (opts.htmlBody){
+      $("mBody").innerHTML = opts.htmlBody;
+      $("mBody").classList.remove("hidden");
+    } else {
+      $("mBody").textContent = opts.body || "";
+      $("mBody").classList.toggle("hidden", !opts.body);
+    }
+    $("mCancel").classList.toggle("hidden", !!opts.hideCancel);
     $("mErr").textContent = "";
     $("mInputWrap").classList.toggle("hidden", !opts.input);
     if (opts.input){
@@ -1453,7 +1701,7 @@ const writeTest = withBusy("writeTest", async () => {
   }
   reportError("write-test", new Error("Write landed but the laptop did NOT confirm within 32s — the laptop did not apply it (stalled agent or old version)."));
 });
-function fmtAge(ms){
+function fmtDurationAgo(ms){
   const s = Math.floor(ms / 1000);
   if (s < 8) return "just now";
   if (s < 90) return s + "s ago";
@@ -1468,7 +1716,7 @@ function updateFreshHeader(){
   const base = "Controlling: " + (STATE.label || SCOPE.deviceId) + (STATE.online ? " · online" : " · offline");
   if (!lastStateRefresh){ setHeader(base); return; }
   const age = Date.now() - lastStateRefresh;
-  setHeader(base + " · updated " + fmtAge(age) + (age > 120000 ? " ⚠" : ""));
+  setHeader(base + " · updated " + fmtDurationAgo(age) + (age > 120000 ? " ⚠" : ""));
 }
 setInterval(updateFreshHeader, 5000);
 // Tick the freshness/session labels with real time — a frozen "just now" would
@@ -1479,8 +1727,10 @@ setInterval(() => {
   STATE.serverNow = serverNow();
   render();
 }, 15000);
+let refreshingState = false;
 async function refreshState(silent){
-  if (!SCOPE) return;
+  if (!SCOPE || refreshingState) return;
+  refreshingState = true;
   try {
     // Fresh read every poll: clear the cache so compose re-fetches from Firebase
     // (otherwise the cached values would go stale forever).
@@ -1497,6 +1747,8 @@ async function refreshState(silent){
     pollFailures++;
     if (pollFailures === 3) reportError("live updates", new Error("repeated refresh failures — data shown may be stale"));
     if (!silent) reportError("refresh", e);
+  } finally {
+    refreshingState = false;
   }
 }
 
@@ -1753,24 +2005,225 @@ const saveBudget = withBusy("saveBudget", async () => {
   const lim = v === "" ? null : Math.max(1, Math.min(1440, parseInt(v, 10)));
   await savePatch({ budget: lim == null ? null : { dailyLimitMinutes: lim } }, "budget", "budget");
 });
+const clearBudget = withBusy("clearBudget", async () => {
+  await savePatch({ budget: null }, "budget", "budget");
+});
+const saveSchedule = withBusy("saveSchedule", async () => {
+  const enabled = !!($("schedEnabled") && $("schedEnabled").checked);
+  const startStr = $("schedStart") ? $("schedStart").value : "";
+  const endStr = $("schedEnd") ? $("schedEnd").value : "";
+  const startMinute = hhmmToMinute(startStr);
+  const endMinute = hhmmToMinute(endStr);
+  if (startMinute == null || endMinute == null){ toast("Enter valid start and end times (HH:MM)."); return; }
+  const nextSched = { enabled, startMinute, endMinute };
+  if (STATE && STATE.schedule && STATE.schedule.weeklyWindows) nextSched.weeklyWindows = STATE.schedule.weeklyWindows;
+  await savePatch({ schedule: nextSched }, "schedule", "schedule");
+});
+const clearSchedule = withBusy("clearSchedule", async () => {
+  await savePatch({ schedule: null }, "schedule", "schedule");
+});
+const toggleContentFilter = withBusy("toggleContentFilter", async (cat, on) => {
+  const cur = (STATE && STATE.contentFilter) || {};
+  const next = {
+    social: !!cur.social, gambling: !!cur.gambling,
+    adult: !!cur.adult, gaming: !!cur.gaming,
+  };
+  if (cat in next) next[cat] = !!on;
+  await savePatch({ contentFilter: next }, "contentFilter", "contentFilter");
+});
+const fetchLogs = withBusy("fetchLogs", async () => {
+  await devicePost("command", { type: POLICY.COMMAND_FETCH_LOGS }, "Fetch logs");
+});
+function localDayKey(){
+  const d = new Date(serverNow());
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+const grantBonus = withBusy("grantBonus", async (minutes, appKey) => {
+  const mins = Math.max(1, Math.min(1440, parseInt(minutes, 10) || 0));
+  if (!mins) return;
+  const today = localDayKey();
+  const cur = (STATE && STATE.bonus && STATE.bonus.dayKey === today)
+    ? STATE.bonus
+    : { deviceBonusMinutes: 0, appBonusMinutes: null, dayKey: today };
+  const encodedApps = {};
+  if (cur.appBonusMinutes && typeof cur.appBonusMinutes === "object"){
+    for (const [pkg, val] of Object.entries(cur.appBonusMinutes)){
+      encodedApps[b64urlEncode(pkg)] = val;
+    }
+  }
+  let nextBonus;
+  let target = "budget";
+  if (appKey){
+    const pkg = pkgOf(appKey);
+    target = pkg;
+    const enc = b64urlEncode(pkg);
+    encodedApps[enc] = Math.min(1440, (encodedApps[enc] || 0) + mins);
+    nextBonus = { deviceBonusMinutes: cur.deviceBonusMinutes || 0, appBonusMinutes: encodedApps, dayKey: today };
+  } else {
+    nextBonus = { deviceBonusMinutes: Math.min(1440, (cur.deviceBonusMinutes || 0) + mins), dayKey: today };
+    if (Object.keys(encodedApps).length) nextBonus.appBonusMinutes = encodedApps;
+  }
+  await savePatch({ bonus: nextBonus }, "bonus", target);
+});
+const addWeeklyWindow = withBusy("addWeeklyWindow", async (dayArg, startArg, endArg) => {
+  const day = String(dayArg || ($("wwDay") && $("wwDay").value) || "mon").trim().toLowerCase();
+  const startStr = startArg !== undefined ? startArg : ($("wwStart") ? $("wwStart").value : "");
+  const endStr = endArg !== undefined ? endArg : ($("wwEnd") ? $("wwEnd").value : "");
+  const startMinute = hhmmToMinute(startStr);
+  const endMinute = hhmmToMinute(endStr);
+  if (startMinute == null || endMinute == null){ toast("Enter valid start and end times (HH:MM)."); return; }
+  const cur = (STATE && STATE.schedule) || { enabled: true, startMinute: 420, endMinute: 1260, weeklyWindows: null };
+  const ww = clone(cur.weeklyWindows || {});
+  ww[day] = (ww[day] || []).concat([{ startMinute, endMinute }]);
+  await savePatch({ schedule: { enabled: !!cur.enabled, startMinute: cur.startMinute, endMinute: cur.endMinute, weeklyWindows: ww } }, "schedule", "schedule");
+});
+const removeWeeklyWindow = withBusy("removeWeeklyWindow", async (day, idx) => {
+  const cur = (STATE && STATE.schedule);
+  if (!cur || !cur.weeklyWindows || !cur.weeklyWindows[day]) return;
+  const ww = clone(cur.weeklyWindows);
+  ww[day] = ww[day].filter((_, i) => i !== idx);
+  if (!ww[day].length) delete ww[day];
+  const nextSched = { enabled: !!cur.enabled, startMinute: cur.startMinute, endMinute: cur.endMinute };
+  if (Object.keys(ww).length) nextSched.weeklyWindows = ww;
+  else nextSched.weeklyWindows = null;
+  await savePatch({ schedule: nextSched }, "schedule", "schedule");
+});
+const addAutoMode = withBusy("addAutoMode", async (ruleArg) => {
+  let rule = ruleArg;
+  if (!rule){
+    const modeId = ($("amMode") && $("amMode").value || "").trim();
+    const days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].filter(d => $("amDay_" + d) && $("amDay_" + d).checked);
+    const startMinute = hhmmToMinute($("amStart") ? $("amStart").value : "");
+    const endMinute = hhmmToMinute($("amEnd") ? $("amEnd").value : "");
+    if (!modeId){ toast("Select a mode."); return; }
+    if (!days.length){ toast("Select at least one day."); return; }
+    if (startMinute == null || endMinute == null){ toast("Enter valid start and end times (HH:MM)."); return; }
+    rule = { modeId, days, startMinute, endMinute };
+  }
+  const next = (STATE && Array.isArray(STATE.autoModes) ? STATE.autoModes.slice() : []).concat([rule]);
+  await savePatch({ autoModes: next }, "autoModes", "autoModes");
+});
+const removeAutoMode = withBusy("removeAutoMode", async (idx) => {
+  const cur = (STATE && Array.isArray(STATE.autoModes)) ? STATE.autoModes : [];
+  const next = cur.filter((_, i) => i !== idx);
+  await savePatch({ autoModes: next.length ? next : null }, "autoModes", "autoModes");
+});
+const saveSiteRule = withBusy("saveSiteRule", async (ruleArg) => {
+  let domain, blocked, dailyLimitMinutes, startMinute, endMinute;
+  if (ruleArg){
+    domain = normalizeDomainUi(ruleArg.domain);
+    blocked = !!ruleArg.blocked;
+    dailyLimitMinutes = ruleArg.dailyLimitMinutes != null ? num(ruleArg.dailyLimitMinutes) : null;
+    startMinute = ruleArg.startMinute != null ? num(ruleArg.startMinute) : null;
+    endMinute = ruleArg.endMinute != null ? num(ruleArg.endMinute) : null;
+  } else {
+    domain = normalizeDomainUi($("srDomain") ? $("srDomain").value : "");
+    blocked = !!($("srBlocked") && $("srBlocked").checked);
+    const limRaw = ($("srLimit") && $("srLimit").value || "").trim();
+    dailyLimitMinutes = limRaw ? Math.max(1, Math.min(1440, parseInt(limRaw, 10))) : null;
+    const stRaw = ($("srStart") && $("srStart").value || "").trim();
+    const enRaw = ($("srEnd") && $("srEnd").value || "").trim();
+    startMinute = stRaw ? hhmmToMinute(stRaw) : null;
+    endMinute = enRaw ? hhmmToMinute(enRaw) : null;
+  }
+  if (!domain){ toast("Enter a valid domain (e.g. youtube.com)."); return; }
+  const payload = { domain, blocked };
+  if (dailyLimitMinutes != null && !Number.isNaN(dailyLimitMinutes)) payload.dailyLimitMinutes = dailyLimitMinutes;
+  if (startMinute != null && endMinute != null){ payload.startMinute = startMinute; payload.endMinute = endMinute; }
+  const enc = b64urlEncode(domain);
+  await savePatch({ siteRules: { [enc]: payload } }, "siteRules", domain);
+});
+const removeSiteRule = withBusy("removeSiteRule", async (domain) => {
+  const enc = b64urlEncode(domain);
+  await savePatch({ siteRules: { [enc]: null } }, "siteRules", domain);
+});
+const toggleGuardFlag = withBusy("toggleGuardFlag", async (flag, on) => {
+  const cur = (STATE && STATE.guardFlags) || {};
+  const next = {
+    safeSearch: !!cur.safeSearch,
+    blockPortableApps: !!cur.blockPortableApps,
+    blockUsbExecution: !!cur.blockUsbExecution,
+    dnsProxy: !!cur.dnsProxy,
+    pomodoroMinutes: num(cur.pomodoroMinutes) || 0,
+  };
+  if (flag in next && flag !== "pomodoroMinutes") next[flag] = !!on;
+  await savePatch({ guardFlags: next }, "guardFlags", "guardFlags");
+});
+const savePomodoro = withBusy("savePomodoro", async (minsArg) => {
+  const raw = minsArg !== undefined ? minsArg : ($("gfPomodoro") ? $("gfPomodoro").value : "0");
+  const mins = Math.max(0, Math.min(240, parseInt(raw, 10) || 0));
+  const cur = (STATE && STATE.guardFlags) || {};
+  const next = {
+    safeSearch: !!cur.safeSearch,
+    blockPortableApps: !!cur.blockPortableApps,
+    blockUsbExecution: !!cur.blockUsbExecution,
+    dnsProxy: !!cur.dnsProxy,
+    pomodoroMinutes: mins,
+  };
+  await savePatch({ guardFlags: next }, "guardFlags", "guardFlags");
+});
+const startStrictFocus = withBusy("startStrictFocus", async (minutes) => {
+  const mins = Math.max(1, Math.min(1440, parseInt(minutes, 10) || 45));
+  await savePatch({ strictFocus: { enabled: true, until: serverNow() + mins * 60000, challengeRequired: true } }, "strictFocus", "strictFocus");
+});
+const stopStrictFocus = withBusy("stopStrictFocus", async () => {
+  await savePatch({ strictFocus: { enabled: false, until: 0, challengeRequired: true } }, "strictFocus", "strictFocus");
+});
+const captureSnapshot = withBusy("captureSnapshot", async () => {
+  await devicePost("command", { type: POLICY.COMMAND_CAPTURE_SNAPSHOT }, "Capture screen");
+});
+const clearSnapshot = withBusy("clearSnapshot", async () => {
+  await dbDelete("devices/" + SCOPE.deviceId + "/diagnostics/snapshot");
+  if (STATE) STATE.diagnosticsSnapshot = null;
+  toast("Snapshot cleared");
+  maybeRender();
+});
+const addCoOwnerUI = withBusy("addCoOwner", async () => {
+  const uid = ($("coOwnerUid") && $("coOwnerUid").value || "").trim();
+  if (!uid){ toast("Enter a co-parent UID."); return; }
+  try {
+    await addCoOwner(SCOPE.deviceId, uid);
+    if ($("coOwnerUid")) $("coOwnerUid").value = "";
+    toast("Co-parent added.");
+    await refreshState(true);
+  } catch (e){ reportError("add co-parent", e); }
+});
+const removeCoOwnerUI = withBusy("removeCoOwner", async (uid) => {
+  const yes = await askConfirm("Remove co-parent?", "UID " + uid + " will no longer have access to this device.", "Remove", true);
+  if (!yes) return;
+  try {
+    await removeCoOwner(SCOPE.deviceId, uid);
+    toast("Co-parent removed.");
+    await refreshState(true);
+  } catch (e){ reportError("remove co-parent", e); }
+});
+function showTabsModal(){
+  const brw = STATE && STATE.browser;
+  const tabs = brw && Array.isArray(brw.tabs) ? brw.tabs : [];
+  if (!tabs.length){ toast("No open tabs reported."); return; }
+  let body = '<div style="max-height:55vh;overflow:auto">';
+  tabs.forEach(t => {
+    if (!t || typeof t !== "object") return;
+    body += '<div class="tab" style="padding:6px 0;border-bottom:1px solid var(--line)">'
+      + '<div style="font-weight:500">' + escapeHtml(t.title || "(untitled)")
+      + (t.title === brw.activeTab ? ' <span class="chip">active</span>' : '') + '</div>'
+      + (t.url ? '<div class="mono muted small" style="word-break:break-all">' + escapeHtml(t.url) + '</div>' : '')
+      + '</div>';
+  });
+  body += '</div>';
+  openModal({ title: "Open browser tabs (" + tabs.length + ")", htmlBody: body, okLabel: "Close", hideCancel: true });
+}
 const toggleAllowlist = withBusy("toggleAllowlist", async () => {
   const on = !STATE.allowlistEnabled;
   const yes = await askConfirm((on ? "Enable" : "Disable") + " allowlist mode?", on ? "Every app without an explicit rule will be BLOCKED until you allow it." : "Apps without rules return to their normal (unblocked) state.", on ? "Enable" : "Disable", on);
   if (!yes) return;
   await savePatch({ allowlist: { enabled: on } }, "allowlist", "allowlist");
 });
-const saveSchedule = withBusy("saveSchedule", async () => {
-  const enabled = $("schEnabled").checked;
-  if (!enabled){ await savePatch({ schedule: null }); return; }
-  const start = Math.max(0, Math.min(1439, parseInt($("schStart").value || "0", 10) || 0));
-  const end = Math.max(0, Math.min(1439, parseInt($("schEnd").value || "0", 10) || 0));
-  await savePatch({ schedule: { enabled: true, startMinute: start, endMinute: end } });
+const toggleExemptAdmins = withBusy("toggleExemptAdmins", async (enabled) => {
+  await savePatch({ exemptAdmins: { enabled: !!enabled } }, "exemptAdmins", "exemptAdmins");
 });
-const disableSchedule = withBusy("disableSchedule", async () => { await savePatch({ schedule: null }); });
-const toggleContentFilter = withBusy("toggleContentFilter", async (cat) => {
-  const cf = Object.assign({ social: false, gambling: false, adult: false, gaming: false }, STATE.contentFilter || {});
-  cf[cat] = !cf[cat];
-  await savePatch({ contentFilter: cf });
+const toggleDisableTaskManager = withBusy("toggleDisableTaskManager", async (enabled) => {
+  await savePatch({ disableTaskManager: { enabled: !!enabled } }, "disableTaskManager", "disableTaskManager");
 });
 const savePin = withBusy("savePin", async () => {
   const pin = ($("devPin").value || "").trim();
@@ -1992,7 +2445,28 @@ const pairLaptop = withBusy("pairLaptop", async () => {
     status: "pending",
   }));
   try { localStorage.setItem("gp.pair", JSON.stringify({ deviceId, requestId, at: Date.now() })); } catch (e){ /* ignore */ }
+  const statusEl = $("pairStatus");
+  if (statusEl) statusEl.textContent = "Status: pending — waiting for laptop…";
   toast("Pairing request sent - confirm on the laptop or wait for it to accept");
+  let finalStatus = "pending";
+  for (let i = 0; i < 30; i++){
+    await sleep(2000);
+    try {
+      const raw = await dbGet("devices/" + deviceId + "/pairRequests/" + requestId);
+      const req = (raw && raw.trim() !== "null") ? JSON.parse(raw) : null;
+      const st = req && req.status ? String(req.status).toLowerCase() : "pending";
+      if (st === "accepted" || st === "rejected" || st === "expired"){
+        finalStatus = st;
+        if (statusEl) statusEl.textContent = "Status: " + st + (st === "accepted" ? " — paired!" : "");
+        toast(st === "accepted" ? "Laptop paired!" : "Pairing " + st);
+        break;
+      }
+      if (statusEl) statusEl.textContent = "Status: pending — waiting for laptop…";
+    } catch (e){ /* keep polling on transient error */ }
+  }
+  if (finalStatus === "pending" && statusEl){
+    statusEl.textContent = "Status: pending (timed out — check laptop)";
+  }
   await loadDevices();
   renderDeviceList();
 });
@@ -2002,16 +2476,14 @@ function toggleModeEditor(modeId){
   window.__modeOpen = window.__modeOpen === modeId ? "" : modeId;
   render();
 }
-function setModeApp(modeId, key, blocked, limitOrNull){
-  const rule = appRuleFor(key, pkgOf(key), blocked, undefined);
-  if (limitOrNull === null) rule.dailyLimitMinutes = null; // JSON null deletes the field
-  else if (limitOrNull != null) rule.dailyLimitMinutes = limitOrNull;
+function setModeApp(modeId, key, blocked, limitOrNull, sessionLimitOrNull){
+  const rule = appRuleFor(key, pkgOf(key), blocked, limitOrNull, sessionLimitOrNull);
   savePatch({ modes: { [modeId]: { modeId, apps: { [key]: rule } } } }, "modePolicy", modeId + ":" + pkgOf(key));
 }
 function toggleModeBlock(modeId, key){
   const m = (STATE.modes || []).find(x => x.modeId === modeId);
   const row = m && (m.apps || []).find(x => x.key === key);
-  setModeApp(modeId, key, row ? !row.blocked : true, undefined);
+  setModeApp(modeId, key, row ? !row.blocked : true, undefined, undefined);
 }
 const saveModeLimit = withBusy("saveModeLimit", async (modeId, key) => {
   const el = $("mlim_" + key); if (!el) return;
@@ -2022,17 +2494,33 @@ const saveModeLimit = withBusy("saveModeLimit", async (modeId, key) => {
   if (v === ""){ toast("Enter a number of minutes (1-1440), or use Clear."); return; }
   const n = parseInt(v, 10);
   if (Number.isNaN(n)){ toast("Enter a number of minutes (1-1440)."); return; }
-  setModeApp(modeId, key, blocked, Math.max(1, Math.min(1440, n)));
+  setModeApp(modeId, key, blocked, Math.max(1, Math.min(1440, n)), undefined);
 });
 const clearModeLimit = withBusy("clearModeLimit", async (modeId, key) => {
   const m = (STATE.modes || []).find(x => x.modeId === modeId);
   const row = m && (m.apps || []).find(x => x.key === key);
-  setModeApp(modeId, key, row ? !!row.blocked : false, null);
+  setModeApp(modeId, key, row ? !!row.blocked : false, null, undefined);
+});
+const saveModeSessionLimit = withBusy("saveModeSessionLimit", async (modeId, key) => {
+  const el = $("mslim_" + key); if (!el) return;
+  const m = (STATE.modes || []).find(x => x.modeId === modeId);
+  const row = m && (m.apps || []).find(x => x.key === key);
+  const blocked = row ? !!row.blocked : false;
+  const v = el.value.trim();
+  if (v === ""){ toast("Enter a number of minutes (1-1440), or use Clear."); return; }
+  const n = parseInt(v, 10);
+  if (Number.isNaN(n)){ toast("Enter a number of minutes (1-1440)."); return; }
+  setModeApp(modeId, key, blocked, undefined, Math.max(1, Math.min(1440, n)));
+});
+const clearModeSessionLimit = withBusy("clearModeSessionLimit", async (modeId, key) => {
+  const m = (STATE.modes || []).find(x => x.modeId === modeId);
+  const row = m && (m.apps || []).find(x => x.key === key);
+  setModeApp(modeId, key, row ? !!row.blocked : false, undefined, null);
 });
 const addModeApp = withBusy("addModeApp", async (modeId) => {
   const sel = $("madd_" + modeId);
   if (!sel || !sel.value) return;
-  setModeApp(modeId, sel.value, false, undefined);
+  setModeApp(modeId, sel.value, false, undefined, undefined);
 });
 const removeModeApp = withBusy("removeModeApp", async (modeId, key) => { savePatch({ modes: { [modeId]: { modeId, apps: { [key]: null } } } }, "modePolicy", modeId + ":" + pkgOf(key)); });
 function appFilter(){
@@ -2046,8 +2534,8 @@ function appFilter(){
 function renderModeEditor(m, appsInMode, dis){
   const usageMap = {};
   (STATE.usage || []).forEach(u => { usageMap[u.key] = u; });
-  let html = '<div class="modebody"><div class="table-wrap"><table><thead><tr><th>App</th><th>Mode status</th><th>Mode limit (min)</th><th>Used today</th><th></th></tr></thead><tbody>';
-  if (!appsInMode.length) html += '<tr><td colspan="5" class="muted">No app rules in this mode — unlisted apps are allowed while it is active.</td></tr>';
+  let html = '<div class="modebody"><div class="table-wrap"><table><thead><tr><th>App</th><th>Mode status</th><th>Mode limit (min)</th><th>Session limit (min)</th><th>Used today</th><th></th></tr></thead><tbody>';
+  if (!appsInMode.length) html += '<tr><td colspan="6" class="muted">No app rules in this mode — unlisted apps are allowed while it is active.</td></tr>';
   appsInMode.forEach(a => {
     const u = usageMap[a.key];
     const used = u ? fmtMs(u.ms || u.minutes * 60000) : "0s";
@@ -2058,6 +2546,9 @@ function renderModeEditor(m, appsInMode, dis){
       + '<td><span class="cell-row"><input id="mlim_' + a.key + '" type="number" min="1" max="1440" value="' + (a.dailyLimitMinutes || "") + '" style="width:80px" aria-label="Mode daily limit" /> '
       + '<button class="mini"' + dis + ' onclick="saveModeLimit(\'' + escapeAttr(m.modeId) + '\',\'' + a.key + '\')">Set</button>'
       + (a.dailyLimitMinutes ? ' <button class="mini ghost"' + dis + ' onclick="clearModeLimit(\'' + escapeAttr(m.modeId) + '\',\'' + a.key + '\')">Clear</button>' : '') + '</span></td>'
+      + '<td><span class="cell-row"><input id="mslim_' + a.key + '" type="number" min="1" max="1440" value="' + (a.sessionLimitMinutes || "") + '" style="width:80px" aria-label="Mode session limit" /> '
+      + '<button class="mini"' + dis + ' onclick="saveModeSessionLimit(\'' + escapeAttr(m.modeId) + '\',\'' + a.key + '\')">Set</button>'
+      + (a.sessionLimitMinutes ? ' <button class="mini ghost"' + dis + ' onclick="clearModeSessionLimit(\'' + escapeAttr(m.modeId) + '\',\'' + a.key + '\')">Clear</button>' : '') + '</span></td>'
       + '<td><span class="chip' + (over ? " bad" : "") + '">' + escapeHtml(used) + '</span> <span class="muted small">(app total)</span></td>'
       + '<td class="right"><div class="row">'
       + '<label class="switch"><input type="checkbox" ' + (a.blocked ? "" : "checked") + dis + ' onchange="toggleModeBlock(\'' + escapeAttr(m.modeId) + '\',\'' + a.key + '\')" aria-label="Allow app in mode" />'
@@ -2079,6 +2570,7 @@ function renderModeEditor(m, appsInMode, dis){
 function render(){
   if (!STATE || !SCOPE) return;
   const app = $("app");
+  const prevSearch = ($("appSearch") && $("appSearch").value) || "";
   const s = STATE;
   const usageMap = {};
   (s.usage || []).forEach(u => { usageMap[u.key] = u; });
@@ -2161,6 +2653,40 @@ function render(){
   }
   html += '<div class="card"><div class="card-head">' + icon("check", 18) + '<h2>Protection health</h2></div><div class="card-body" style="padding:8px 20px">' + healthRows + '</div></div>';
 
+  // --- Laptop Hardening Scorecard (diagnostics/hardening)
+  const hard = s.diagnosticsHardening;
+  const hardPill = (v) => v === true ? '<span class="pill on"><span class="dot"></span>Enabled</span>'
+    : (v === false ? '<span class="pill warn"><span class="dot"></span>Off</span>' : '—');
+  html += '<div class="card"><div class="card-head">' + icon("check", 18) + '<h2>Hardening scorecard</h2>'
+    + (hard && hard.score != null ? '<span class="spacer"></span><span class="pill ' + (hard.score >= 80 ? "on" : (hard.score >= 50 ? "warn" : "bad")) + '">' + hard.score + ' / 100</span>' : '')
+    + '</div><div class="card-body" style="padding:8px 20px">';
+  if (!hard){
+    html += '<p class="muted small" style="margin:6px 0">Waiting for laptop hardening report.</p>';
+  } else {
+    const vpns = Array.isArray(hard.vpnAdapters) ? hard.vpnAdapters : [];
+    html += '<div class="status-row"><span class="label">BitLocker</span><span class="value">' + hardPill(hard.bitlocker) + '</span></div>'
+      + '<div class="status-row"><span class="label">Secure Boot</span><span class="value">' + hardPill(hard.secureBoot) + '</span></div>'
+      + '<div class="status-row"><span class="label">UAC</span><span class="value">' + hardPill(hard.uacEnabled) + '</span></div>'
+      + '<div class="status-row"><span class="label">Standard Account</span><span class="value">' + hardPill(hard.standardAccount) + '</span></div>'
+      + '<div class="status-row"><span class="label">VPN Adapters</span><span class="value">' + (vpns.length ? '<span class="pill warn">' + escapeHtml(vpns.join(", ")) + '</span>' : '<span class="pill on">None</span>') + '</span></div>'
+      + (hard.updatedAt ? '<div class="status-row"><span class="label">Updated</span><span class="value">' + escapeHtml(fmtAge(hard.updatedAt)) + '</span></div>' : '');
+  }
+  html += '</div></div>';
+
+  // --- Opt-In Screen Snapshot (diagnostics/snapshot + captureSnapshot command)
+  const snapDiag = s.diagnosticsSnapshot;
+  html += '<div class="card"><div class="card-head">' + icon("devices", 18) + '<h2>Screen snapshot</h2><span class="spacer"></span>'
+    + '<button class="mini"' + dis + ' onclick="captureSnapshot()">Capture Screen</button></div>'
+    + '<div class="card-body">';
+  if (snapDiag && snapDiag.imageBase64){
+    html += '<img src="data:image/jpeg;base64,' + escapeAttr(snapDiag.imageBase64) + '" alt="Laptop screen snapshot" style="width:100%;border-radius:8px" />'
+      + '<div class="row" style="margin-top:8px"><span class="muted small">' + (snapDiag.capturedAt ? 'Captured ' + escapeHtml(fmtAge(snapDiag.capturedAt)) : '') + '</span>'
+      + '<span class="spacer"></span><button class="mini ghost danger"' + dis + ' onclick="clearSnapshot()">Clear</button></div>';
+  } else {
+    html += '<p class="muted small" style="margin:0">Opt-in snapshot on demand. Click Capture Screen to request one.</p>';
+  }
+  html += '</div></div>';
+
   // Browser now (devices/{id}/state/browser) — hidden entirely when the agent hasn't reported one.
   const brw = (s.browser && typeof s.browser === "object") ? s.browser : null;
   if (brw){
@@ -2173,6 +2699,7 @@ function render(){
       .slice(0, 8);
     html += '<div class="card"><div class="card-head">' + icon("globe", 18) + '<h2>Browser now</h2><span class="count">' + tabN + '</span>'
       + (stale ? '<span class="pill warn"><span class="dot"></span>stale</span>' : '<span class="pill on"><span class="dot"></span>live</span>')
+      + (tabs.length ? '<span class="spacer"></span><button class="mini" onclick="showTabsModal()">View all tabs</button>' : '')
       + '</div><div class="card-body' + (stale ? " muted" : "") + '" style="padding:8px 20px">';
     html += '<div class="status-row"><span class="label">Browser</span><span class="value">' + escapeHtml(brw.label || brw.browser || "—") + '</span></div>'
       + '<div class="status-row"><span class="label">On</span><span class="value">' + escapeHtml(brw.activeTab || "—") + '</span></div>'
@@ -2209,7 +2736,9 @@ function render(){
         + '<div class="req-top"><span class="app-tile">' + escapeHtml(initial) + '</span>'
         + '<div><div class="req-title">' + escapeHtml(r.label || r.packageName || r.requestId) + '</div>'
         + '<div class="muted small">' + escapeHtml(r.reason || "") + ' · requested ' + escapeHtml(fmtAge(r.createdAt))
-        + (r.expiresAt ? ' · expires in ' + escapeHtml(fmtMs(Math.max(0, r.expiresAt - serverNow()))) : '') + '</div></div></div>'
+        + (r.expiresAt ? ' · expires in ' + escapeHtml(fmtMs(Math.max(0, r.expiresAt - serverNow()))) : '') + '</div>'
+        + (r.note ? '<div class="small" style="margin-top:4px;font-style:italic">Note: ' + escapeHtml(r.note) + '</div>' : '')
+        + '</div></div>'
         + '<div class="req-actions">'
         + '<button class="mini"' + dis + ' onclick="respondUnlockUI(\'' + escapeAttr(r.requestId) + '\',\'approveOneVisit\')">One visit</button>'
         + '<button class="mini"' + dis + ' onclick="respondUnlockUI(\'' + escapeAttr(r.requestId) + '\',\'approve15\')">15 min</button>'
@@ -2279,6 +2808,8 @@ function render(){
       + '<label class="switch" title="' + (isProtected ? escapeAttr(a.protectedReason || "Protected") : (a.blocked ? "Allow this app" : "Lock this app")) + '">'
       + '<input type="checkbox" ' + (a.blocked ? "" : "checked") + dis + (isProtected ? " disabled" : "") + ' onchange="toggleBlock(\'' + a.key + '\')" aria-label="Allow app" />'
       + '<span class="track"><span class="knob"></span></span></label>'
+      + '<button class="mini ghost"' + dis + ' onclick="grantBonus(15,\'' + a.key + '\')" title="Grant +15m bonus">+15m</button>'
+      + '<button class="mini ghost"' + dis + ' onclick="grantBonus(30,\'' + a.key + '\')" title="Grant +30m bonus">+30m</button>'
       + '<button class="mini ghost"' + dis + ' onclick="resetToday(\'' + a.key + '\')">Reset</button>'
       + '</div></td>'
       + '</tr>';
@@ -2345,23 +2876,189 @@ function render(){
   }
   html += '</div>';
 
+  const devBonus = (s.bonus && s.bonus.dayKey === localDayKey()) ? (s.bonus.deviceBonusMinutes || 0) : 0;
   html += '<div class="rule-sec"><h3 class="sec-title">' + icon("clock", 15) + 'Daily limit (this device)</h3>'
     + '<div class="row"><input id="budget" type="number" min="1" max="1440" value="' + (s.budgetMinutes || "") + '" style="width:100px" aria-label="Device daily limit minutes" />'
     + '<button' + dis + ' onclick="saveBudget()">Save</button>'
     + '<button class="ghost"' + dis + ' onclick="clearBudget()">Clear</button>'
+    + '<button class="mini ghost"' + dis + ' onclick="grantBonus(15)">+15m</button>'
+    + '<button class="mini ghost"' + dis + ' onclick="grantBonus(30)">+30m</button>'
     + (s.budgetMinutes ? ' <span class="muted small">current: ' + s.budgetMinutes + ' min/day</span>' : '')
+    + (devBonus ? ' <span class="chip">+' + devBonus + 'm bonus today</span>' : '')
     + '</div></div>';
 
   html += '<div class="rule-sec"><h3 class="sec-title">' + icon("check", 15) + 'Allowlist mode</h3>'
-    + '<label class="switch"><input type="checkbox" ' + (s.allowlistEnabled ? "checked" : "") + ' onchange="toggleAllowlist()" aria-label="Allowlist mode" />'
+    + '<label class="switch"><input type="checkbox" ' + (s.allowlistEnabled ? "checked" : "") + dis + ' onchange="toggleAllowlist()" aria-label="Allowlist mode" />'
     + '<span class="track"><span class="knob"></span></span>'
     + '<span class="small">' + (s.allowlistEnabled ? '<b class="err">On</b> — only apps with an explicit rule are permitted' : 'Off — only allowed apps are permitted when on') + '</span></label>'
+    + '</div>';
+
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("check", 15) + 'Exempt Admin Accounts</h3>'
+    + '<label class="switch"><input type="checkbox" ' + (s.exemptAdminsEnabled ? "checked" : "") + dis + ' onchange="toggleExemptAdmins(this.checked)" aria-label="Exempt Admin Accounts" />'
+    + '<span class="track"><span class="knob"></span></span>'
+    + '<span class="small">' + (s.exemptAdminsEnabled ? '<b>On</b> — Windows administrator accounts bypass enforcement' : 'Off — all accounts are subject to rules') + '</span></label>'
+    + '</div>';
+
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("check", 15) + 'Disable Task Manager (Standard Users)</h3>'
+    + '<label class="switch"><input type="checkbox" ' + (s.disableTaskManagerEnabled ? "checked" : "") + dis + ' onchange="toggleDisableTaskManager(this.checked)" aria-label="Disable Task Manager (Standard Users)" />'
+    + '<span class="track"><span class="knob"></span></span>'
+    + '<span class="small">' + (s.disableTaskManagerEnabled ? '<b>On</b> — Task Manager is disabled for standard users' : 'Off — Task Manager is available') + '</span></label>'
     + '</div>';
 
   html += '<div class="rule-sec"><h3 class="sec-title">' + icon("check", 15) + 'Device PIN</h3>'
     + '<div class="row"><input id="devPin" type="password" maxlength="6" placeholder="new 6-digit PIN" style="width:150px;font-family:var(--mono);letter-spacing:.2em" aria-label="New PIN" />'
     + '<button class="primary"' + dis + ' onclick="savePin()">' + (s.pinConfigured ? "Change PIN" : "Set PIN") + '</button></div>'
     + '<p class="muted small" style="margin:8px 0 0">Sets the PIN this device uses for quick control unlocks.</p></div>';
+
+  // Allowed Hours (Schedule + Weekly Windows)
+  const sched = s.schedule || { enabled: false, startMinute: 420, endMinute: 1260, weeklyWindows: null };
+  const ww = sched.weeklyWindows || {};
+  const weekDays = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("clock", 15) + 'Allowed Hours & Weekly Schedule</h3>'
+    + '<div class="row" style="margin-bottom:8px">'
+    + '<label class="switch"><input id="schedEnabled" type="checkbox" ' + (sched.enabled ? "checked" : "") + dis + ' aria-label="Enable schedule" />'
+    + '<span class="track"><span class="knob"></span></span><span class="small">Enable schedule</span></label></div>'
+    + '<div class="row" style="margin-bottom:10px">'
+    + '<label class="small muted">Start <input id="schedStart" type="time" value="' + escapeAttr(minuteToHHMM(sched.startMinute)) + '" aria-label="Schedule start" /></label>'
+    + '<label class="small muted">End <input id="schedEnd" type="time" value="' + escapeAttr(minuteToHHMM(sched.endMinute)) + '" aria-label="Schedule end" /></label>'
+    + '<button class="primary"' + dis + ' onclick="saveSchedule()">Save</button>'
+    + '<button class="ghost"' + dis + ' onclick="clearSchedule()">Clear</button>'
+    + '</div>';
+  weekDays.forEach(d => {
+    const wins = ww[d] || [];
+    if (wins.length){
+      html += '<div class="status-row" style="padding:4px 0"><span class="label" style="text-transform:uppercase">' + d + '</span><span class="value">';
+      wins.forEach((w, idx) => {
+        html += '<span class="chip" style="margin-right:6px">' + escapeHtml(minuteToHHMM(w.startMinute) + '–' + minuteToHHMM(w.endMinute))
+          + ' <button type="button" class="mini ghost" style="padding:0 4px"' + dis + ' onclick="removeWeeklyWindow(\'' + d + '\',' + idx + ')">✕</button></span>';
+      });
+      html += '</span></div>';
+    }
+  });
+  html += '<div class="row" style="margin-top:8px"><select id="wwDay" aria-label="Day">'
+    + weekDays.map(d => '<option value="' + d + '">' + d.toUpperCase() + '</option>').join("")
+    + '</select><input id="wwStart" type="time" value="08:00" aria-label="Window start" />'
+    + '<input id="wwEnd" type="time" value="20:00" aria-label="Window end" />'
+    + '<button class="mini"' + dis + ' onclick="addWeeklyWindow()">Add window</button></div></div>';
+
+  // Auto-Scheduled Modes
+  const autoModes = s.autoModes || [];
+  html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("tune", 15) + 'Auto-Scheduled Modes</h3>';
+  if (autoModes.length){
+    autoModes.forEach((am, idx) => {
+      const mObj = (s.modes || []).find(x => x.modeId === am.modeId);
+      const mName = mObj ? mObj.name : am.modeId;
+      html += '<div class="status-row" style="padding:5px 0"><span class="value"><b>' + escapeHtml(mName) + '</b> · '
+        + escapeHtml((am.days || []).join(", ").toUpperCase()) + ' · '
+        + escapeHtml(minuteToHHMM(am.startMinute) + '–' + minuteToHHMM(am.endMinute)) + '</span>'
+        + '<button type="button" class="mini ghost danger"' + dis + ' onclick="removeAutoMode(' + idx + ')">Remove</button></div>';
+    });
+  } else {
+    html += '<p class="muted small" style="margin:0 0 8px">No auto-scheduled modes configured.</p>';
+  }
+  html += '<div class="row" style="margin-top:8px;flex-wrap:wrap">'
+    + '<select id="amMode" aria-label="Auto mode">'
+    + ((s.modes || []).length ? (s.modes || []).map(m => '<option value="' + escapeAttr(m.modeId) + '">' + escapeHtml(m.name) + '</option>').join("") : '<option value="">(create a mode first)</option>')
+    + '</select>'
+    + weekDays.map(d => '<label class="small" style="display:inline-flex;align-items:center;gap:3px"><input type="checkbox" id="amDay_' + d + '" value="' + d + '" />' + d.toUpperCase() + '</label>').join(" ")
+    + '<input id="amStart" type="time" value="15:00" aria-label="Auto mode start" />'
+    + '<input id="amEnd" type="time" value="18:00" aria-label="Auto mode end" />'
+    + '<button class="mini"' + dis + ' onclick="addAutoMode()">Add auto-mode</button></div></div>';
+
+  // Per-Website Time Limits (siteRules)
+  const srMap = s.siteRules || {};
+  const srList = Object.values(srMap).sort((a, b) => a.domain.localeCompare(b.domain));
+  html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("globe", 15) + 'Per-Website Time Limits</h3>';
+  if (srList.length){
+    srList.forEach(r => {
+      const meta = [];
+      if (r.blocked) meta.push('<b class="err">Blocked</b>');
+      if (r.dailyLimitMinutes != null) meta.push(r.dailyLimitMinutes + ' min/day');
+      if (r.startMinute != null && r.endMinute != null) meta.push(minuteToHHMM(r.startMinute) + '–' + minuteToHHMM(r.endMinute));
+      html += '<div class="status-row" style="padding:5px 0"><span class="value"><span class="mono small">' + escapeHtml(r.domain) + '</span>'
+        + (meta.length ? ' <span class="muted small">· ' + meta.join(" · ") + '</span>' : '') + '</span>'
+        + '<button type="button" class="mini ghost danger"' + dis + ' onclick="removeSiteRule(\'' + escapeAttr(r.domain) + '\')">Remove</button></div>';
+    });
+  } else {
+    html += '<p class="muted small" style="margin:0 0 8px">No per-website time limits set.</p>';
+  }
+  html += '<div class="row" style="margin-top:8px;flex-wrap:wrap">'
+    + '<input id="srDomain" placeholder="youtube.com" style="width:180px" aria-label="Site domain" />'
+    + '<input id="srLimit" type="number" min="1" max="1440" placeholder="min/day" style="width:90px" aria-label="Daily limit minutes" />'
+    + '<input id="srStart" type="time" aria-label="Allowed start" />'
+    + '<input id="srEnd" type="time" aria-label="Allowed end" />'
+    + '<label class="small" style="display:inline-flex;align-items:center;gap:4px"><input id="srBlocked" type="checkbox" /> Blocked</label>'
+    + '<button class="mini"' + dis + ' onclick="saveSiteRule()">Save rule</button></div></div>';
+
+  // Guard Flags
+  const gf = s.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 };
+  const gfItems = [
+    ["safeSearch", "SafeSearch"],
+    ["blockPortableApps", "Block Portable Apps"],
+    ["blockUsbExecution", "Block USB Execution"],
+    ["dnsProxy", "Local DNS Proxy"],
+  ];
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("check", 15) + 'Guard Flags</h3>';
+  gfItems.forEach(([k, lbl]) => {
+    html += '<div class="status-row" style="padding:5px 0"><span class="label">' + lbl + '</span>'
+      + '<span class="value"><label class="switch"><input type="checkbox" ' + (gf[k] ? "checked" : "") + dis + ' onchange="toggleGuardFlag(\'' + k + '\', this.checked)" aria-label="' + lbl + '" />'
+      + '<span class="track"><span class="knob"></span></span></label></span></div>';
+  });
+  html += '<div class="row" style="margin-top:8px"><label class="small muted">Pomodoro (min) <input id="gfPomodoro" type="number" min="0" max="240" value="' + (gf.pomodoroMinutes || 0) + '" style="width:70px" aria-label="Pomodoro minutes" /></label>'
+    + '<button class="mini"' + dis + ' onclick="savePomodoro()">Save</button></div></div>';
+
+  // Strict Focus Lock
+  const sf = s.strictFocus || { enabled: false, until: 0 };
+  const sfActive = !!(sf.enabled && sf.until > serverNow());
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("pause", 15) + 'Strict Focus Lock</h3>';
+  if (sfActive){
+    html += '<p class="ok small" style="margin:0 0 10px">Strict Focus active — <b>' + escapeHtml(fmtRemaining(sf.until)) + '</b> remaining (until ' + new Date(sf.until).toLocaleTimeString() + ').</p>'
+      + '<button class="danger"' + dis + ' onclick="stopStrictFocus()">End Strict Focus</button>';
+  } else {
+    html += '<p class="muted small" style="margin:0 0 10px">Locks distracting apps without unlock requests for the chosen duration.</p>'
+      + '<div class="row"><button class="primary"' + dis + ' onclick="startStrictFocus(45)">Start 45m</button>'
+      + '<button class="primary"' + dis + ' onclick="startStrictFocus(120)">Start 120m</button></div>';
+  }
+  html += '</div>';
+
+  // Content Filter Categories
+  const cf = s.contentFilter || { social: false, gambling: false, adult: false, gaming: false };
+  const cfCats = [
+    ["social", "Social"],
+    ["gambling", "Gambling"],
+    ["adult", "Adult"],
+    ["gaming", "Gaming"],
+  ];
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("globe", 15) + 'Content Filter Categories</h3>';
+  cfCats.forEach(([k, lbl]) => {
+    html += '<div class="status-row" style="padding:5px 0"><span class="label">' + lbl + '</span>'
+      + '<span class="value"><label class="switch"><input type="checkbox" ' + (cf[k] ? "checked" : "") + dis + ' onchange="toggleContentFilter(\'' + k + '\', this.checked)" aria-label="Block ' + lbl + '" />'
+      + '<span class="track"><span class="knob"></span></span></label></span></div>';
+  });
+  html += '</div>';
+
+  // Co-Parent Access (devices/{id}/coOwners)
+  const coList = s.coOwners || [];
+  html += '<div class="rule-sec"><h3 class="sec-title">' + icon("devices", 15) + 'Co-Parent Access</h3>';
+  if (coList.length){
+    coList.forEach(uid => {
+      html += '<div class="status-row" style="padding:5px 0"><span class="mono small">' + escapeHtml(uid) + '</span>'
+        + '<button type="button" class="mini ghost danger"' + dis + ' onclick="removeCoOwnerUI(\'' + escapeAttr(uid) + '\')">Remove</button></div>';
+    });
+  } else {
+    html += '<p class="muted small" style="margin:0 0 8px">No co-parents added.</p>';
+  }
+  html += '<div class="row" style="margin-top:8px"><input id="coOwnerUid" placeholder="Co-parent UID" style="flex:1;min-width:180px" aria-label="Co-parent UID" />'
+    + '<button' + dis + ' onclick="addCoOwnerUI()">Add</button></div></div>';
+
+  // Remote Diagnostics (fetchLogs command + diagnostics/logs)
+  const dLogs = s.diagnosticsLogs;
+  html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("sync", 15) + 'Remote Diagnostics</h3>'
+    + '<div class="row" style="margin-bottom:8px"><button' + dis + ' onclick="fetchLogs()">Fetch Logs</button>'
+    + (dLogs && dLogs.updatedAt ? ' <span class="muted small">Updated ' + escapeHtml(fmtAge(dLogs.updatedAt)) + '</span>' : '')
+    + '</div>'
+    + (dLogs && dLogs.logs ? '<pre class="mono small" style="max-height:200px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px;margin:0;white-space:pre-wrap;word-break:break-word">' + escapeHtml(dLogs.logs) + '</pre>' : '<p class="muted small" style="margin:0">No remote logs fetched yet.</p>')
+    + '</div>';
 
   // Custom blocked sites: registry union (every site ever added) with per-site
   // Allow switch (ON = allowed, OFF = blocked) and confirm-gated removal.
@@ -2374,7 +3071,7 @@ function render(){
       html += '<div class="status-row" style="padding:7px 0">'
         + '<span class="label" style="max-width:60%"><span class="mono small">' + escapeHtml(d) + '</span>'
         + ' <span class="muted small">' + (isBlocked ? '<b class="err">Blocked</b>' : 'Allowed') + '</span></span>'
-        + '<span class="value"><a class="link muted" title="Remove ' + escapeAttr(d) + '" onclick="removeDomain(\'' + escapeAttr(d) + '\')">✕</a> '
+        + '<span class="value"><button type="button" class="mini ghost"' + dis + ' title="Remove ' + escapeAttr(d) + '" onclick="removeDomain(\'' + escapeAttr(d) + '\')">✕</button> '
         + '<label class="switch" style="vertical-align:middle"><input type="checkbox" ' + (!isBlocked ? "checked" : "") + dis + ' onchange="toggleDomain(\'' + escapeAttr(d) + '\', this.checked)" aria-label="Allow ' + escapeAttr(d) + '" />'
         + '<span class="track"><span class="knob"></span></span></label></span></div>';
     });
@@ -2429,9 +3126,48 @@ function render(){
   }
   html += '</div></div>';
 
+  // Standalone Today by site card in Activity
+  const todaySites = Object.entries(brw && brw.domainsToday && typeof brw.domainsToday === "object" ? brw.domainsToday : {})
+    .map(([d, ms]) => ({ d, ms: num(ms) || 0 }))
+    .sort((x, y) => y.ms - x.ms)
+    .slice(0, 15);
+  html += '<div class="card" style="margin-top:20px"><div class="card-head">' + icon("globe", 18) + '<h2>Today by site</h2></div><div class="card-body" style="padding:8px 20px">';
+  if (!todaySites.length){
+    html += '<p class="muted small" style="margin:6px 0">No site activity recorded today.</p>';
+  } else {
+    todaySites.forEach(t => {
+      let siteName = t.d;
+      try { siteName = b64urlDecode(t.d) || t.d; } catch (e){ /* keep raw */ }
+      html += '<div class="status-row"><span class="value">' + escapeHtml(siteName) + '</span><span class="chip">' + escapeHtml(fmtMs(t.ms)) + '</span></div>';
+    });
+  }
+  html += '</div></div>';
+
   html += '<div class="card" style="margin-top:20px"><div class="card-head">' + icon("apps", 18) + '<h2>History</h2><span class="spacer"></span>'
     + ['today', '7d', '30d'].map(f => '<button class="mini ghost' + (histFilter === f ? " primary" : "") + '" onclick="setHistFilter(\'' + f + '\')">' + (f === "today" ? "Today" : f.toUpperCase()) + '</button>').join(" ")
     + '</div><div class="card-body">';
+  // 7-day / 30-day inline SVG bar chart
+  const chartDays = histFilter === "30d" ? 30 : 7;
+  const buckets = [];
+  const todayMidnight = new Date(serverNow()); todayMidnight.setHours(0, 0, 0, 0);
+  for (let i = chartDays - 1; i >= 0; i--){
+    const d0 = todayMidnight.getTime() - i * 86400000;
+    const d1 = d0 + 86400000;
+    const mins = Math.round(hist.filter(h => h.startedAt >= d0 && h.startedAt < d1).reduce((a, h) => a + Math.max(0, (h.endedAt || 0) - h.startedAt), 0) / 60000);
+    buckets.push({ label: new Date(d0).toLocaleDateString(undefined, { month: "numeric", day: "numeric" }), mins });
+  }
+  const maxMins = Math.max(1, ...buckets.map(b => b.mins));
+  const bw = Math.floor(300 / chartDays);
+  const gap = Math.max(1, Math.floor(bw * 0.2));
+  html += '<div style="margin-bottom:12px"><div class="muted small" style="margin-bottom:4px">Daily screen time (' + chartDays + 'd)</div>'
+    + '<svg viewBox="0 0 310 72" style="width:100%;max-height:80px;display:block">'
+    + buckets.map((b, i) => {
+      const h = Math.max(2, Math.round((b.mins / maxMins) * 52));
+      const x = 4 + i * bw;
+      const y = 56 - h;
+      return '<rect x="' + x + '" y="' + y + '" width="' + Math.max(2, bw - gap) + '" height="' + h + '" rx="2" fill="var(--accent)"><title>' + escapeHtml(b.label + ': ' + b.mins + ' min') + '</title></rect>';
+    }).join("")
+    + '</svg></div>';
   if (!filteredHist.length){
     html += '<p class="muted small">No activity in this window.</p>';
   } else {
@@ -2442,6 +3178,20 @@ function render(){
         + (h.url ? ' <span class="mono muted small">' + escapeHtml(h.url) + '</span>' : '')
         + '<br /><span class="muted small">' + (h.startedAt ? new Date(h.startedAt).toLocaleString() : "") + '</span></span>'
         + '<span class="chip">' + escapeHtml(fmtMs(dur)) + '</span></div>';
+    });
+  }
+  html += '</div></div>';
+
+  // Live DNS Query Log viewer
+  const dnsLogs = s.diagnosticsDnsQueries || [];
+  html += '<div class="card" style="margin-top:20px"><div class="card-head">' + icon("globe", 18) + '<h2>DNS Query Log</h2><span class="count">' + dnsLogs.length + '</span></div><div class="card-body" style="padding:8px 20px">';
+  if (!dnsLogs.length){
+    html += '<p class="muted small" style="margin:6px 0">No DNS queries logged yet.</p>';
+  } else {
+    dnsLogs.slice(0, 50).forEach(q => {
+      html += '<div class="status-row"><span class="value"><span class="mono small">' + escapeHtml(q.domain) + '</span>'
+        + (q.timestamp ? '<br /><span class="muted small">' + new Date(q.timestamp).toLocaleTimeString() + '</span>' : '') + '</span>'
+        + '<span class="pill ' + (q.blocked ? "bad" : "on") + '"><span class="dot"></span>' + (q.blocked ? "Blocked" : "Allowed") + '</span></div>';
     });
   }
   html += '</div></div>';
@@ -2464,6 +3214,10 @@ function render(){
 
   html += '</div>';
   app.innerHTML = html;
+  if (prevSearch && $("appSearch")){
+    $("appSearch").value = prevSearch;
+    appFilter();
+  }
 }
 
 // ------------------------------------------------------------------ boot

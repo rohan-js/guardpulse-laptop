@@ -1,5 +1,5 @@
-# GuardPulse sentinel — self-repair for the protection stack.
-# Runs as SYSTEM via the GuardPulseSentinel scheduled task (boot + logon + every 30 min).
+﻿# GuardPulse sentinel — self-repair for the protection stack.
+# Runs as SYSTEM via the GuardPulseSentinel scheduled task (boot + logon + every 5 min).
 # Checks service registration/start state, Run key, SafeBoot keys, browser policy keys,
 # and the hosts block; repairs what it can and records every intervention to
 # sentinel-events.jsonl (the service reads it and pushes tamper events to the phone).
@@ -23,8 +23,8 @@ if ($Register) {
         -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SentinelDir\sentinel.ps1`""
     $t1 = New-ScheduledTaskTrigger -AtStartup
     $t2 = New-ScheduledTaskTrigger -AtLogOn
-    $t3 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(30) `
-        -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+    $t3 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
+        -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
     $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
@@ -77,6 +77,27 @@ if (-not $svc) {
     }
 }
 
+# Fail-safe: if service is missing/stopped and cannot be restarted (e.g. binariesMissing)
+# while dns-backup.json exists, restore DHCP DNS and remove external DNS block so the
+# laptop is never left without internet.
+$dnsBackupPath = Join-Path $StateDir "dns-backup.json"
+if (Test-Path $dnsBackupPath) {
+    $svcAfter = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svcAfter -and $svcAfter.Status -eq "StartPending") {
+        Start-Sleep -Seconds 2
+        $svcAfter = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    }
+    if ((-not $svcAfter) -or ($svcAfter.Status -ne "Running")) {
+        Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
+            & netsh.exe interface ipv4 set dnsservers "name=$($_.Name)" source=dhcp | Out-Null
+        }
+        & netsh.exe advfirewall firewall delete rule name="GuardPulse_Block_ExternalDns" | Out-Null
+        Remove-Item -Path $dnsBackupPath -Force -ErrorAction SilentlyContinue
+        & ipconfig.exe /flushdns | Out-Null
+        Write-Event "sentinelRepaired" "Restored DHCP DNS and removed external DNS firewall block because service is unavailable."
+    }
+}
+
 # Run key (logon fallback for the session agent)
 $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
 if ((Test-Path (Join-Path $AppDir "GuardPulse.Agent.Session.exe")) -and
@@ -100,6 +121,7 @@ foreach ($hive in @("HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal",
 # Browser policy keys (site blocking) + hosts marker — only while the app exists to own them
 if (Test-Path (Join-Path $AppDir "GuardPulse.Agent.Service.exe")) {
     $blockActive = $false
+    $siteBlockActive = $false
     $cachePath = Join-Path $StateDir "policy-cache.json"
     if (Test-Path $cachePath) {
         try {
@@ -107,10 +129,11 @@ if (Test-Path (Join-Path $AppDir "GuardPulse.Agent.Service.exe")) {
             # Any active blocking state means the browser policies should exist.
             $blockActive = ($cache.blockedApps.Count -gt 0) -or ($cache.dailyBlockedApps.Count -gt 0) -or
                            ($cache.sessionBlockedApps.Count -gt 0) -or ($cache.allowlistEnabled) -or ($cache.deviceLocked)
+            $siteBlockActive = ($cache.contentFilterEnabled) -or ($cache.customSitesCount -gt 0)
         } catch { }
     }
 
-    if ($blockActive) {
+    if ($blockActive -or $siteBlockActive) {
         foreach ($b in @("HKLM:\SOFTWARE\Policies\Google\Chrome",
                          "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
                          "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave")) {
@@ -120,6 +143,14 @@ if (Test-Path (Join-Path $AppDir "GuardPulse.Agent.Service.exe")) {
                 Write-Event "browserPolicyRemoved" "The browser site-block policy had been deleted while blocking was active; protection will re-apply it."
                 break
             }
+        }
+    }
+
+    if ($siteBlockActive) {
+        $hostsPath = "C:\Windows\System32\drivers\etc\hosts"
+        $hostsRaw = Get-Content $hostsPath -Raw -ErrorAction SilentlyContinue
+        if (-not $hostsRaw -or $hostsRaw.IndexOf("# BEGIN GUARDPULSE") -lt 0) {
+            Write-Event "hostsFilterRemoved" "The hosts site-block section had been removed while content filtering was active; protection will re-apply it."
         }
     }
 }
@@ -132,8 +163,8 @@ if (-not $task) {
             -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SentinelDir\sentinel.ps1`""
         $triggerBoot = New-ScheduledTaskTrigger -AtStartup
         $triggerLogon = New-ScheduledTaskTrigger -AtLogOn
-        $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(30) `
-            -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Days 3650)
+        $triggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
+            -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Minutes 10)

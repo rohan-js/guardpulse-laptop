@@ -62,13 +62,16 @@ private fun canNotify(context: Context): Boolean {
 fun notifyUnlockRequest(context: Context, request: UnlockRequest) {
     if (!canNotify(context)) return
     try {
+        val noteSuffix = request.note?.trim()?.takeIf { it.isNotEmpty() }?.let { " — \"$it\"" }.orEmpty()
+        val contentText = "${request.packageName.ifBlank { "App" }}: ${request.reason.ifBlank { "needs approval" }}$noteSuffix"
+        val bigText = "${request.packageName} — ${request.reason}$noteSuffix (expires ${formatTimestamp(request.expiresAt)})"
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("Unlock request")
-            .setContentText("${request.packageName.ifBlank { "App" }}: ${request.reason.ifBlank { "needs approval" }}")
+            .setContentText(contentText)
             .setStyle(
                 NotificationCompat.BigTextStyle()
-                    .bigText("${request.packageName} — ${request.reason} (expires ${formatTimestamp(request.expiresAt)})")
+                    .bigText(bigText)
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)

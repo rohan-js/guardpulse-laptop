@@ -124,7 +124,8 @@ internal fun AppsTab(
     serverNow: Long,
     onUpdatePolicy: (String, ParentPolicy) -> Unit,
     onRescan: () -> Unit,
-    onResetToday: (String) -> Unit
+    onResetToday: (String) -> Unit,
+    onGrantBonus: (String, Int) -> Unit = { _, _ -> }
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = apps.values
@@ -180,10 +181,10 @@ internal fun AppsTab(
             }
             return@LazyColumn
         }
-        items(filtered) { app ->
+        items(filtered, key = { it.packageName }) { app ->
             // Optimistic switch: the tapped position wins until the laptop acks
             // (promoteConfirmedControl clears the overlay) or the TTL reverts it.
-            val policy = syncState.optimisticPolicies[app.packageName]
+            val policy = syncState.optimisticPolicies[app.packageName]?.policy
                 ?: policies[app.packageName]
                 ?: defaultParentPolicy(app.packageName)
             val liveState = states[app.packageName] ?: ParentState()
@@ -215,7 +216,8 @@ internal fun AppsTab(
                 serverNow,
                 onUpdatePolicy,
                 onResetToday,
-                browser = syncState.browser
+                browser = syncState.browser,
+                onGrantBonus = onGrantBonus
             )
         }
     }
@@ -233,7 +235,8 @@ internal fun AppPolicyCard(
     serverNow: Long,
     onUpdatePolicy: (String, ParentPolicy) -> Unit,
     onResetToday: (String) -> Unit,
-    browser: BrowserState? = null
+    browser: BrowserState? = null,
+    onGrantBonus: (String, Int) -> Unit = { _, _ -> }
 ) {
     val usageNow by visibleUsageClock(serverNow)
     val usageMs = effectiveUsageMs(usageState, usageNow)
@@ -485,6 +488,23 @@ internal fun AppPolicyCard(
                         sessionLimitText = ""
                         onUpdatePolicy(app.packageName, policy.copy(sessionLimitMinutes = null))
                     }) { Text("Clear") }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Bonus time:", color = TextMuted, style = MaterialTheme.typography.labelMedium)
+                    OutlinedButton(
+                        enabled = app.blockable && !pending,
+                        onClick = { onGrantBonus(app.packageName, 15) }
+                    ) { Text("+15m") }
+                    OutlinedButton(
+                        enabled = app.blockable && !pending,
+                        onClick = { onGrantBonus(app.packageName, 30) }
+                    ) { Text("+30m") }
                 }
                 TextButton(enabled = app.blockable && !pending, onClick = { onResetToday(app.packageName) }) { Text("Reset today") }
                 state.lastError?.let { Text("Error: $it", color = AlertRed) }

@@ -62,6 +62,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,7 +90,8 @@ import java.util.Locale
 
 internal data class ModeRuleSummary(
     val lockedApps: Int,
-    val dailyLimits: Int
+    val dailyLimits: Int,
+    val sessionLimits: Int = 0
 )
 
 internal fun modeNameValidationMessage(name: String): String? =
@@ -97,7 +99,8 @@ internal fun modeNameValidationMessage(name: String): String? =
 
 internal fun modeRuleSummary(mode: ParentMode): ModeRuleSummary = ModeRuleSummary(
     lockedApps = mode.appPolicies.values.count { it.manualBlocked },
-    dailyLimits = mode.appPolicies.values.count { it.dailyLimitMinutes != null }
+    dailyLimits = mode.appPolicies.values.count { it.dailyLimitMinutes != null },
+    sessionLimits = mode.appPolicies.values.count { it.sessionLimitMinutes != null }
 )
 
 
@@ -198,7 +201,10 @@ internal fun ModeSummaryRow(
             ) {
                 Text(mode.name, color = GuardNavy, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "${summary.lockedApps} locked · ${summary.dailyLimits} limits",
+                    buildString {
+                        append("${summary.lockedApps} locked · ${summary.dailyLimits} daily")
+                        if (summary.sessionLimits > 0) append(" · ${summary.sessionLimits} session")
+                    },
                     color = TextMuted,
                     style = MaterialTheme.typography.labelMedium
                 )
@@ -231,18 +237,85 @@ internal fun ModeSummaryRow(
                 }
             }
             Text("Mode App Rules", color = GuardNavy, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 18.dp))
-            apps.values
-                .filter { it.blockable }
-                .sortedBy { it.label.lowercase() }
-                .forEach { app ->
-                    ModeAppPolicyRow(
-                        modeId = mode.modeId,
-                        app = app,
-                        policy = mode.appPolicies[app.packageName] ?: ParentPolicy(),
-                        usageMsToday = modeUsageMs(app.packageName, states, usageNow),
-                        onUpdateModePolicy = onUpdateModePolicy
-                    )
+            var appQuery by remember(mode.modeId) { mutableStateOf("") }
+            var showAllApps by remember(mode.modeId) { mutableStateOf(false) }
+            val blockableApps = remember(apps) {
+                apps.values.filter { it.blockable }.sortedBy { it.label.lowercase() }
+            }
+            val configuredApps = remember(blockableApps, mode.appPolicies) {
+                blockableApps.filter { app ->
+                    val p = mode.appPolicies[app.packageName]
+                    p != null && (p.manualBlocked || p.dailyLimitMinutes != null || p.sessionLimitMinutes != null)
                 }
+            }
+            val unconfiguredApps = remember(blockableApps, mode.appPolicies) {
+                blockableApps.filter { app ->
+                    val p = mode.appPolicies[app.packageName]
+                    p == null || (!p.manualBlocked && p.dailyLimitMinutes == null && p.sessionLimitMinutes == null)
+                }
+            }
+            if (configuredApps.isEmpty()) {
+                Text(
+                    "No app overrides yet. Search below to add rules for specific apps.",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            } else {
+                configuredApps.forEach { app ->
+                    key(app.packageName) {
+                        ModeAppPolicyRow(
+                            modeId = mode.modeId,
+                            app = app,
+                            policy = mode.appPolicies[app.packageName] ?: ParentPolicy(),
+                            usageMsToday = modeUsageMs(app.packageName, states, usageNow),
+                            onUpdateModePolicy = onUpdateModePolicy
+                        )
+                    }
+                }
+            }
+            if (unconfiguredApps.isNotEmpty()) {
+                OutlinedTextField(
+                    value = appQuery,
+                    onValueChange = { appQuery = it },
+                    placeholder = { Text("Search apps to configure...") },
+                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
+                )
+                val matchingUnconfigured = remember(unconfiguredApps, appQuery) {
+                    if (appQuery.isBlank()) emptyList()
+                    else unconfiguredApps.filter {
+                        it.label.contains(appQuery, ignoreCase = true) ||
+                            it.packageName.contains(appQuery, ignoreCase = true)
+                    }.take(15)
+                }
+                val visibleUnconfigured = if (appQuery.isNotBlank()) matchingUnconfigured
+                else if (showAllApps) unconfiguredApps
+                else emptyList()
+                visibleUnconfigured.forEach { app ->
+                    key(app.packageName) {
+                        ModeAppPolicyRow(
+                            modeId = mode.modeId,
+                            app = app,
+                            policy = ParentPolicy(),
+                            usageMsToday = modeUsageMs(app.packageName, states, usageNow),
+                            onUpdateModePolicy = onUpdateModePolicy
+                        )
+                    }
+                }
+                if (appQuery.isBlank()) {
+                    TextButton(
+                        onClick = { showAllApps = !showAllApps },
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        Text(
+                            if (showAllApps) "Hide unconfigured apps"
+                            else "Show all ${unconfiguredApps.size} other apps"
+                        )
+                    }
+                }
+            }
         }
     }
 }

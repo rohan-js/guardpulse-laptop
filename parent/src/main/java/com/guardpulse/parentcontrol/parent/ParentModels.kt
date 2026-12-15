@@ -117,7 +117,8 @@ data class UnlockRequest(
     val approvalType: String? = null,
     val approvalDurationMs: Long? = null,
     val tvApplyStatus: String? = null,
-    val tvAppliedAt: Long? = null
+    val tvAppliedAt: Long? = null,
+    val note: String? = null
 )
 
 data class TamperEvent(
@@ -125,6 +126,29 @@ data class TamperEvent(
     val type: String,
     val message: String?,
     val createdAt: Long?
+)
+
+data class HardeningReportState(
+    val bitlocker: Boolean = false,
+    val secureBoot: Boolean = false,
+    val uacEnabled: Boolean = false,
+    val standardAccount: Boolean = false,
+    val vpnAdapters: List<String> = emptyList(),
+    val score: Int = 0,
+    val updatedAt: Long? = null
+)
+
+data class ScreenSnapshotState(
+    val imageBase64: String,
+    val capturedAt: Long,
+    val expiresAt: Long
+)
+
+data class DnsQueryLog(
+    val id: String,
+    val domain: String,
+    val blocked: Boolean = false,
+    val timestampMs: Long = 0L
 )
 
 data class DeviceActivity(
@@ -241,9 +265,20 @@ data class ParentSyncUiState(
     val customSites: List<String> = emptyList(),
     // Switches the parent just tapped render instantly from here; cleared when the
     // laptop acks (promoteConfirmedControl) or after OPTIMISTIC_POLICY_TTL_MS.
-    val optimisticPolicies: Map<String, ParentPolicy> = emptyMap(),
-    val optimisticPoliciesAt: Long? = null,
+    val optimisticPolicies: Map<String, OptimisticPolicy> = emptyMap(),
+    val coOwners: List<String> = emptyList(),
+    val diagnosticsLogs: String? = null,
+    val diagnosticsUpdatedAt: Long? = null,
+    val hardening: HardeningReportState? = null,
+    val snapshot: ScreenSnapshotState? = null,
+    val dnsQueries: List<DnsQueryLog> = emptyList(),
+    val monitorServiceRunning: Boolean = false,
     val message: String? = null
+)
+
+data class OptimisticPolicy(
+    val policy: ParentPolicy,
+    val timestamp: Long
 )
 
 internal fun ControlSnapshotV2.toParentPolicies(): Map<String, ParentPolicy> =
@@ -282,11 +317,5 @@ internal fun ParentSyncUiState.isAppPolicyPending(packageName: String): Boolean 
     return desiredRule?.manualBlocked != confirmedRule?.manualBlocked ||
         desiredRule?.dailyLimitMinutes != confirmedRule?.dailyLimitMinutes ||
         desiredRule?.sessionLimitMinutes != confirmedRule?.sessionLimitMinutes ||
-        desired.modes != confirmed.modes ||
-        desired.activeMode != confirmed.activeMode ||
-        desired.safeMode != confirmed.safeMode ||
-        desired.budget?.dailyLimitMinutes != confirmed.budget?.dailyLimitMinutes ||
-        desired.allowlist?.enabled != confirmed.allowlist?.enabled ||
-        desired.customBlockedDomains?.domains != confirmed.customBlockedDomains?.domains ||
-        desired.schedule != confirmed.schedule
+        desired.activeMode != confirmed.activeMode
 }

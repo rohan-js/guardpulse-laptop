@@ -60,6 +60,27 @@ foreach ($SafeBootKey in "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minima
 # Local web-dashboard urlacl reservation removed in 0.2.13 (mirror installer.iss usPostUninstall).
 & netsh.exe http delete urlacl url=http://127.0.0.1:37841/ | Out-Null
 
+# Remove DoT and external DNS firewall block rules if present (mirror installer.iss usPostUninstall).
+& netsh.exe advfirewall firewall delete rule name="GuardPulse_Block_DoT" | Out-Null
+& netsh.exe advfirewall firewall delete rule name="GuardPulse_Block_ExternalDns" | Out-Null
+
+# Clear removable storage execute-deny policy if present (mirror installer.iss usPostUninstall).
+$UsbPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}"
+if (Test-Path $UsbPolicy) {
+    Remove-ItemProperty -Path $UsbPolicy -Name "Deny_Execute" -ErrorAction SilentlyContinue
+}
+
+# If dns-backup.json exists, reset active IPv4 adapters back to DHCP (mirror installer.iss usPostUninstall).
+$DnsBackupPath = Join-Path $env:ProgramData "GuardPulse\Laptop\dns-backup.json"
+if (Test-Path $DnsBackupPath) {
+    Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
+        & netsh.exe interface ipv4 set dnsservers "name=$($_.Name)" source=dhcp | Out-Null
+    }
+    Remove-Item -Path $DnsBackupPath -Force -ErrorAction SilentlyContinue
+    & ipconfig.exe /flushdns | Out-Null
+    Write-Host "Restored DHCP DNS settings."
+}
+
 # Dashboard shortcuts from pre-0.2.13 installs (mirror installer.iss [UninstallDelete]).
 foreach ($Shortcut in @(
     (Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "GuardPulse Dashboard.url"),
@@ -101,6 +122,16 @@ $ffPolicy = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox"
 if (Test-Path $ffPolicy) {
     Remove-Item -Path (Join-Path $ffPolicy "WebsiteFilter") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $ffPolicy -Name "DNSOverHTTPS" -ErrorAction SilentlyContinue
+}
+
+# Clean up per-user DisableTaskMgr policy value across loaded HKU SID subkeys.
+Get-ChildItem -Path "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.PSChildName -notlike "*_Classes") {
+        $sysPol = Join-Path $_.PSPath "Software\Microsoft\Windows\CurrentVersion\Policies\System"
+        if (Test-Path $sysPol) {
+            Remove-ItemProperty -Path $sysPol -Name "DisableTaskMgr" -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # Hosts-file GuardPulse content-filter block: strip the marked section so

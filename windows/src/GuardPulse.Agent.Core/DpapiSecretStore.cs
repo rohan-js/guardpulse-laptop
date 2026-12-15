@@ -17,6 +17,8 @@ public interface ISecretStore
 
     void Set(string key, string value);
 
+    void SetMany(IReadOnlyDictionary<string, string?> entries);
+
     void Delete(string key);
 }
 
@@ -76,6 +78,33 @@ public sealed class DpapiSecretStore : ISecretStore
         lock (_gate)
         {
             _values[key] = value;
+            Save();
+        }
+    }
+
+    public void SetMany(IReadOnlyDictionary<string, string?> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            foreach (var (key, value) in entries)
+            {
+                ArgumentNullException.ThrowIfNull(key);
+                if (value is null)
+                {
+                    _values.Remove(key);
+                }
+                else
+                {
+                    _values[key] = value;
+                }
+            }
+
             Save();
         }
     }
@@ -159,30 +188,43 @@ public sealed class DpapiSecretStore : ISecretStore
 
     private void WritePrimary(Dictionary<string, string> values)
     {
-        var plain = JsonSerializer.Serialize(values);
-        var cipher = Protect(Encoding.UTF8.GetBytes(plain));
-        var tempPath = _path + ".tmp";
-        using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            stream.Write(cipher, 0, cipher.Length);
-            stream.Flush(flushToDisk: true);
-        }
-
-        File.Move(tempPath, _path, overwrite: true);
+        WriteProtectedFile(_path, values, machineScope: false);
     }
 
     private void WriteMirror(Dictionary<string, string> values)
     {
-        var plain = JsonSerializer.Serialize(values);
-        var cipher = Protect(Encoding.UTF8.GetBytes(plain), machineScope: true);
-        var tempPath = _mirrorPath + ".tmp";
-        using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            stream.Write(cipher, 0, cipher.Length);
-            stream.Flush(flushToDisk: true);
-        }
+        WriteProtectedFile(_mirrorPath, values, machineScope: true);
+    }
 
-        File.Move(tempPath, _mirrorPath, overwrite: true);
+    private static void WriteProtectedFile(string destinationPath, Dictionary<string, string> values, bool machineScope)
+    {
+        var plain = JsonSerializer.Serialize(values);
+        var cipher = Protect(Encoding.UTF8.GetBytes(plain), machineScope);
+        var tempPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(cipher, 0, cipher.Length);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // best-effort temp cleanup
+            }
+        }
     }
 
     private static byte[] Protect(byte[] data, bool machineScope = false)

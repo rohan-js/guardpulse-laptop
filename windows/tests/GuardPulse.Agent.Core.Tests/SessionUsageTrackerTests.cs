@@ -308,4 +308,33 @@ public class SessionUsageTrackerTests : IDisposable
             File.Delete(path);
         }
     }
+
+    [Fact]
+    public void ClockRollbackAcrossUtcMidnight_DoesNotZeroOrStallAccrual()
+    {
+        var afterMidnight = new DateTimeOffset(2026, 1, 16, 0, 5, 0, TimeSpan.Zero);
+        var path = Path.Combine(Path.GetTempPath(), $"gp-rollback-{Guid.NewGuid():N}.json");
+        try
+        {
+            var time = new FakeTimeProvider(afterMidnight);
+            var tracker = new SessionUsageTracker(path, time);
+
+            tracker.Tick(AppA, time.NowMs());
+            time.Advance(TimeSpan.FromSeconds(10));
+            tracker.Tick(AppA, time.NowMs());
+            Assert.Equal(10_000, tracker.EffectiveSessionMs(AppA, time.NowMs()));
+
+            // Roll clock back 1 hour (across UTC midnight into 2026-01-15).
+            time.Advance(-TimeSpan.FromHours(1));
+            Thread.Sleep(40); // advance Environment.TickCount64
+            tracker.Tick(AppA, time.NowMs());
+
+            var afterRollback = tracker.EffectiveSessionMs(AppA, time.NowMs());
+            Assert.True(afterRollback >= 10_000, $"Expected >= 10000ms after rollback, got {afterRollback}");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

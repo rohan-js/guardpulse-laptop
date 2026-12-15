@@ -14,6 +14,16 @@ public static class FirebasePaths
 
     public static string DeviceMeta(string deviceId) => $"devices/{deviceId}/meta";
 
+    public static string DeviceCoOwners(string deviceId) => $"devices/{deviceId}/coOwners";
+
+    public static string DeviceDiagnosticsLogs(string deviceId) => $"devices/{deviceId}/diagnostics/logs";
+
+    public static string DeviceDiagnosticsHardening(string deviceId) => $"devices/{deviceId}/diagnostics/hardening";
+
+    public static string DeviceDiagnosticsSnapshot(string deviceId) => $"devices/{deviceId}/diagnostics/snapshot";
+
+    public static string DeviceDiagnosticsDnsQueries(string deviceId) => $"devices/{deviceId}/diagnostics/dnsQueries";
+
     public static string DeviceApps(string deviceId) => $"devices/{deviceId}/apps";
 
     public static string DeviceApp(string deviceId, string packageName) =>
@@ -55,6 +65,20 @@ public static class FirebasePaths
 
     public static string DeviceControlV2Pin(string deviceId) => $"devices/{deviceId}/control/v2/pin";
 
+    public static string DeviceControlV2ExemptAdmins(string deviceId) => $"devices/{deviceId}/control/v2/exemptAdmins";
+
+    public static string DeviceControlV2DisableTaskManager(string deviceId) => $"devices/{deviceId}/control/v2/disableTaskManager";
+
+    public static string DeviceControlV2AutoModes(string deviceId) => $"devices/{deviceId}/control/v2/autoModes";
+
+    public static string DeviceControlV2SiteRules(string deviceId) => $"devices/{deviceId}/control/v2/siteRules";
+
+    public static string DeviceControlV2StrictFocus(string deviceId) => $"devices/{deviceId}/control/v2/strictFocus";
+
+    public static string DeviceControlV2GuardFlags(string deviceId) => $"devices/{deviceId}/control/v2/guardFlags";
+
+    public static string DeviceControlV2Bonus(string deviceId) => $"devices/{deviceId}/control/v2/bonus";
+
     public static string DeviceSync(string deviceId) => $"devices/{deviceId}/sync";
 
     public static string DeviceSyncDesired(string deviceId) => $"devices/{deviceId}/sync/desired";
@@ -82,6 +106,8 @@ public static class FirebasePaths
 
     public static string DeviceSecuritySafeMode(string deviceId) => $"devices/{deviceId}/security/safeMode";
 
+    public static string DeviceSecurityRecoveryHashes(string deviceId) => $"devices/{deviceId}/security/recoveryHashes";
+
     public static string DeviceTamperEvents(string deviceId) => $"devices/{deviceId}/tamperEvents";
 
     public static string DeviceUnlockRequests(string deviceId) => $"devices/{deviceId}/unlockRequests";
@@ -93,6 +119,8 @@ public static class FirebasePaths
 
     public static string DeviceMessage(string deviceId, string messageId) =>
         $"devices/{deviceId}/messages/{messageId}";
+
+    public static string DeviceCustomSites(string deviceId) => $"devices/{deviceId}/customSites";
 
     public static string DeviceActivity(string deviceId) => $"devices/{deviceId}/activity";
 

@@ -417,7 +417,8 @@ public class EnforcementEngineTests : IDisposable
         IReadOnlyDictionary<string, ControlAppRule>? apps = null,
         IReadOnlyDictionary<string, ControlMode>? modes = null,
         ControlActiveMode? activeMode = null,
-        ControlSafeMode? safeMode = null)
+        ControlSafeMode? safeMode = null,
+        ControlAllowlist? allowlist = null)
         => new(
             "rev-1",
             null,
@@ -426,7 +427,8 @@ public class EnforcementEngineTests : IDisposable
             modes ?? new Dictionary<string, ControlMode>(),
             activeMode,
             safeMode ?? new ControlSafeMode(),
-            null);
+            null,
+            Allowlist: allowlist);
 
     private static string CreateTempDir()
     {
@@ -475,5 +477,17 @@ public class EnforcementEngineTests : IDisposable
         var after = engine.Decide(
             snapshot, GameAppKey, Ledger(), Unlocks(), AgentAppKey, sessions: sessions);
         Assert.False(after.Locked);
+    }
+
+    [Fact]
+    public void IsBlockedByAllowlist_BlocksWindowsAppsSiblingPrefix_AllowsWindowsSubdir()
+    {
+        var snapshot = Snapshot(allowlist: new ControlAllowlist(Enabled: true));
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var windowsAppsSibling = windowsDir.TrimEnd(Path.DirectorySeparatorChar) + "Apps\\evil.exe";
+        var systemNotepad = Path.Combine(windowsDir, "System32", "notepad.exe");
+
+        Assert.True(EnforcementEngine.IsBlockedByAllowlist(snapshot, windowsAppsSibling));
+        Assert.False(EnforcementEngine.IsBlockedByAllowlist(snapshot, systemNotepad));
     }
 }

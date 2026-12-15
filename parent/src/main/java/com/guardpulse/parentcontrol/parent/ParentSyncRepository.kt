@@ -17,7 +17,10 @@ import com.guardpulse.parentcontrol.shared.PolicyConstants
 import com.guardpulse.parentcontrol.shared.SyncAppliedRevision
 import com.guardpulse.parentcontrol.shared.SyncRuntimeState
 
-class ParentSyncRepository(private val database: DatabaseReference) {
+class ParentSyncRepository(
+    private val database: DatabaseReference,
+    private val nowProvider: () -> Long = { System.currentTimeMillis() }
+) {
     interface DeviceObserver {
         fun onApps(value: Map<String, ParentApp>)
         fun onPolicies(value: Map<String, ParentPolicy>)
@@ -42,6 +45,11 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         )
         fun onBrowser(value: BrowserState?)
         fun onCustomSites(value: List<String>)
+        fun onCoOwners(value: List<String>)
+        fun onDiagnosticsLogs(logs: String?, updatedAt: Long?)
+        fun onHardening(value: HardeningReportState?)
+        fun onSnapshot(value: ScreenSnapshotState?)
+        fun onDnsQueries(value: List<DnsQueryLog>)
         fun onError(message: String)
     }
 
@@ -58,7 +66,8 @@ class ParentSyncRepository(private val database: DatabaseReference) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val detailRegistrations = mutableListOf<Registration>()
-    private val keptSynced = mutableListOf<Query>()
+    private val detailKeptSynced = mutableListOf<Query>()
+    private val deviceListKeptSynced = mutableListOf<Query>()
     private var deviceRegistration: Registration? = null
     private var connectionRegistration: Registration? = null
     private var pairingRegistration: Registration? = null
@@ -164,7 +173,7 @@ class ParentSyncRepository(private val database: DatabaseReference) {
     }
 
     /** Delete pair requests that expired over 10 minutes ago, then drop their observers. */
-    fun expirePairRequests(deviceId: String, now: Long = System.currentTimeMillis()) {
+    fun expirePairRequests(deviceId: String, now: Long = nowProvider()) {
         val stale = pairingExpiryMs.filter { (key, expiresAt) ->
             key.startsWith("$deviceId/") && expiresAt != null && now - expiresAt > PolicyConstants.PAIRING_TTL_MS
         }.keys.toList()
@@ -183,6 +192,8 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         handler.removeCallbacksAndMessages(null)
         deviceRegistration?.remove()
         deviceRegistration = null
+        deviceListKeptSynced.forEach { it.keepSynced(false) }
+        deviceListKeptSynced.clear()
         connectionRegistration?.remove()
         connectionRegistration = null
         clearPairRequestObserver()
@@ -196,8 +207,15 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         val uid = currentUid ?: return
         val callback = currentDevicesCallback ?: return
         deviceRegistration?.remove()
+        deviceListKeptSynced.forEach { it.keepSynced(false) }
+        deviceListKeptSynced.clear()
         val ref = database.child(FirebasePaths.userDevices(uid))
-        deviceRegistration = register(ref, true, currentErrorCallback ?: {}) { snapshot ->
+        deviceRegistration = register(
+            ref,
+            keepSynced = true,
+            onError = currentErrorCallback ?: {},
+            keptSyncedList = deviceListKeptSynced
+        ) { snapshot ->
             retryDelayMs = INITIAL_RETRY_MS
             callback(snapshot.children.mapNotNull { child ->
                 val deviceId = child.child("deviceId").getValue(String::class.java)
@@ -211,6 +229,8 @@ class ParentSyncRepository(private val database: DatabaseReference) {
                     enforcementMode = child.child("enforcementMode").getValue(String::class.java)
                         ?: PolicyConstants.ENFORCEMENT_UNPROTECTED,
                     protectionHealthy = child.child("protectionHealthy").getValue(Boolean::class.java) ?: false,
+                    platform = child.child("platform").getValue(String::class.java)
+                        ?: PolicyConstants.PLATFORM_WINDOWS,
                     stoppedBy = child.child("stoppedBy").getValue(String::class.java)
                 )
             })
@@ -220,7 +240,7 @@ class ParentSyncRepository(private val database: DatabaseReference) {
     private fun attachDeviceDetails() {
         val deviceId = currentDeviceId ?: return
         val observer = currentObserver ?: return
-        retentionCleaner.cleanup(deviceId)
+        retentionCleaner.cleanup(deviceId, nowProvider())
 
         observe(FirebasePaths.deviceApps(deviceId), observer) { snapshot ->
             observer.onApps(snapshot.children.mapNotNull { child ->
@@ -309,6 +329,80 @@ class ParentSyncRepository(private val database: DatabaseReference) {
             val domains = snapshot.children.mapNotNull { it.getValue(String::class.java) }
             observer.onCustomSites(domains)
         }
+        observe(FirebasePaths.deviceCoOwners(deviceId), observer, keepSynced = false) { snapshot ->
+            val uids = snapshot.children.mapNotNull { child ->
+                if (child.value != null && child.value != false) child.key else null
+            }.sorted()
+            observer.onCoOwners(uids)
+        }
+        observe(FirebasePaths.deviceDiagnosticsLogs(deviceId), observer, keepSynced = false) { snapshot ->
+            if (!snapshot.exists()) {
+                observer.onDiagnosticsLogs(null, null)
+            } else {
+                val logs = snapshot.child("logs").getValue(String::class.java)
+                val updatedAt = snapshot.child("updatedAt").getValue(Long::class.java)
+                observer.onDiagnosticsLogs(logs, updatedAt)
+            }
+        }
+        observe(FirebasePaths.deviceDiagnosticsHardening(deviceId), observer, keepSynced = false) { snapshot ->
+            if (!snapshot.exists()) {
+                observer.onHardening(null)
+            } else {
+                val adaptersNode = snapshot.child("vpnAdapters")
+                val adapters = when {
+                    adaptersNode.hasChildren() -> adaptersNode.children.mapNotNull { it.getValue(String::class.java) }
+                    adaptersNode.value is String -> listOfNotNull(adaptersNode.getValue(String::class.java)?.takeIf { it.isNotBlank() })
+                    else -> emptyList()
+                }
+                observer.onHardening(
+                    HardeningReportState(
+                        bitlocker = snapshot.child("bitlocker").getValue(Boolean::class.java) ?: false,
+                        secureBoot = snapshot.child("secureBoot").getValue(Boolean::class.java) ?: false,
+                        uacEnabled = snapshot.child("uacEnabled").getValue(Boolean::class.java) ?: false,
+                        standardAccount = snapshot.child("standardAccount").getValue(Boolean::class.java) ?: false,
+                        vpnAdapters = adapters,
+                        score = snapshot.child("score").getValue(Long::class.java)?.toInt() ?: 0,
+                        updatedAt = snapshot.child("updatedAt").getValue(Long::class.java)
+                    )
+                )
+            }
+        }
+        observe(FirebasePaths.deviceDiagnosticsSnapshot(deviceId), observer, keepSynced = false) { snapshot ->
+            if (!snapshot.exists()) {
+                observer.onSnapshot(null)
+            } else {
+                val imageBase64 = snapshot.child("imageBase64").getValue(String::class.java).orEmpty()
+                val capturedAt = snapshot.child("capturedAt").getValue(Long::class.java) ?: 0L
+                val expiresAt = snapshot.child("expiresAt").getValue(Long::class.java) ?: 0L
+                observer.onSnapshot(
+                    if (imageBase64.isNotBlank()) {
+                        ScreenSnapshotState(
+                            imageBase64 = imageBase64,
+                            capturedAt = capturedAt,
+                            expiresAt = expiresAt
+                        )
+                    } else {
+                        null
+                    }
+                )
+            }
+        }
+        observe(
+            database.child(FirebasePaths.deviceDiagnosticsDnsQueries(deviceId)).limitToLast(50),
+            observer,
+            keepSynced = false
+        ) { snapshot ->
+            val queries = snapshot.children.mapNotNull { child ->
+                val domain = child.child("domain").getValue(String::class.java) ?: return@mapNotNull null
+                DnsQueryLog(
+                    id = child.key ?: domain,
+                    domain = domain,
+                    blocked = child.child("blocked").getValue(Boolean::class.java) ?: false,
+                    timestampMs = child.child("timestampMs").getValue(Long::class.java) ?: 0L
+                )
+            }.sortedByDescending { it.timestampMs }
+            observer.onDnsQueries(queries)
+        }
         observe(FirebasePaths.deviceSecurityRuntime(deviceId), observer) { snapshot ->
             observer.onSecurity(snapshot.securityRuntime())
         }
@@ -333,7 +427,8 @@ class ParentSyncRepository(private val database: DatabaseReference) {
                     approvalType = child.child("approvalType").getValue(String::class.java),
                     approvalDurationMs = child.child("approvalDurationMs").getValue(Long::class.java),
                     tvApplyStatus = child.child("tvApplyStatus").getValue(String::class.java),
-                    tvAppliedAt = child.child("tvAppliedAt").getValue(Long::class.java)
+                    tvAppliedAt = child.child("tvAppliedAt").getValue(Long::class.java),
+                    note = child.child("note").getValue(String::class.java)
                 )
             }.sortedByDescending { it.createdAt ?: 0L })
         }
@@ -456,7 +551,7 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         keepSynced: Boolean = true,
         onData: (DataSnapshot) -> Unit
     ) {
-        detailRegistrations += register(query, keepSynced, observer::onError) { snapshot ->
+        detailRegistrations += register(query, keepSynced, observer::onError, detailKeptSynced) { snapshot ->
             retryDelayMs = INITIAL_RETRY_MS
             onData(snapshot)
         }
@@ -466,11 +561,12 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         query: Query,
         keepSynced: Boolean,
         onError: (String) -> Unit,
+        keptSyncedList: MutableList<Query> = detailKeptSynced,
         onData: (DataSnapshot) -> Unit
     ): Registration {
         if (keepSynced) {
             query.keepSynced(true)
-            keptSynced += query
+            keptSyncedList += query
         }
         // The laptop can push many writes to the same node in a short burst
         // (e.g. one PutAsync per app to state/apps, forced every ~15s). Each
@@ -524,8 +620,8 @@ class ParentSyncRepository(private val database: DatabaseReference) {
     private fun clearDeviceDetails(clearSelection: Boolean = true) {
         detailRegistrations.forEach { it.remove() }
         detailRegistrations.clear()
-        keptSynced.forEach { it.keepSynced(false) }
-        keptSynced.clear()
+        detailKeptSynced.forEach { it.keepSynced(false) }
+        detailKeptSynced.clear()
         if (clearSelection) {
             currentDeviceId = null
             currentObserver = null
@@ -564,6 +660,9 @@ class ParentSyncRepository(private val database: DatabaseReference) {
         return ParentPolicy(
             manualBlocked = child("manualBlocked").getValue(Boolean::class.java) ?: false,
             dailyLimitMinutes = child("dailyLimitMinutes").getValue(Long::class.java)
+                ?.toInt()
+                ?.takeIf { it in 1..1440 },
+            sessionLimitMinutes = child("sessionLimitMinutes").getValue(Long::class.java)
                 ?.toInt()
                 ?.takeIf { it in 1..1440 }
         )

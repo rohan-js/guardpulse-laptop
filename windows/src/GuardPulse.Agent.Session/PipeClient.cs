@@ -153,7 +153,7 @@ public sealed class PipeClient : IDisposable
                     var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     while (_outbound.Reader.TryRead(out var queued))
                     {
-                        var retainable = queued.T is "pin" or "askParent";
+                        var retainable = queued.T is "pin" or "askParent" or "recoveryCode" or "focusOverride";
                         var staleTelemetry = queued.T is "foreground" or "browser" or "tabClosed"
                             && nowMs - queued.EnqueuedMs > 10_000;
                         if (retainable || !staleTelemetry)
@@ -197,9 +197,13 @@ public sealed class PipeClient : IDisposable
                     }
                     // Replies to SendRequestAsync are correlated by the "req" id
                     // the caller supplied; route them to the pending task, not
-                    // MessageReceived. A reply whose caller already timed out is
-                    // dropped instead of being broadcast as a push message.
-                    if (element.ValueKind == JsonValueKind.Object &&
+                    // MessageReceived. Server-initiated requests (e.g. captureSnapshot)
+                    // also carry "req" and must fall through to MessageReceived.
+                    var isServerRequest = element.ValueKind == JsonValueKind.Object &&
+                        element.TryGetProperty("t", out var reqTypeEl) &&
+                        reqTypeEl.GetString() is "captureSnapshot";
+                    if (!isServerRequest &&
+                        element.ValueKind == JsonValueKind.Object &&
                         element.TryGetProperty("req", out var reqElement) &&
                         reqElement.ValueKind == JsonValueKind.String &&
                         reqElement.GetString() is { } req)
@@ -368,7 +372,22 @@ public sealed class PipeClient : IDisposable
     }
 
     public void SendPin(string digits) => Send(new { t = "pin", digits });
-    public void SendAskParent(string appKey) => Send(new { t = "askParent", appKey });
+    public void SendRecoveryCode(string code) => Send(new { t = "recoveryCode", code });
+    public void SendFocusOverride(string phrase) => Send(new { t = "focusOverride", phrase });
+    public void SendSnapshotResult(string reqId, string? imageBase64) =>
+        Send(new { t = "snapshotResult", req = reqId, imageBase64 });
+    public void SendAskParent(string appKey, string? note = null)
+    {
+        var trimmed = note?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            Send(new { t = "askParent", appKey });
+        }
+        else
+        {
+            Send(new { t = "askParent", appKey, note = trimmed });
+        }
+    }
     public void SendSetupClosed() => Send(new { t = "setupClosed" });
     public void SendAdminState(bool isAdmin) => Send(new { t = "adminState", isAdmin });
 

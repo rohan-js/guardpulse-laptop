@@ -167,6 +167,13 @@ function check(name, cond){
   const parsed = GP.parseControl(JSON.stringify(snap));
   check("parseControl valid snapshot", parsed.status === "valid" && parsed.snapshot.pin.iterations === 210000);
   check("parseControl rejects bad schema", GP.parseControl(JSON.stringify(Object.assign({}, snap, { schemaVersion: 3 }))).status === "invalid");
+  const parsedFlags = GP.parseControl(JSON.stringify(Object.assign({}, snap, {
+    exemptAdmins: { enabled: true },
+    disableTaskManager: { enabled: false },
+  })));
+  check("parseControl parses exemptAdmins and disableTaskManager", parsedFlags.status === "valid"
+    && parsedFlags.snapshot.exemptAdmins && parsedFlags.snapshot.exemptAdmins.enabled === true
+    && parsedFlags.snapshot.disableTaskManager && parsedFlags.snapshot.disableTaskManager.enabled === false);
 
   const rKeep = GP.appRuleFor("k", "pkg", true);
   const rClear = GP.appRuleFor("k", "pkg", true, null);
@@ -291,6 +298,214 @@ function check(name, cond){
   const composed2 = await GP.composeDeviceState("dev1");
   console.log("COMPOSE2:", composed2.syncState, composed2.syncDesiredRevisionId);
   check("compose sync state WAITING when desired ahead + fresh", composed2.syncState === "WAITING");
+
+  console.log("regression fixes:");
+  // 1. clearBudget() clears budget to null in RTDB
+  GP.__test.setScope({ kind: "device", deviceId: "dev1" });
+  GP.__test.setState(composed2);
+  await GP.__test.clearBudget();
+  check("clearBudget removes budget node", getNode("devices/dev1/control/v2/budget") === null);
+
+  // 2. fmtAge(ts) vs fmtDurationAgo(ms) are distinct and unshadowed
+  const tsAgo = Date.now() - 3 * 60000;
+  check("fmtAge formats timestamp", GP.__test.fmtAge(tsAgo) === "3 min ago");
+  check("fmtDurationAgo formats duration", GP.__test.fmtDurationAgo(3 * 60000) === "3m ago" && GP.__test.fmtDurationAgo(5000) === "just now");
+
+  // 3. sessionLimitMinutes preserved in buildAppsList & buildModesList
+  const kApp = "YXBwLmV4ZQ";
+  const snapSlim = {
+    schemaVersion: 2, revisionId: "rev-slim", updatedAt: 1, updatedBy: "uid-parent",
+    apps: { [kApp]: { packageName: "app.exe", manualBlocked: false, dailyLimitMinutes: 30, sessionLimitMinutes: 15 } },
+    modes: { m1: { modeId: "m1", name: "Study", apps: { [kApp]: { packageName: "app.exe", manualBlocked: false, dailyLimitMinutes: null, sessionLimitMinutes: 10 } } } },
+    activeMode: null, safeMode: { enabled: false, until: 0 },
+  };
+  const parsedSlim = GP.parseControl(JSON.stringify(snapSlim));
+  const appsList = GP.buildAppsList(parsedSlim.snapshot, []);
+  const modesList = GP.buildModesList(parsedSlim.snapshot);
+  check("buildAppsList carries sessionLimitMinutes", appsList.some(a => a.packageName === "app.exe" && a.sessionLimitMinutes === 15));
+  check("buildModesList carries sessionLimitMinutes", modesList.modes[0].apps[0].sessionLimitMinutes === 10);
+
+  // 4. dbRequestRaw 401 retry limit (retries at most once)
+  let fetch401Count = 0;
+  const origFetch = sandbox.fetch;
+  sandbox.fetch = async (url, opts) => {
+    if (String(url).includes("securetoken.googleapis.com")) {
+      const body = { id_token: "tok-2", refresh_token: "rt-2", user_id: "uid-parent", expires_in: "3600" };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    }
+    fetch401Count++;
+    return { ok: false, status: 401, text: async () => "Unauthorized" };
+  };
+  let err401 = null;
+  try {
+    await GP.__test.dbRequestRaw("GET", "https://guardpulse-laptop-sg-default-rtdb.asia-southeast1.firebasedatabase.app/devices/dev1.json?auth=bad", null);
+  } catch (e) { err401 = e; }
+  sandbox.fetch = origFetch;
+  check("dbRequestRaw 401 retries once and throws", fetch401Count === 2 && err401 && /HTTP 401/.test(err401.message));
+
+  console.log("schedule, contentFilter, diagnostics & coOwners:");
+  await GP.auth.signIn("parent@test.dev", "secret1");
+  // 5. schedule helpers + saveSchedule / clearSchedule
+  check("minuteToHHMM / hhmmToMinute round-trip", GP.minuteToHHMM(420) === "07:00" && GP.hhmmToMinute("21:30") === 1290 && GP.hhmmToMinute("25:00") === null);
+  GP.__test.setScope({ kind: "device", deviceId: "dev1" });
+  GP.__test.setState(composed2);
+  elements.schedEnabled = Object.assign(el("schedEnabled"), { checked: true });
+  elements.schedStart = Object.assign(el("schedStart"), { value: "08:00" });
+  elements.schedEnd = Object.assign(el("schedEnd"), { value: "20:30" });
+  await GP.__test.saveSchedule();
+  const schedNode = getNode("devices/dev1/control/v2/schedule");
+  check("saveSchedule writes schedule + sync/desired", !!(schedNode && schedNode.enabled === true && schedNode.startMinute === 480 && schedNode.endMinute === 1230
+    && getNode("devices/dev1/sync/desired/kind") === "schedule"));
+  await GP.__test.clearSchedule();
+  check("clearSchedule removes schedule node", getNode("devices/dev1/control/v2/schedule") === null);
+
+  // 6. contentFilter toggle
+  await GP.__test.toggleContentFilter("social", true);
+  const cfNode = getNode("devices/dev1/control/v2/contentFilter");
+  check("toggleContentFilter writes contentFilter + sync/desired", !!(cfNode && cfNode.social === true && cfNode.gambling === false
+    && getNode("devices/dev1/sync/desired/kind") === "contentFilter"));
+
+  // 6b. exemptAdmins & disableTaskManager toggles
+  await GP.__test.toggleExemptAdmins(true);
+  check("toggleExemptAdmins writes exemptAdmins + sync/desired",
+    getNode("devices/dev1/control/v2/exemptAdmins/enabled") === true
+    && getNode("devices/dev1/sync/desired/kind") === "exemptAdmins"
+    && getNode("devices/dev1/sync/desired/target") === "exemptAdmins");
+  await GP.__test.toggleDisableTaskManager(true);
+  check("toggleDisableTaskManager writes disableTaskManager + sync/desired",
+    getNode("devices/dev1/control/v2/disableTaskManager/enabled") === true
+    && getNode("devices/dev1/sync/desired/kind") === "disableTaskManager"
+    && getNode("devices/dev1/sync/desired/target") === "disableTaskManager");
+  await GP.__test.toggleDisableTaskManager(false);
+  check("toggleDisableTaskManager(false) clears enabled",
+    getNode("devices/dev1/control/v2/disableTaskManager/enabled") === false);
+
+  // 7. coOwners + diagnostics helpers + composeDeviceState
+  await GP.addCoOwner("dev1", "uid-coparent-2");
+  check("addCoOwner writes boolean true", getNode("devices/dev1/coOwners/uid-coparent-2") === true);
+  check("parseCoOwners returns sorted uids", JSON.stringify(GP.parseCoOwners(getNode("devices/dev1/coOwners"))) === JSON.stringify(["uid-coparent-2"]));
+  await GP.sendCommand("dev1", "fetchLogs");
+  const fetchCmd = Object.values(getNode("devices/dev1/commands") || {}).find(c => c && c.type === "fetchLogs");
+  check("fetchLogs command shape", !!(fetchCmd && fetchCmd.status === "pending" && fetchCmd.requestedBy === "uid-parent"));
+  setIn(store, splitPath("devices/dev1/diagnostics/logs"), { logs: "line1\nline2", updatedAt: now });
+  delete GP.devCache.dev1;
+  const composed3 = await GP.composeDeviceState("dev1");
+  check("composeDeviceState carries coOwners and diagnosticsLogs", JSON.stringify(composed3.coOwners) === JSON.stringify(["uid-coparent-2"])
+    && composed3.diagnosticsLogs && composed3.diagnosticsLogs.logs === "line1\nline2");
+  await GP.removeCoOwner("dev1", "uid-coparent-2");
+  check("removeCoOwner deletes uid", getNode("devices/dev1/coOwners/uid-coparent-2") === null);
+
+  console.log("wave 1-2 features (parse, write, commands, diagnostics):");
+  // 8. parseControl for weeklyWindows, autoModes, siteRules, strictFocus, guardFlags, bonus
+  const ytKey = GP.b64urlEncode("youtube.com");
+  const appKeyWave = GP.b64urlEncode("sample.exe");
+  const waveSnap = Object.assign({}, snap, {
+    schedule: { enabled: true, startMinute: 480, endMinute: 1200, weeklyWindows: { mon: [{ startMinute: 540, endMinute: 1020 }], sat: [{ startMinute: 600, endMinute: 1320 }] } },
+    autoModes: [{ modeId: "homework", days: ["mon", "wed"], startMinute: 900, endMinute: 1080 }, { modeId: "", days: ["tue"], startMinute: 0, endMinute: 60 }],
+    siteRules: { [ytKey]: { domain: "YouTube.com", blocked: false, dailyLimitMinutes: 45, startMinute: 960, endMinute: 1140 } },
+    strictFocus: { enabled: true, until: 1710003600000, challengeRequired: false },
+    guardFlags: { safeSearch: true, blockPortableApps: true, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 25 },
+    bonus: { deviceBonusMinutes: 30, appBonusMinutes: { [appKeyWave]: 15 }, dayKey: "2026-12-14" },
+  });
+  const parsedWave = GP.parseControl(JSON.stringify(waveSnap));
+  check("parseControl parses schedule.weeklyWindows", parsedWave.status === "valid"
+    && parsedWave.snapshot.schedule.weeklyWindows
+    && parsedWave.snapshot.schedule.weeklyWindows.mon[0].startMinute === 540
+    && parsedWave.snapshot.schedule.weeklyWindows.sat[0].endMinute === 1320);
+  const badWeekly = Object.assign({}, snap, { schedule: { enabled: true, startMinute: 0, endMinute: 60, weeklyWindows: { mon: [{ startMinute: 0, endMinute: 1440 }] } } });
+  check("parseControl rejects out-of-range weeklyWindows", GP.parseControl(JSON.stringify(badWeekly)).status === "invalid");
+  check("parseControl parses autoModes & drops malformed", Array.isArray(parsedWave.snapshot.autoModes)
+    && parsedWave.snapshot.autoModes.length === 1 && parsedWave.snapshot.autoModes[0].modeId === "homework");
+  check("parseControl parses siteRules", !!(parsedWave.snapshot.siteRules && parsedWave.snapshot.siteRules["youtube.com"]
+    && parsedWave.snapshot.siteRules["youtube.com"].dailyLimitMinutes === 45
+    && parsedWave.snapshot.siteRules["youtube.com"].startMinute === 960));
+  check("parseControl parses strictFocus", !!(parsedWave.snapshot.strictFocus && parsedWave.snapshot.strictFocus.enabled === true
+    && parsedWave.snapshot.strictFocus.until === 1710003600000 && parsedWave.snapshot.strictFocus.challengeRequired === false));
+  check("parseControl parses guardFlags", !!(parsedWave.snapshot.guardFlags && parsedWave.snapshot.guardFlags.safeSearch === true
+    && parsedWave.snapshot.guardFlags.blockPortableApps === true && parsedWave.snapshot.guardFlags.dnsProxy === true
+    && parsedWave.snapshot.guardFlags.pomodoroMinutes === 25));
+  check("parseControl parses bonus", !!(parsedWave.snapshot.bonus && parsedWave.snapshot.bonus.deviceBonusMinutes === 30
+    && parsedWave.snapshot.bonus.dayKey === "2026-12-14"
+    && parsedWave.snapshot.bonus.appBonusMinutes["sample.exe"] === 15));
+
+  // 9. write handlers for weeklyWindows, autoModes, siteRules, strictFocus, guardFlags, bonus
+  GP.__test.setScope({ kind: "device", deviceId: "dev1" });
+  GP.__test.setState(composed3);
+  await GP.__test.addWeeklyWindow("mon", "09:00", "17:00");
+  check("addWeeklyWindow writes schedule.weeklyWindows",
+    getNode("devices/dev1/control/v2/schedule/weeklyWindows/mon/0/startMinute") === 540
+    && getNode("devices/dev1/sync/desired/kind") === "schedule");
+  await GP.__test.removeWeeklyWindow("mon", 0);
+  check("removeWeeklyWindow clears empty day",
+    getNode("devices/dev1/control/v2/schedule/weeklyWindows") === null);
+
+  await GP.__test.addAutoMode({ modeId: "study", days: ["mon", "tue"], startMinute: 900, endMinute: 1080 });
+  check("addAutoMode writes autoModes + sync/desired",
+    getNode("devices/dev1/control/v2/autoModes/0/modeId") === "study"
+    && getNode("devices/dev1/sync/desired/kind") === "autoModes");
+  await GP.__test.removeAutoMode(0);
+  check("removeAutoMode removes autoModes",
+    getNode("devices/dev1/control/v2/autoModes") === null);
+
+  await GP.__test.saveSiteRule({ domain: "YouTube.com", blocked: false, dailyLimitMinutes: 45, startMinute: 960, endMinute: 1140 });
+  check("saveSiteRule writes b64url-keyed siteRule + sync/desired",
+    getNode("devices/dev1/control/v2/siteRules/" + ytKey + "/dailyLimitMinutes") === 45
+    && getNode("devices/dev1/sync/desired/kind") === "siteRules");
+  await GP.__test.removeSiteRule("youtube.com");
+  check("removeSiteRule deletes siteRule",
+    getNode("devices/dev1/control/v2/siteRules/" + ytKey) === null);
+
+  await GP.__test.toggleGuardFlag("safeSearch", true);
+  await GP.__test.savePomodoro(25);
+  check("guardFlags writes flags + pomodoroMinutes + sync/desired",
+    getNode("devices/dev1/control/v2/guardFlags/safeSearch") === true
+    && getNode("devices/dev1/control/v2/guardFlags/pomodoroMinutes") === 25
+    && getNode("devices/dev1/sync/desired/kind") === "guardFlags");
+
+  await GP.__test.startStrictFocus(45);
+  check("startStrictFocus writes enabled + until + sync/desired",
+    getNode("devices/dev1/control/v2/strictFocus/enabled") === true
+    && getNode("devices/dev1/control/v2/strictFocus/until") > Date.now()
+    && getNode("devices/dev1/sync/desired/kind") === "strictFocus");
+  await GP.__test.stopStrictFocus();
+  check("stopStrictFocus disables strictFocus",
+    getNode("devices/dev1/control/v2/strictFocus/enabled") === false);
+
+  await GP.__test.grantBonus(15);
+  await GP.__test.grantBonus(30, appKeyWave);
+  check("grantBonus writes device + app bonus + sync/desired",
+    getNode("devices/dev1/control/v2/bonus/deviceBonusMinutes") === 15
+    && getNode("devices/dev1/control/v2/bonus/appBonusMinutes/" + appKeyWave) === 30
+    && getNode("devices/dev1/sync/desired/kind") === "bonus");
+
+  // 10. grantBonus / captureSnapshot commands & composeDeviceState diagnostics
+  await GP.sendCommand("dev1", "grantBonus", "sample.exe");
+  await GP.__test.captureSnapshot();
+  const allCmds = Object.values(getNode("devices/dev1/commands") || {});
+  check("grantBonus command shape", allCmds.some(c => c && c.type === "grantBonus" && c.packageName === "sample.exe" && c.status === "pending"));
+  check("captureSnapshot command shape", allCmds.some(c => c && c.type === "captureSnapshot" && c.status === "pending"));
+
+  setIn(store, splitPath("devices/dev1/diagnostics/hardening"), {
+    bitlocker: true, secureBoot: true, uacEnabled: true, standardAccount: true, vpnAdapters: ["WireGuard"], score: 95, updatedAt: now,
+  });
+  setIn(store, splitPath("devices/dev1/diagnostics/snapshot"), {
+    imageBase64: "AQID", capturedAt: now, expiresAt: now + 300000,
+  });
+  setIn(store, splitPath("devices/dev1/diagnostics/dnsQueries/q1"), {
+    domain: "example.com", blocked: true, timestamp: now,
+  });
+  delete GP.devCache.dev1;
+  const composedWave = await GP.composeDeviceState("dev1");
+  check("composeDeviceState carries hardening, snapshot & dnsQueries",
+    composedWave.diagnosticsHardening && composedWave.diagnosticsHardening.score === 95
+    && composedWave.diagnosticsHardening.vpnAdapters[0] === "WireGuard"
+    && composedWave.diagnosticsSnapshot && composedWave.diagnosticsSnapshot.imageBase64 === "AQID"
+    && Array.isArray(composedWave.diagnosticsDnsQueries) && composedWave.diagnosticsDnsQueries.length === 1
+    && composedWave.diagnosticsDnsQueries[0].domain === "example.com");
+
+  GP.__test.setState(composedWave);
+  await GP.__test.clearSnapshot();
+  check("clearSnapshot removes diagnostics/snapshot", getNode("devices/dev1/diagnostics/snapshot") === null);
 
   console.log("\n" + pass + " passed, " + fail + " failed");
   process.exit(fail ? 1 : 0);

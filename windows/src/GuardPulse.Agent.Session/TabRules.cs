@@ -105,9 +105,28 @@ public sealed class TabRules
     /// Scheme- and case-insensitive. Returns the matched rule or null.</summary>
     public string? Match(string? url)
     {
-        if (url is null || !IsHttpUrl(url)) return null;
+        if (url is null) return null;
 
-        var s = StripScheme(url.Trim());
+        var trimmed = url.Trim();
+        while (trimmed.StartsWith("view-source:", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed["view-source:".Length..].TrimStart();
+        }
+
+        if (!IsHttpUrl(trimmed)) return null;
+
+        var s = StripScheme(trimmed);
+        var qIdx = s.IndexOf('?');
+        var fragIdx = s.IndexOf('#');
+        var cutIdx = (qIdx, fragIdx) switch
+        {
+            ( >= 0, >= 0) => Math.Min(qIdx, fragIdx),
+            ( >= 0, < 0) => qIdx,
+            ( < 0, >= 0) => fragIdx,
+            _ => -1,
+        };
+        if (cutIdx >= 0) s = s[..cutIdx];
+
         var slash = s.IndexOf('/');
         var hostPort = slash >= 0 ? s[..slash] : s;
         var path = slash >= 0 ? s[slash..] : "";
@@ -120,10 +139,22 @@ public sealed class TabRules
 
         if (!NormalizeHost(hostPort, out var host)) return null;
 
-        if (path.Length > 1)
+        if (path.Length > 0)
         {
-            var q = path.IndexOf('?');
-            if (q >= 0) path = path[..q];
+            try
+            {
+                path = Uri.UnescapeDataString(path);
+            }
+            catch (UriFormatException)
+            {
+                // malformed %xx sequence: match against raw path
+            }
+
+            while (path.Contains("//", StringComparison.Ordinal))
+            {
+                path = path.Replace("//", "/", StringComparison.Ordinal);
+            }
+
             if (path.Length > 1) path = path.TrimEnd('/');
         }
 

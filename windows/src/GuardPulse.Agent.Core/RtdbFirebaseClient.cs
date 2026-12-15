@@ -136,6 +136,11 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
         var last = Interlocked.Read(ref _lastKickTickMs);
         if (now - last < 1_000) return;
         Interlocked.Exchange(ref _lastKickTickMs, now);
+        KickReconnect();
+    }
+
+    internal void KickReconnect()
+    {
         TaskCompletionSource<bool>? pending;
         lock (_kickGate)
         {
@@ -147,7 +152,7 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
 
     /// <summary>Awaits the retry delay OR the next network-change kick, whichever
     /// comes first. Returns true when kicked (caller resets the backoff).</summary>
-    private async Task<bool> WaitForRetryDelayOrKickAsync(TimeSpan delay, CancellationToken ct)
+    internal async Task<bool> WaitForRetryDelayOrKickAsync(TimeSpan delay, CancellationToken ct)
     {
         TaskCompletionSource<bool> kick;
         lock (_kickGate)
@@ -156,13 +161,18 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             kick = _kick;
         }
 
-        var delayTask = Task.Delay(delay, ct);
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var delayTask = Task.Delay(delay, delayCts.Token);
         var completed = await Task.WhenAny(delayTask, kick.Task).ConfigureAwait(false);
         if (completed != delayTask)
         {
-            try { await delayTask.ConfigureAwait(false); } catch (OperationCanceledException) { /* ct died during kick */ }
+            delayCts.Cancel();
+            try { await delayTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+            return true;
         }
-        return completed != delayTask;
+
+        await delayTask.ConfigureAwait(false);
+        return false;
     }
 
     /// <summary>True once an owner instance has successfully signed in.</summary>
@@ -219,8 +229,10 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             Content = content,
         };
 
-        using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(RestTimeout);
+        using var response = await Http.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             return (false, ExtractAuthError(body) ?? $"Sign-in failed ({(int)response.StatusCode}).", null);
@@ -416,25 +428,32 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             Content = content,
         };
 
-        HttpResponseMessage response;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(RestTimeout);
+
+        HttpResponseMessage? response = null;
         string body;
         try
         {
-            response = await Http.SendAsync(request, ct).ConfigureAwait(false);
-            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            response = await Http.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            // Network failure: retryable, never an identity reset.
+            response?.Dispose();
+            // Network failure or timeout: retryable, never an identity reset.
             return RefreshResult.RetryableFailure;
         }
 
-        if (!response.IsSuccessStatusCode)
+        using (response)
         {
-            // Definitive rejection: invalid/expired/stolen refresh token (400/403 with
-            // INVALID_REFRESH_TOKEN family). 5xx and 429 are transient.
-            var transient = (int)response.StatusCode >= 500 || (int)response.StatusCode == 429;
-            return transient ? RefreshResult.RetryableFailure : RefreshResult.InvalidToken;
+            if (!response.IsSuccessStatusCode)
+            {
+                // Definitive rejection: invalid/expired/stolen refresh token (400/403 with
+                // INVALID_REFRESH_TOKEN family). 5xx and 429 are transient.
+                var transient = (int)response.StatusCode >= 500 || (int)response.StatusCode == 429;
+                return transient ? RefreshResult.RetryableFailure : RefreshResult.InvalidToken;
+            }
         }
 
         using var document = JsonDocument.Parse(body);
@@ -461,8 +480,10 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             Content = new StringContent("{}", Encoding.UTF8, "application/json"),
         };
 
-        using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(RestTimeout);
+        using var response = await Http.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
             throw new HttpRequestException(
@@ -759,7 +780,7 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
     }
 
     /// <summary>Merges a {"path":"...","data":...} put/patch payload into the streamed node (value-listener semantics).</summary>
-    private static void MergePayload(bool isPatch, string data, ref JsonNode? root)
+    internal static void MergePayload(bool isPatch, string data, ref JsonNode? root)
     {
         JsonObject? payload;
         try
@@ -786,22 +807,12 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
                 // current value instead of replacing the node (RTDB patch semantics).
                 if (dataNode is JsonObject patchObject)
                 {
-                    root ??= new JsonObject();
-                    var target = (JsonObject)root;
-                    foreach (var entry in patchObject)
+                    if (root is not JsonObject)
                     {
-                        if (entry.Key.Contains('/'))
-                        {
-                            // Multi-path update keys arrive as literal "a/b/c" strings
-                            // (updateChildren with compound map keys). RTDB keys cannot
-                            // contain '/', so these are always paths, never names.
-                            SetAtPath(ref root, entry.Key, entry.Value?.DeepClone());
-                        }
-                        else
-                        {
-                            target[entry.Key] = entry.Value?.DeepClone();
-                        }
+                        root = new JsonObject();
                     }
+
+                    ApplyPatchObject((JsonObject)root, patchObject);
                 }
 
                 return;
@@ -811,7 +822,61 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             return;
         }
 
+        if (isPatch)
+        {
+            if (dataNode is JsonObject patchObject)
+            {
+                if (root is not JsonObject)
+                {
+                    root = new JsonObject();
+                }
+
+                var target = GetOrCreateObjectAtPath((JsonObject)root, eventPath);
+                ApplyPatchObject(target, patchObject);
+            }
+
+            return;
+        }
+
         SetAtPath(ref root, eventPath, dataNode?.DeepClone());
+    }
+
+    private static JsonObject GetOrCreateObjectAtPath(JsonObject root, string path)
+    {
+        var segments = path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var current = root;
+        foreach (var segment in segments)
+        {
+            var next = current[segment];
+            if (next is not JsonObject nextObj)
+            {
+                nextObj = new JsonObject();
+                current[segment] = nextObj;
+            }
+
+            current = nextObj;
+        }
+
+        return current;
+    }
+
+    private static void ApplyPatchObject(JsonObject target, JsonObject patchObject)
+    {
+        foreach (var entry in patchObject)
+        {
+            if (entry.Key.Contains('/'))
+            {
+                // Multi-path update keys arrive as literal "a/b/c" strings
+                // (updateChildren with compound map keys). RTDB keys cannot
+                // contain '/', so these are always paths, never names.
+                JsonNode? targetNode = target;
+                SetAtPath(ref targetNode, entry.Key, entry.Value?.DeepClone());
+            }
+            else
+            {
+                target[entry.Key] = entry.Value?.DeepClone();
+            }
+        }
     }
 
     /// <summary>Sets (or deletes, when value is null) the node at a slash-separated path.</summary>
@@ -889,7 +954,18 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
 
         public void Dispose()
         {
-            Interlocked.Exchange(ref _cts, null)?.Cancel();
+            var cts = Interlocked.Exchange(ref _cts, null);
+            if (cts != null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                finally
+                {
+                    cts.Dispose();
+                }
+            }
         }
     }
 }

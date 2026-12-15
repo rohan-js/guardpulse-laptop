@@ -320,6 +320,92 @@ public class UsageLedgerTests : IDisposable
         Assert.Equal(1049 * 3_000L + 8_000, ledger.EffectiveUsageMsToday("app.b"));
     }
 
+    [Fact]
+    public void RestoreOpenSession_ResumesLongActiveSession_WhenOfflineGapIsWithinGrace()
+    {
+        var time = new FakeTimeProvider(Base);
+        var first = NewLedger(time);
+
+        first.OnForegroundChanged("app.a", BaseMs);
+        // Active for 10 minutes (> 2m DowntimeGraceMs), then marker written on switch.
+        time.AdvanceMs(600_000);
+        first.OnForegroundChanged("app.b", BaseMs + 600_000);
+        time.AdvanceMs(600_000);
+        first.FlushDirty(); // updates usage-open.json LastSeenMs = Start + 600_000
+
+        // Short restart gap (30s <= 120s grace): session should resume, not close.
+        time.AdvanceMs(30_000);
+        var restored = NewLedger(time);
+        Assert.Equal(630_000, restored.EffectiveUsageMsToday("app.b"));
+    }
+
+    [Fact]
+    public void RestoreOpenSession_ClosesSessionAtLastSeen_WhenOfflineGapExceedsGrace()
+    {
+        var time = new FakeTimeProvider(Base);
+        var first = NewLedger(time);
+
+        first.OnForegroundChanged("app.a", BaseMs);
+        time.AdvanceMs(60_000);
+        first.FlushDirty(); // writes usage-open.json with LastSeenMs = BaseMs + 60_000
+
+        // Machine powered off for 1 hour (> 120s grace).
+        time.AdvanceMs(3_600_000);
+        var restored = NewLedger(time);
+
+        // Only the 60s before shutdown is billed; the 1h offline gap is not.
+        Assert.Equal(60_000, restored.EffectiveUsageMsToday("app.a"));
+    }
+
+    [Fact]
+    public void GetDailyTotalsLastNDays_ReturnsOrderedDaysWithTotalsAndTopApps()
+    {
+        var time = new FakeTimeProvider(Base);
+        var ledger = NewLedger(time);
+
+        // Day 1 (2026-01-15): app.a = 40s, app.b = 10s, app.c = 20s, then suspend to close app.c
+        ledger.OnForegroundChanged("app.a", BaseMs);
+        time.SetUtcNow(BaseMs + 40_000);
+        ledger.OnForegroundChanged("app.b", BaseMs + 40_000);
+        time.SetUtcNow(BaseMs + 50_000);
+        ledger.OnForegroundChanged("app.c", BaseMs + 50_000);
+        time.SetUtcNow(BaseMs + 70_000);
+        ledger.OnSystemSuspend(BaseMs + 70_000);
+
+        // Day 3 (2026-01-17, skipping 2026-01-16): app.b = 90s (live open session)
+        var day3Ms = Base.AddDays(2).ToUnixTimeMilliseconds();
+        time.SetUtcNow(day3Ms);
+        ledger.OnForegroundChanged("app.b", day3Ms);
+        time.SetUtcNow(day3Ms + 90_000);
+
+        var summaries = ledger.GetDailyTotalsLastNDays(days: 3, topAppsLimit: 2);
+        Assert.Equal(3, summaries.Count);
+
+        Assert.Equal("2026-01-15", summaries[0].DayKey);
+        Assert.Equal(70_000, summaries[0].TotalMs);
+        Assert.Equal(2, summaries[0].TopApps.Count);
+        Assert.Equal(new DailyUsageApp("app.a", 40_000), summaries[0].TopApps[0]);
+        Assert.Equal(new DailyUsageApp("app.c", 20_000), summaries[0].TopApps[1]);
+
+        Assert.Equal("2026-01-16", summaries[1].DayKey);
+        Assert.Equal(0, summaries[1].TotalMs);
+        Assert.Empty(summaries[1].TopApps);
+
+        Assert.Equal("2026-01-17", summaries[2].DayKey);
+        Assert.Equal(90_000, summaries[2].TotalMs);
+        Assert.Single(summaries[2].TopApps);
+        Assert.Equal(new DailyUsageApp("app.b", 90_000), summaries[2].TopApps[0]);
+    }
+
+    [Fact]
+    public void GetDailyTotalsLastNDays_NonPositiveDaysReturnsEmpty()
+    {
+        var time = new FakeTimeProvider(Base);
+        var ledger = NewLedger(time);
+        Assert.Empty(ledger.GetDailyTotalsLastNDays(0));
+        Assert.Empty(ledger.GetDailyTotalsLastNDays(-5));
+    }
+
     private static string CreateTempDir()
     {
         var path = Path.Combine(Path.GetTempPath(), "guardpulse-ledger-tests-" + Guid.NewGuid().ToString("N"));

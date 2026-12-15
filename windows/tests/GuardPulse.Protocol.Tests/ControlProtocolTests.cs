@@ -85,6 +85,13 @@ public class ControlProtocolTests
         Assert.Null(result.Snapshot.Budget);
         Assert.Null(result.Snapshot.ContentFilter);
         Assert.Null(result.Snapshot.Allowlist);
+        Assert.Null(result.Snapshot.ExemptAdmins);
+        Assert.Null(result.Snapshot.DisableTaskManager);
+        Assert.Null(result.Snapshot.AutoModes);
+        Assert.Null(result.Snapshot.SiteRules);
+        Assert.Null(result.Snapshot.StrictFocus);
+        Assert.Null(result.Snapshot.GuardFlags);
+        Assert.Null(result.Snapshot.Bonus);
     }
 
     [Theory]
@@ -168,6 +175,32 @@ public class ControlProtocolTests
     public void AllowlistMissingFlagIsInvalid()
     {
         AssertInvalid(WithControlField("\"allowlist\": { }"), "Allowlist enabled flag is missing");
+    }
+
+    [Fact]
+    public void ExemptAdminsParsesWhenPresent()
+    {
+        var result = ParseOk(WithControlField("\"exemptAdmins\": { \"enabled\": true }"));
+        Assert.True(result.Snapshot!.ExemptAdmins!.Enabled);
+    }
+
+    [Fact]
+    public void ExemptAdminsMissingFlagIsInvalid()
+    {
+        AssertInvalid(WithControlField("\"exemptAdmins\": { }"), "ExemptAdmins enabled flag is missing");
+    }
+
+    [Fact]
+    public void DisableTaskManagerParsesWhenPresent()
+    {
+        var result = ParseOk(WithControlField("\"disableTaskManager\": { \"enabled\": true }"));
+        Assert.True(result.Snapshot!.DisableTaskManager!.Enabled);
+    }
+
+    [Fact]
+    public void DisableTaskManagerMissingFlagIsInvalid()
+    {
+        AssertInvalid(WithControlField("\"disableTaskManager\": { }"), "DisableTaskManager enabled flag is missing");
     }
 
     // ---------- Missing / malformed input ----------
@@ -693,6 +726,13 @@ public class ControlProtocolTests
     [InlineData("safeMode")]
     [InlineData("pin")]
     [InlineData("migration")]
+    [InlineData("exemptAdmins")]
+    [InlineData("disableTaskManager")]
+    [InlineData("autoModes")]
+    [InlineData("siteRules")]
+    [InlineData("strictFocus")]
+    [InlineData("guardFlags")]
+    [InlineData("bonus")]
     public void ParseDesiredAcceptsKnownKinds(string kind)
     {
         var json = "{\"revisionId\":\"rev-9\",\"kind\":\"" + kind + "\",\"target\":\"com.youtube.tv\",\"requestedAt\":1710000000,\"requestedBy\":\"parent-1\"}";
@@ -732,5 +772,109 @@ public class ControlProtocolTests
     public void ParseDesiredReturnsNullForAbsentOrUnknownPayloads(string? json)
     {
         Assert.Null(ControlProtocol.ParseDesired(json!));
+    }
+
+    [Fact]
+    public void CustomBlockedDomainsSupportsSparseNumericObjectSortedNumerically()
+    {
+        var result = ParseOk(WithControlField(
+            "\"customBlockedDomains\": { \"10\": \"ten.com\", \"2\": \"two.com\", \"0\": \"https://Zero.com/shorts\", \"bad\": \"https://Bad.com\", \"1\": \"two.com\" }"));
+        var domains = result.Snapshot!.CustomBlockedDomains!.Domains;
+        Assert.Equal(new[] { "zero.com/shorts", "two.com", "ten.com", "bad.com" }, domains);
+    }
+
+    [Fact]
+    public void ScheduleWeeklyWindowsParsesAndValidates()
+    {
+        var json = WithControlField(
+            "\"schedule\": { \"enabled\": true, \"startMinute\": 480, \"endMinute\": 1200, \"weeklyWindows\": { \"mon\": [ { \"startMinute\": 540, \"endMinute\": 1020 } ], \"sat\": [ { \"startMinute\": 600, \"endMinute\": 1320 }, { \"startMinute\": 1380, \"endMinute\": 60 } ] } }");
+        var result = ParseOk(json);
+        var schedule = result.Snapshot!.Schedule!;
+        Assert.NotNull(schedule.WeeklyWindows);
+        Assert.Equal(2, schedule.WeeklyWindows!.Count);
+        Assert.Single(schedule.WeeklyWindows["mon"]);
+        Assert.Equal(540, schedule.WeeklyWindows["mon"][0].StartMinute);
+        Assert.Equal(1020, schedule.WeeklyWindows["mon"][0].EndMinute);
+        Assert.Equal(2, schedule.WeeklyWindows["sat"].Count);
+
+        AssertInvalid(
+            WithControlField("\"schedule\": { \"enabled\": true, \"startMinute\": 0, \"endMinute\": 60, \"weeklyWindows\": { \"mon\": [ { \"startMinute\": 0, \"endMinute\": 1440 } ] } }"),
+            "Schedule window is out of range");
+    }
+
+    [Fact]
+    public void AutoModesParsesValidEntriesAndDropsMalformed()
+    {
+        var json = WithControlField(
+            "\"autoModes\": [ { \"modeId\": \"homework\", \"days\": [ \"mon\", \"wed\" ], \"startMinute\": 900, \"endMinute\": 1080 }, { \"modeId\": \"\", \"days\": [ \"tue\" ], \"startMinute\": 0, \"endMinute\": 60 }, { \"modeId\": \"bed\", \"days\": [], \"startMinute\": 0, \"endMinute\": 60 } ]");
+        var result = ParseOk(json);
+        var autoModes = result.Snapshot!.AutoModes;
+        Assert.NotNull(autoModes);
+        Assert.Single(autoModes!);
+        Assert.Equal("homework", autoModes[0].ModeId);
+        Assert.Equal(new[] { "mon", "wed" }, autoModes[0].Days);
+        Assert.Equal(900, autoModes[0].StartMinute);
+        Assert.Equal(1080, autoModes[0].EndMinute);
+    }
+
+    [Fact]
+    public void SiteRulesParsesDomainBlockedLimitAndWindow()
+    {
+        var key = PackageKeys.Encode("youtube.com");
+        var json = WithControlField(
+            $"\"siteRules\": {{ \"{key}\": {{ \"domain\": \"YouTube.com\", \"blocked\": false, \"dailyLimitMinutes\": 45, \"startMinute\": 960, \"endMinute\": 1140 }} }}");
+        var result = ParseOk(json);
+        var siteRules = result.Snapshot!.SiteRules;
+        Assert.NotNull(siteRules);
+        Assert.True(siteRules!.TryGetValue("youtube.com", out var rule));
+        Assert.Equal("youtube.com", rule!.Domain);
+        Assert.False(rule.Blocked);
+        Assert.Equal(45, rule.DailyLimitMinutes);
+        Assert.Equal(960, rule.StartMinute);
+        Assert.Equal(1140, rule.EndMinute);
+    }
+
+    [Fact]
+    public void StrictFocusGuardFlagsAndBonusParseWhenPresent()
+    {
+        var appKey = PackageKeys.Encode("com.youtube.tv");
+        var json = WithControlField(
+            "\"strictFocus\": { \"enabled\": true, \"until\": 1710003600000, \"challengeRequired\": false },\n" +
+            "\"guardFlags\": { \"safeSearch\": true, \"blockPortableApps\": true, \"blockUsbExecution\": false, \"dnsProxy\": true, \"pomodoroMinutes\": 25 },\n" +
+            $"\"bonus\": {{ \"deviceBonusMinutes\": 30, \"appBonusMinutes\": {{ \"{appKey}\": 15 }}, \"dayKey\": \"2026-12-14\" }}");
+
+        var snapshot = ParseOk(json).Snapshot!;
+        Assert.NotNull(snapshot.StrictFocus);
+        Assert.True(snapshot.StrictFocus!.Enabled);
+        Assert.Equal(1710003600000L, snapshot.StrictFocus.Until);
+        Assert.False(snapshot.StrictFocus.ChallengeRequired);
+
+        Assert.NotNull(snapshot.GuardFlags);
+        Assert.True(snapshot.GuardFlags!.SafeSearch);
+        Assert.True(snapshot.GuardFlags.BlockPortableApps);
+        Assert.False(snapshot.GuardFlags.BlockUsbExecution);
+        Assert.True(snapshot.GuardFlags.DnsProxy);
+        Assert.Equal(25, snapshot.GuardFlags.PomodoroMinutes);
+
+        Assert.NotNull(snapshot.Bonus);
+        Assert.Equal(30, snapshot.Bonus!.DeviceBonusMinutes);
+        Assert.Equal("2026-12-14", snapshot.Bonus.DayKey);
+        Assert.Equal(15, snapshot.Bonus.AppBonusMinutes!["com.youtube.tv"]);
+    }
+
+    [Fact]
+    public void NewConstantsAndPathsMatchSpec()
+    {
+        Assert.Equal("captureSnapshot", PolicyConstants.COMMAND_CAPTURE_SNAPSHOT);
+        Assert.Equal("grantBonus", PolicyConstants.COMMAND_GRANT_BONUS);
+        Assert.Equal("devices/d1/diagnostics/hardening", FirebasePaths.DeviceDiagnosticsHardening("d1"));
+        Assert.Equal("devices/d1/diagnostics/snapshot", FirebasePaths.DeviceDiagnosticsSnapshot("d1"));
+        Assert.Equal("devices/d1/diagnostics/dnsQueries", FirebasePaths.DeviceDiagnosticsDnsQueries("d1"));
+        Assert.Equal("devices/d1/security/recoveryHashes", FirebasePaths.DeviceSecurityRecoveryHashes("d1"));
+        Assert.Equal("devices/d1/control/v2/autoModes", FirebasePaths.DeviceControlV2AutoModes("d1"));
+        Assert.Equal("devices/d1/control/v2/siteRules", FirebasePaths.DeviceControlV2SiteRules("d1"));
+        Assert.Equal("devices/d1/control/v2/strictFocus", FirebasePaths.DeviceControlV2StrictFocus("d1"));
+        Assert.Equal("devices/d1/control/v2/guardFlags", FirebasePaths.DeviceControlV2GuardFlags("d1"));
+        Assert.Equal("devices/d1/control/v2/bonus", FirebasePaths.DeviceControlV2Bonus("d1"));
     }
 }

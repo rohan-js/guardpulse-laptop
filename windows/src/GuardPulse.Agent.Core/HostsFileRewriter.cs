@@ -16,6 +16,28 @@ public static class HostsFileRewriter
     public const string BeginMarker = "# BEGIN GUARDPULSE CONTENT FILTER";
     public const string EndMarker = "# END GUARDPULSE CONTENT FILTER";
 
+    public static readonly IReadOnlyList<string> DohBootstrapDomains = new[]
+    {
+        "dns.google",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "doh.opendns.com",
+        "dns.adguard.com",
+    };
+
+    /// <summary>SafeSearch VIP mappings for Google, Bing, and YouTube Restricted Mode.</summary>
+    public static readonly IReadOnlyDictionary<string, string> SafeSearchDomains =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["google.com"] = "216.239.38.120",
+            ["www.google.com"] = "216.239.38.120",
+            ["bing.com"] = "204.79.197.220",
+            ["www.bing.com"] = "204.79.197.220",
+            ["youtube.com"] = "216.239.38.120",
+            ["www.youtube.com"] = "216.239.38.120",
+        };
+
     /// <summary>One domain per line; comments and blanks ignored. Missing files contribute nothing.</summary>
     public static IReadOnlyList<string> LoadDomains(string blocklistDirectory, string category)
     {
@@ -39,11 +61,15 @@ public static class HostsFileRewriter
         }
     }
 
-    /// <summary>The full marked block (markers included) redirecting every domain to 0.0.0.0. Line endings are LF; ApplyBlock re-emits with the hosts file's dominant ending.</summary>
-    public static string BuildBlock(IReadOnlyDictionary<string, IEnumerable<string>> categoriesToDomains)
+    /// <summary>The full marked block (markers included) redirecting every blocked domain to 0.0.0.0 and optionally enforcing SafeSearch VIPs. Line endings are LF; ApplyBlock re-emits with the hosts file's dominant ending.</summary>
+    public static string BuildBlock(
+        IReadOnlyDictionary<string, IEnumerable<string>> categoriesToDomains,
+        bool includeSafeSearch = false)
     {
         var builder = new StringBuilder();
         builder.Append(BeginMarker).Append('\n');
+        var blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hasEntries = false;
         foreach (var (category, domains) in categoriesToDomains)
         {
             var materialized = domains.ToList();
@@ -52,8 +78,35 @@ public static class HostsFileRewriter
                 continue;
             }
 
+            hasEntries = true;
             builder.Append("# ").Append(category).Append('\n');
             foreach (var domain in materialized)
+            {
+                blockedDomains.Add(domain);
+                builder.Append("0.0.0.0 ").Append(domain).Append('\n');
+            }
+        }
+
+        if (includeSafeSearch)
+        {
+            var safeSearchEntries = SafeSearchDomains
+                .Where(kv => !blockedDomains.Contains(kv.Key))
+                .ToList();
+            if (safeSearchEntries.Count > 0)
+            {
+                hasEntries = true;
+                builder.Append("# safesearch\n");
+                foreach (var (domain, ip) in safeSearchEntries)
+                {
+                    builder.Append(ip).Append(' ').Append(domain).Append('\n');
+                }
+            }
+        }
+
+        if (hasEntries)
+        {
+            builder.Append("# doh-bypass\n");
+            foreach (var domain in DohBootstrapDomains)
             {
                 builder.Append("0.0.0.0 ").Append(domain).Append('\n');
             }
@@ -113,7 +166,8 @@ public static class HostsFileRewriter
                     continue;
                 }
 
-                var isBlockEntry = line.StartsWith("0.0.0.0 ", StringComparison.Ordinal);
+                var isBlockEntry = line.StartsWith("0.0.0.0 ", StringComparison.Ordinal)
+                    || SafeSearchDomains.Values.Any(ip => line.StartsWith(ip + " ", StringComparison.Ordinal));
                 // Category headers are "# " + a single bare word ("# social");
                 // any other comment shape is user content and stops the scan.
                 var isCategoryHeader = line.StartsWith("# ", StringComparison.Ordinal)

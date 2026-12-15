@@ -109,6 +109,18 @@ public class OneVisitUnlocksTests : IDisposable
         Assert.True(unlocks.IsUnlocked("app.a"));
     }
 
+    [Fact]
+    public void LookupAndClear_AreCaseInsensitive()
+    {
+        var unlocks = new OneVisitUnlocks(this.stateDir, new FakeTimeProvider(BaseMs));
+
+        unlocks.Grant(@"C:\Apps\Game.exe");
+
+        Assert.True(unlocks.IsUnlocked(@"c:\apps\game.exe"));
+        Assert.True(unlocks.ClearOneVisit(@"c:\apps\game.exe"));
+        Assert.False(unlocks.IsUnlocked(@"C:\Apps\Game.exe"));
+    }
+
     private static string CreateTempDir()
     {
         var path = Path.Combine(Path.GetTempPath(), "guardpulse-unlocks-tests-" + Guid.NewGuid().ToString("N"));

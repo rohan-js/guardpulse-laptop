@@ -18,7 +18,8 @@ object PinHasher {
     const val LEGACY_VERSION = 1
     const val CURRENT_VERSION = 2
     const val CURRENT_ALGORITHM = "PBKDF2WithHmacSHA256"
-    const val CURRENT_ITERATIONS = 210_000
+    const val MIN_V2_ITERATIONS = 210_000
+    const val CURRENT_ITERATIONS = 600_000
     private const val KEY_LENGTH_BITS = 256
     private val random = SecureRandom()
 
@@ -44,7 +45,7 @@ object PinHasher {
             CURRENT_VERSION -> {
                 if (algorithm != null && algorithm != CURRENT_ALGORITHM) return false
                 val rounds = iterations ?: CURRENT_ITERATIONS
-                if (rounds !in CURRENT_ITERATIONS..1_000_000) return false
+                if (rounds !in MIN_V2_ITERATIONS..1_000_000) return false
                 pbkdf2(pin, salt, rounds)
             }
             else -> return false

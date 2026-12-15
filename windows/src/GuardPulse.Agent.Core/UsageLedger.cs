@@ -7,6 +7,12 @@ using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+/// <summary>Per-app total within a <see cref="DailyUsageSummary"/>.</summary>
+public sealed record DailyUsageApp(string AppKey, long TotalMs);
+
+/// <summary>Per-day usage summary for multi-day charts and diagnostics.</summary>
+public sealed record DailyUsageSummary(string DayKey, long TotalMs, IReadOnlyList<DailyUsageApp> TopApps);
+
 /// <summary>
 /// Persistent per-day usage ledger with millisecond precision, ported in spirit from the TV
 /// agent's UsageTracker/FallbackStateStore (committed sessions + a live open session, with a
@@ -160,9 +166,57 @@ public sealed class UsageLedger
     {
         lock (this.gate)
         {
-            var dayKey = TodayKey();
-            var state = GetDay(dayKey);
-            var result = new Dictionary<string, long>();
+            return UsageMsForDayLocked(TodayKey());
+        }
+    }
+
+    /// <summary>
+    /// Returns per-day usage summaries for the last <paramref name="days"/> local calendar days
+    /// ending today (oldest first), including total usage and top apps for 7d/30d charts and diagnostics.
+    /// </summary>
+    public IReadOnlyList<DailyUsageSummary> GetDailyTotalsLastNDays(int days, int topAppsLimit = 5)
+    {
+        if (days <= 0)
+        {
+            return Array.Empty<DailyUsageSummary>();
+        }
+
+        lock (this.gate)
+        {
+            var localToday = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeMilliseconds(NowMs()), this.time.LocalTimeZone).Date;
+            var summaries = new List<DailyUsageSummary>(days);
+            for (var offset = days - 1; offset >= 0; offset--)
+            {
+                var dayKey = localToday.AddDays(-offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var perApp = UsageMsForDayLocked(dayKey);
+                long totalMs = 0;
+                foreach (var ms in perApp.Values)
+                {
+                    totalMs += ms;
+                }
+
+                var topApps = topAppsLimit <= 0 || perApp.Count == 0
+                    ? (IReadOnlyList<DailyUsageApp>)Array.Empty<DailyUsageApp>()
+                    : perApp
+                        .Where(kv => kv.Value > 0)
+                        .OrderByDescending(kv => kv.Value)
+                        .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                        .Take(topAppsLimit)
+                        .Select(kv => new DailyUsageApp(kv.Key, kv.Value))
+                        .ToList();
+
+                summaries.Add(new DailyUsageSummary(dayKey, totalMs, topApps));
+            }
+
+            return summaries;
+        }
+    }
+
+    private Dictionary<string, long> UsageMsForDayLocked(string dayKey)
+    {
+        var result = new Dictionary<string, long>();
+        if (this.days.TryGetValue(dayKey, out var state))
+        {
             foreach (var session in state.Sessions)
             {
                 result.TryGetValue(session.AppKey, out var current);
@@ -175,15 +229,15 @@ public sealed class UsageLedger
                 result.TryGetValue(appKey, out var current);
                 result[appKey] = current + aggregatedMs;
             }
-
-            if (this.open is { } live && live.DayKey == dayKey)
-            {
-                result.TryGetValue(live.AppKey, out var current);
-                result[live.AppKey] = current + LiveElapsedMs(live);
-            }
-
-            return result;
         }
+
+        if (this.open is { } live && live.DayKey == dayKey)
+        {
+            result.TryGetValue(live.AppKey, out var current);
+            result[live.AppKey] = current + LiveElapsedMs(live);
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -228,6 +282,71 @@ public sealed class UsageLedger
         lock (this.gate)
         {
             return GetBlocks(TodayKey()).Contains(appKey);
+        }
+    }
+
+    /// <summary>
+    /// Closes and persists the open session at system suspend so sleep time is not billed
+    /// to whichever app happened to be foreground.
+    /// </summary>
+    public void OnSystemSuspend(long? nowMs = null)
+    {
+        lock (this.gate)
+        {
+            var wall = nowMs ?? NowMs();
+            if (wall > this.lastWallMs)
+            {
+                this.lastWallMs = wall;
+            }
+
+            if (this.open is { } live)
+            {
+                var end = Math.Max(LiveElapsedMs(live) + live.StartMs, wall);
+                var openDay = GetDay(live.DayKey);
+                openDay.Sessions.Add(new Session(live.AppKey, live.StartMs, end));
+                this.open = null;
+                this.markerPending.Add((live.DayKey, openDay.Sessions[^1]));
+                this.dirtyDays.Add(live.DayKey);
+            }
+
+            if (this.dirtyDays.Count > 0)
+            {
+                this.markerPending.Clear();
+                foreach (var dayKey in this.dirtyDays)
+                {
+                    if (this.days.ContainsKey(dayKey))
+                    {
+                        CompactDay(dayKey);
+                        PersistDay(dayKey);
+                    }
+                }
+
+                this.dirtyDays.Clear();
+            }
+
+            TryDeleteFile(Path.Combine(stateDirectory, OpenFileName));
+        }
+    }
+
+    /// <summary>
+    /// Re-anchors the wall-clock and monotonic tick baselines after system resume so sleep
+    /// downtime does not inflate elapsed time or trip rollback detection.
+    /// </summary>
+    public void OnSystemResume(long? nowMs = null)
+    {
+        lock (this.gate)
+        {
+            var wall = nowMs ?? this.time.GetUtcNow().ToUnixTimeMilliseconds();
+            if (wall > this.lastWallMs)
+            {
+                this.lastWallMs = wall;
+            }
+
+            if (this.open is { } live)
+            {
+                var elapsed = Math.Max(0L, this.lastWallMs - live.StartMs);
+                this.open = live with { StartTicks = Math.Max(0L, MonotonicTicks() - elapsed) };
+            }
         }
     }
 
@@ -383,6 +502,7 @@ public sealed class UsageLedger
 
         PruneOldDays();
         RestoreOpenSession();
+        _ = NowMs();
     }
 
     /// <summary>
@@ -419,10 +539,11 @@ public sealed class UsageLedger
             // billed (an overnight +10h on the shutdown-day app). A small grace
             // absorbs a paused-but-alive gap.
             const long DowntimeGraceMs = 120_000;
-            if (m.LastSeenMs > 0 && m.S > 0 && m.LastSeenMs - m.S > DowntimeGraceMs)
+            var clampedLastSeen = Math.Max(m.S, m.LastSeenMs);
+            if (m.LastSeenMs > 0 && m.S > 0 && NowMs() - clampedLastSeen > DowntimeGraceMs)
             {
                 var state = GetDay(m.DayKey);
-                state.Sessions.Add(new Session(m.K, m.S, m.LastSeenMs));
+                state.Sessions.Add(new Session(m.K, m.S, clampedLastSeen));
                 this.dirtyDays.Add(m.DayKey);
                 marker = null; // session closed; do not resume
             }
