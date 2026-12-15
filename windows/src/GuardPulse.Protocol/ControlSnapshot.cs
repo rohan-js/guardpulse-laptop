@@ -109,7 +109,7 @@ namespace GuardPulse.Protocol
         bool SafeSearch = false,
         bool BlockPortableApps = false,
         bool BlockUsbExecution = false,
-        bool DnsProxy = true,
+        bool DnsProxy = false,
         int PomodoroMinutes = 0);
 
     /// <summary>Temporary bonus screen-time grants for a given day.</summary>

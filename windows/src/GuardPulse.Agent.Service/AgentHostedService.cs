@@ -190,6 +190,10 @@ public sealed partial class AgentHostedService(
             // encrypted local store in its constructor, so re-applying it now strips any stale
             // entries. Safe to call before listeners attach; a null snapshot (fresh device) is
             // a no-op.
+            // Always ensure any leftover loopback DNS adapter override or firewall block
+            // rule from earlier builds is cleanly restored on startup.
+            _ = RunSafeAsync("dns-adapter-restore-startup", () => _dnsAdapter.RestoreAsync(_ct));
+
             if (_syncEngine.LastValidSnapshot != null)
             {
                 ApplyContentFilterHosts(_syncEngine.LastValidSnapshot);
@@ -1041,7 +1045,7 @@ public sealed partial class AgentHostedService(
             var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
             BrowserPolicyManager.ApplySafeSearchPolicies(includeSafeSearch);
 
-            var wantDnsProxy = snapshot.GuardFlags?.DnsProxy != false;
+            var wantDnsProxy = false;
             var curatedCategories = categories.Values.SelectMany(v => v).ToList();
             var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
 

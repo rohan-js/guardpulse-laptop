@@ -1086,7 +1086,7 @@ public static class ControlProtocol
         var safeSearch = GetBool(element, "safeSearch") ?? false;
         var blockPortableApps = GetBool(element, "blockPortableApps") ?? false;
         var blockUsbExecution = GetBool(element, "blockUsbExecution") ?? false;
-        var dnsProxy = GetBool(element, "dnsProxy") ?? true;
+        var dnsProxy = GetBool(element, "dnsProxy") ?? false;
         var rawPomodoro = GetLong(element, "pomodoroMinutes") ?? 0L;
         var pomodoroMinutes = rawPomodoro >= 0 && rawPomodoro <= PolicyConstants.MAX_DAILY_LIMIT_MINUTES
             ? (int)rawPomodoro

@@ -162,7 +162,7 @@ data class ControlGuardFlags(
     val safeSearch: Boolean = false,
     val blockPortableApps: Boolean = false,
     val blockUsbExecution: Boolean = false,
-    val dnsProxy: Boolean = true,
+    val dnsProxy: Boolean = false,
     val pomodoroMinutes: Int = 0
 ) {
     fun toFirebaseMap(): Map<String, Any?> = mapOf(
@@ -692,7 +692,7 @@ object ControlProtocol {
             val safeSearch = snapshot.child("safeSearch").getValue(Boolean::class.java) ?: false
             val blockPortableApps = snapshot.child("blockPortableApps").getValue(Boolean::class.java) ?: false
             val blockUsbExecution = snapshot.child("blockUsbExecution").getValue(Boolean::class.java) ?: false
-            val dnsProxy = snapshot.child("dnsProxy").getValue(Boolean::class.java) ?: true
+            val dnsProxy = snapshot.child("dnsProxy").getValue(Boolean::class.java) ?: false
             val rawPomodoro = snapshot.child("pomodoroMinutes").getValue(Long::class.java) ?: 0L
             val pomodoroMinutes = if (rawPomodoro in 0L..1440L) {
                 rawPomodoro.toInt()

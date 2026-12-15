@@ -801,7 +801,7 @@ function parseControl(raw){
         safeSearch: bool(root.guardFlags.safeSearch) === true,
         blockPortableApps: bool(root.guardFlags.blockPortableApps) === true,
         blockUsbExecution: bool(root.guardFlags.blockUsbExecution) === true,
-        dnsProxy: bool(root.guardFlags.dnsProxy) !== false,
+        dnsProxy: bool(root.guardFlags.dnsProxy) === true,
         pomodoroMinutes: (rawPom >= 0 && rawPom <= 240) ? rawPom : 0,
       };
     }
@@ -1158,7 +1158,7 @@ async function composeDeviceState(deviceId){
     autoModes: snapshot && snapshot.autoModes ? snapshot.autoModes : [],
     siteRules: snapshot && snapshot.siteRules ? snapshot.siteRules : {},
     strictFocus: snapshot && snapshot.strictFocus ? snapshot.strictFocus : { enabled: false, until: 0, challengeRequired: true },
-    guardFlags: snapshot && snapshot.guardFlags ? snapshot.guardFlags : { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 },
+    guardFlags: snapshot && snapshot.guardFlags ? snapshot.guardFlags : { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: false, pomodoroMinutes: 0 },
     bonus: snapshot && snapshot.bonus ? snapshot.bonus : { deviceBonusMinutes: 0, appBonusMinutes: null, dayKey: null },
     contentFilter: snapshot && snapshot.contentFilter ? snapshot.contentFilter : null,
     usage,
@@ -1300,7 +1300,7 @@ async function writeControl(deviceId, patch, kind, target, extraPaths){
           STATE.autoModes = parsed.snapshot.autoModes || [];
           STATE.siteRules = parsed.snapshot.siteRules || {};
           STATE.strictFocus = parsed.snapshot.strictFocus || { enabled: false, until: 0, challengeRequired: true };
-          STATE.guardFlags = parsed.snapshot.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 };
+          STATE.guardFlags = parsed.snapshot.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: false, pomodoroMinutes: 0 };
           STATE.bonus = parsed.snapshot.bonus || { deviceBonusMinutes: 0, appBonusMinutes: null, dayKey: null };
         }
       }
@@ -2995,7 +2995,7 @@ function render(){
     + '<button class="mini"' + dis + ' onclick="saveSiteRule()">Save rule</button></div></div>';
 
   // Guard Flags
-  const gf = s.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: true, pomodoroMinutes: 0 };
+  const gf = s.guardFlags || { safeSearch: false, blockPortableApps: false, blockUsbExecution: false, dnsProxy: false, pomodoroMinutes: 0 };
   const gfItems = [
     ["safeSearch", "SafeSearch"],
     ["blockPortableApps", "Block Portable Apps"],
