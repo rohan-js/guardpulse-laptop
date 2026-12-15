@@ -116,6 +116,30 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             attachDeviceList()
             resumePairRequestObserver()
         }
+        fetchLatestLaptopVersion()
+    }
+
+    private fun fetchLatestLaptopVersion() {
+        viewModelScope.launch {
+            val latest = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val conn = java.net.URL("https://github.com/rohan-js/guardpulse-laptop/releases/latest/download/manifest.json")
+                        .openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 5000
+                    conn.instanceFollowRedirects = true
+                    conn.inputStream.bufferedReader().use { reader ->
+                        val body = reader.readText()
+                        org.json.JSONObject(body).optString("version", "").trim().takeIf { it.isNotEmpty() }
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (!latest.isNullOrBlank()) {
+                setState { it.copy(latestLaptopVersion = latest) }
+            }
+        }
     }
 
     fun signIn(email: String, password: String) {
@@ -672,6 +696,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 setState { it.copy(snapshot = value) }
             override fun onDnsQueries(value: List<DnsQueryLog>) =
                 setState { it.copy(dnsQueries = value) }
+
+            override fun onAppVersion(version: String?) =
+                setState { it.copy(appVersion = version) }
             override fun onActivityCurrent(value: DeviceActivity?) = setState { it.copy(activityCurrent = value) }
             override fun onActivityHistory(value: List<ActivityHistoryEntry>) = setState { it.copy(activityHistory = value) }
 
@@ -785,6 +812,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 hardening = null,
                 snapshot = null,
                 dnsQueries = emptyList(),
+                appVersion = null,
                 optimisticPolicies = emptyMap(),
                 modes = emptyList(),
                 activeMode = ActiveMode(),
@@ -828,6 +856,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 hardening = null,
                 snapshot = null,
                 dnsQueries = emptyList(),
+                appVersion = null,
                 optimisticPolicies = emptyMap(),
                 modes = emptyList(),
                 activeMode = ActiveMode(),

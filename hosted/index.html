@@ -1076,7 +1076,7 @@ async function composeDeviceState(deviceId){
     syncApplied, syncDesired, syncRuntime, security,
     unlocks, tamper, rawCustomSites, ud, activity, history,
     rawCoOwners, rawDiagLogs,
-    rawDiagHardening, rawDiagSnapshot, rawDiagDnsQueries,
+    rawDiagHardening, rawDiagSnapshot, rawDiagDnsQueries, rawMeta,
   ] = await Promise.all([
     getRaw(deviceId, "control", "devices/" + deviceId + "/control/v2", cache),
     getRaw(deviceId, "inventory", "devices/" + deviceId + "/apps", cache),
@@ -1101,6 +1101,7 @@ async function composeDeviceState(deviceId){
     dbGetQuery("devices/" + deviceId + "/diagnostics/dnsQueries", 'orderBy="timestamp"&limitToLast=50')
       .then(raw => (raw && raw.trim() !== "null") ? JSON.parse(raw) : null)
       .catch(() => null),
+    getRaw(deviceId, "meta", "devices/" + deviceId + "/meta", cache).catch(() => null),
   ]);
   const snapshot = parseControl(rawControl ? JSON.stringify(rawControl) : null).status === "valid"
     ? parseControl(JSON.stringify(rawControl)).snapshot : null;
@@ -1175,6 +1176,7 @@ async function composeDeviceState(deviceId){
     diagnosticsHardening: parseHardening(rawDiagHardening),
     diagnosticsSnapshot: parseSnapshotDiag(rawDiagSnapshot),
     diagnosticsDnsQueries: parseDnsQueries(rawDiagDnsQueries),
+    appVersion: rawMeta && rawMeta.appVersion ? str(rawMeta.appVersion) : null,
   };
 }
 
@@ -3059,6 +3061,8 @@ function render(){
   const dLogs = s.diagnosticsLogs;
   html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("sync", 15) + 'Remote Diagnostics</h3>'
     + '<div class="row" style="margin-bottom:8px;gap:8px"><button' + dis + ' onclick="fetchLogs()">Fetch Logs</button><button' + dis + ' onclick="checkUpdate()">Check Update</button>'
+    + (s.appVersion ? ' <span class="chip">Laptop v' + escapeHtml(s.appVersion) + '</span>' : '')
+    + (window.__latestLaptopVersion ? ' <span class="chip">Latest v' + escapeHtml(window.__latestLaptopVersion) + '</span>' : '')
     + (dLogs && dLogs.updatedAt ? ' <span class="muted small">Updated ' + escapeHtml(fmtAge(dLogs.updatedAt)) + '</span>' : '')
     + '</div>'
     + (dLogs && dLogs.logs ? '<pre class="mono small" style="max-height:200px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px;margin:0;white-space:pre-wrap;word-break:break-word">' + escapeHtml(dLogs.logs) + '</pre>' : '<p class="muted small" style="margin:0">No remote logs fetched yet.</p>')

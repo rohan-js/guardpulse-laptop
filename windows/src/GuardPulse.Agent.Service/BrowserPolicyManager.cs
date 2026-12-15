@@ -26,11 +26,13 @@ public static class BrowserPolicyManager
 
     public static void ApplyUrlBlocklist(IEnumerable<string> rawUrls)
     {
-        var removedAny = false;
+        var patterns = rawUrls
+            .SelectMany(ToBrowserPatterns)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        // 1. Keep System DNS enforced (DnsOverHttpsMode = off) and remove any legacy
-        // URLBlocklist entries so browsers never cache a stale "blocked by your
-        // administrator" error after the parent unblocks a site.
+        // 1. Apply to Chromium browsers (Chrome, Edge, Brave, Opera, Vivaldi)
         foreach (var basePath in ChromiumPolicyPaths)
         {
             try
@@ -39,19 +41,34 @@ public static class BrowserPolicyManager
                 if (baseKey == null) continue;
 
                 // Force the system resolver: with Secure DNS (DoH) enabled the browser
-                // resolves names over HTTPS and LocalDnsProxy/hosts are bypassed.
+                // resolves names over HTTPS and the hosts-file block is bypassed.
                 baseKey.SetValue("DnsOverHttpsMode", "off", RegistryValueKind.String);
 
-                if (baseKey.OpenSubKey("URLBlocklist") is not null)
+                if (patterns.Count == 0)
                 {
                     baseKey.DeleteSubKeyTree("URLBlocklist", throwOnMissingSubKey: false);
-                    removedAny = true;
+                    continue;
+                }
+
+                using var blockKey = baseKey.CreateSubKey("URLBlocklist");
+                if (blockKey == null) continue;
+
+                // Clear old values to avoid stale entries
+                foreach (var valName in blockKey.GetValueNames())
+                {
+                    blockKey.DeleteValue(valName, false);
+                }
+
+                // Write entries: 1, 2, 3...
+                for (var i = 0; i < patterns.Count; i++)
+                {
+                    blockKey.SetValue((i + 1).ToString(), patterns[i], RegistryValueKind.String);
                 }
             }
             catch { }
         }
 
-        // 2. Apply to Mozilla Firefox (DoH off + remove legacy WebsiteFilter)
+        // 2. Apply to Mozilla Firefox (WebsiteFilter + DoH off)
         try
         {
             using var ffBase = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox");
@@ -67,24 +84,31 @@ public static class BrowserPolicyManager
                     dohKey.SetValue("Locked", 1, RegistryValueKind.DWord);
                 }
 
-                if (ffBase.OpenSubKey("WebsiteFilter") is not null)
+                var ffPatterns = rawUrls
+                    .SelectMany(ToFirefoxPatterns)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (ffPatterns.Count == 0)
                 {
                     ffBase.DeleteSubKeyTree("WebsiteFilter", throwOnMissingSubKey: false);
-                    removedAny = true;
+                }
+                else
+                {
+                    using var filterKey = ffBase.CreateSubKey("WebsiteFilter");
+                    filterKey?.SetValue("Block", ffPatterns.ToArray(), RegistryValueKind.MultiString);
                 }
             }
         }
         catch { }
 
-        // Notify running Chromium browsers once when clearing legacy URLBlocklist keys.
-        if (removedAny)
+        // Notify running Chromium browsers to reload machine Group Policy immediately.
+        try
         {
-            try
-            {
-                NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
-            }
-            catch { }
+            NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
         }
+        catch { }
     }
 
     /// <summary>

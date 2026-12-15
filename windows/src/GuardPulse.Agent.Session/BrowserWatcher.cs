@@ -290,10 +290,8 @@ public sealed class BrowserWatcher : IDisposable
                 }
             }
 
-            // Real-time enforcement must not depend on which app is foreground:
-            // walk EVERY tracked browser window (background included) and close
-            // any whose active URL matches the blocked-site rules.
-            await EnforceTabRulesAcrossWindowsAsync().ConfigureAwait(true);
+            // Tab closing and address-bar redirecting disabled: BrowserWatcher runs strictly
+            // read-only for URL/title telemetry while URLBlocklist/hosts handle site blocking.
         }
         catch (Exception)
         {

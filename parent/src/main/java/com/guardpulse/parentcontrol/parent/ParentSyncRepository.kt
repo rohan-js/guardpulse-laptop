@@ -50,6 +50,7 @@ class ParentSyncRepository(
         fun onHardening(value: HardeningReportState?)
         fun onSnapshot(value: ScreenSnapshotState?)
         fun onDnsQueries(value: List<DnsQueryLog>)
+        fun onAppVersion(version: String?)
         fun onError(message: String)
     }
 
@@ -242,6 +243,9 @@ class ParentSyncRepository(
         val observer = currentObserver ?: return
         retentionCleaner.cleanup(deviceId, nowProvider())
 
+        observe(FirebasePaths.deviceMeta(deviceId), observer, keepSynced = false) { snapshot ->
+            observer.onAppVersion(snapshot.child("appVersion").getValue(String::class.java))
+        }
         observe(FirebasePaths.deviceApps(deviceId), observer) { snapshot ->
             observer.onApps(snapshot.children.mapNotNull { child ->
                 val packageName = child.packageName() ?: return@mapNotNull null

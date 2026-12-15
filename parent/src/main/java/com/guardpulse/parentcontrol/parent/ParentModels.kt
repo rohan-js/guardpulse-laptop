@@ -17,7 +17,8 @@ data class ParentDevice(
     // "parentPin" when the last offline marker was a PIN-verified uninstall:
     // the device went dark BY DESIGN, so the phone shows the neutral card
     // instead of the red tamper alarm.
-    val stoppedBy: String? = null
+    val stoppedBy: String? = null,
+    val appVersion: String? = null
 )
 
 data class ParentApp(
@@ -273,6 +274,8 @@ data class ParentSyncUiState(
     val snapshot: ScreenSnapshotState? = null,
     val dnsQueries: List<DnsQueryLog> = emptyList(),
     val monitorServiceRunning: Boolean = false,
+    val appVersion: String? = null,
+    val latestLaptopVersion: String? = null,
     val message: String? = null
 )
 

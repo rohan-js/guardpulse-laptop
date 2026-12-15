@@ -553,13 +553,19 @@ private fun CoParentAccessCard(
 private fun RemoteDiagnosticsCard(
     logs: String?,
     updatedAt: Long?,
+    appVersion: String?,
+    latestVersion: String?,
     onFetchDiagnosticsLogs: () -> Unit,
     onCheckUpdate: () -> Unit
 ) {
     GuardCard {
         Text("Remote Diagnostics", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
         Text(
-            "Request recent service logs from the laptop to troubleshoot sync or enforcement issues.",
+            buildString {
+                append("Request recent service logs or trigger an instant OTA update.")
+                if (!appVersion.isNullOrBlank()) append(" Installed: v$appVersion.")
+                if (!latestVersion.isNullOrBlank()) append(" Latest: v$latestVersion.")
+            },
             color = TextMuted,
             modifier = Modifier.padding(top = 6.dp)
         )
@@ -840,8 +846,45 @@ internal fun SecurityTab(
             }
         }
         item {
+            val currentVer = syncState.appVersion
+            val latestVer = syncState.latestLaptopVersion
+            val updateAvailable = isNewerLaptopVersion(currentVer, latestVer)
+            if (updateAvailable && latestVer != null) {
+                GuardCard {
+                    Text(
+                        "Update Available: v$latestVer",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = GuardNavy,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        if (!currentVer.isNullOrBlank()) {
+                            "Laptop is on v$currentVer. Tap below to install v$latestVer immediately."
+                        } else {
+                            "A newer version (v$latestVer) is available. Tap below to update."
+                        },
+                        color = TextMuted,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                    Button(
+                        onClick = onCheckUpdate,
+                        colors = ButtonDefaults.buttonColors(containerColor = ActionBlue),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)
+                    ) {
+                        Text("Update Laptop Now (v$latestVer)")
+                    }
+                }
+            }
+        }
+        item {
             GuardCard {
                 Text("Protection Health", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+                RuntimeRow(
+                    "Laptop Version",
+                    syncState.appVersion?.let { "v$it" } ?: "Unknown",
+                    !syncState.appVersion.isNullOrBlank()
+                )
                 RuntimeRow("Enforcement Mode", security.enforcementMode, security.enforcementMode != PolicyConstants.ENFORCEMENT_UNPROTECTED)
                 RuntimeRow(if (security.deviceAdminSetupAvailable) "Device Admin" else "Device Admin unavailable", if (security.deviceAdmin) "Active" else if (!security.deviceAdminSetupAvailable) "Unavailable" else "Needs setup", security.deviceAdmin || !security.deviceAdminSetupAvailable)
                 RuntimeRow("Accessibility", if (security.accessibility) "Active" else "Needs action", security.accessibility)
@@ -1104,7 +1147,14 @@ internal fun SecurityTab(
             CoParentAccessCard(syncState.coOwners, onAddCoOwner, onRemoveCoOwner, onConfirmAction)
         }
         item {
-            RemoteDiagnosticsCard(syncState.diagnosticsLogs, syncState.diagnosticsUpdatedAt, onFetchDiagnosticsLogs, onCheckUpdate)
+            RemoteDiagnosticsCard(
+                syncState.diagnosticsLogs,
+                syncState.diagnosticsUpdatedAt,
+                syncState.appVersion,
+                syncState.latestLaptopVersion,
+                onFetchDiagnosticsLogs,
+                onCheckUpdate
+            )
         }
         item {
             val allowlistControlsEnabled = syncState.controlAvailability == ControlAvailability.VALID
@@ -1843,4 +1893,19 @@ internal fun EventsTab(tamperEvents: List<TamperEvent>) {
             }
         }
     }
+}
+
+internal fun isNewerLaptopVersion(current: String?, latest: String?): Boolean {
+    if (latest.isNullOrBlank()) return false
+    if (current.isNullOrBlank()) return true
+    val curParts = current.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+    val latParts = latest.trim().removePrefix("v").split('.').map { it.toIntOrNull() ?: 0 }
+    val len = maxOf(curParts.size, latParts.size)
+    for (i in 0 until len) {
+        val c = curParts.getOrElse(i) { 0 }
+        val l = latParts.getOrElse(i) { 0 }
+        if (l > c) return true
+        if (l < c) return false
+    }
+    return false
 }
