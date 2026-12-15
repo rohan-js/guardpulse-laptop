@@ -553,6 +553,7 @@ const POLICY = {
   COMMAND_FETCH_LOGS: "fetchLogs",
   COMMAND_CAPTURE_SNAPSHOT: "captureSnapshot",
   COMMAND_GRANT_BONUS: "grantBonus",
+  COMMAND_CHECK_UPDATE: "checkUpdate",
   UNLOCK_PENDING: "pending", UNLOCK_APPROVED: "approved", UNLOCK_DENIED: "denied", UNLOCK_EXPIRED: "expired",
   UNLOCK_APPROVAL_ONE_VISIT: "oneVisit", UNLOCK_APPROVAL_TIMED: "timed",
   SYNC_STATUS_APPLIED: "applied", SYNC_STATUS_FAILED: "failed",
@@ -2034,6 +2035,9 @@ const toggleContentFilter = withBusy("toggleContentFilter", async (cat, on) => {
 const fetchLogs = withBusy("fetchLogs", async () => {
   await devicePost("command", { type: POLICY.COMMAND_FETCH_LOGS }, "Fetch logs");
 });
+const checkUpdate = withBusy("checkUpdate", async () => {
+  await devicePost("command", { type: POLICY.COMMAND_CHECK_UPDATE }, "Check for update");
+});
 function localDayKey(){
   const d = new Date(serverNow());
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
@@ -3054,7 +3058,7 @@ function render(){
   // Remote Diagnostics (fetchLogs command + diagnostics/logs)
   const dLogs = s.diagnosticsLogs;
   html += '<div class="rule-sec span2"><h3 class="sec-title">' + icon("sync", 15) + 'Remote Diagnostics</h3>'
-    + '<div class="row" style="margin-bottom:8px"><button' + dis + ' onclick="fetchLogs()">Fetch Logs</button>'
+    + '<div class="row" style="margin-bottom:8px;gap:8px"><button' + dis + ' onclick="fetchLogs()">Fetch Logs</button><button' + dis + ' onclick="checkUpdate()">Check Update</button>'
     + (dLogs && dLogs.updatedAt ? ' <span class="muted small">Updated ' + escapeHtml(fmtAge(dLogs.updatedAt)) + '</span>' : '')
     + '</div>'
     + (dLogs && dLogs.logs ? '<pre class="mono small" style="max-height:200px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px;margin:0;white-space:pre-wrap;word-break:break-word">' + escapeHtml(dLogs.logs) + '</pre>' : '<p class="muted small" style="margin:0">No remote logs fetched yet.</p>')

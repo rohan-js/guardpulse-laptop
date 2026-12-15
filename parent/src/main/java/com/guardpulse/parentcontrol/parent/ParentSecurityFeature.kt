@@ -553,7 +553,8 @@ private fun CoParentAccessCard(
 private fun RemoteDiagnosticsCard(
     logs: String?,
     updatedAt: Long?,
-    onFetchDiagnosticsLogs: () -> Unit
+    onFetchDiagnosticsLogs: () -> Unit,
+    onCheckUpdate: () -> Unit
 ) {
     GuardCard {
         Text("Remote Diagnostics", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
@@ -570,15 +571,27 @@ private fun RemoteDiagnosticsCard(
                 modifier = Modifier.padding(top = 8.dp)
             )
         }
-        Button(
-            onClick = onFetchDiagnosticsLogs,
-            colors = ButtonDefaults.buttonColors(containerColor = ActionBlue),
-            shape = RoundedCornerShape(50),
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
         ) {
-            Icon(Icons.Outlined.Refresh, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("Fetch Logs")
+            Button(
+                onClick = onFetchDiagnosticsLogs,
+                colors = ButtonDefaults.buttonColors(containerColor = ActionBlue),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Outlined.Refresh, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Fetch Logs")
+            }
+            OutlinedButton(
+                onClick = onCheckUpdate,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Text("Check Update")
+            }
         }
         Box(
             modifier = Modifier
@@ -789,6 +802,7 @@ internal fun SecurityTab(
     onAddCoOwner: (String) -> Unit = {},
     onRemoveCoOwner: (String) -> Unit = {},
     onFetchDiagnosticsLogs: () -> Unit = {},
+    onCheckUpdate: () -> Unit = {},
     onUpdateExemptAdmins: (Boolean) -> Unit = {},
     onUpdateDisableTaskManager: (Boolean) -> Unit = {},
     onUpdateAutoModes: (List<ControlAutoModeRule>?) -> Unit = {},
@@ -1090,7 +1104,7 @@ internal fun SecurityTab(
             CoParentAccessCard(syncState.coOwners, onAddCoOwner, onRemoveCoOwner, onConfirmAction)
         }
         item {
-            RemoteDiagnosticsCard(syncState.diagnosticsLogs, syncState.diagnosticsUpdatedAt, onFetchDiagnosticsLogs)
+            RemoteDiagnosticsCard(syncState.diagnosticsLogs, syncState.diagnosticsUpdatedAt, onFetchDiagnosticsLogs, onCheckUpdate)
         }
         item {
             val allowlistControlsEnabled = syncState.controlAvailability == ControlAvailability.VALID

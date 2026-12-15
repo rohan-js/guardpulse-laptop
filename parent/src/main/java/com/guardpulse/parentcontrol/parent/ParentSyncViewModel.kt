@@ -415,6 +415,15 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         ) ?: setMessage("Firebase is unavailable")
     }
 
+    fun checkUpdate() {
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        writer?.checkUpdate(
+            deviceId,
+            onSuccess = { setMessage("Update check requested; laptop will install if newer") },
+            onError = ::setMessage
+        ) ?: setMessage("Firebase is unavailable")
+    }
+
     /** Blocked domains ride the revision pipeline; [registry] (every site ever added) lands in the same atomic write. */
     fun updateCustomBlockedDomains(domains: List<String>, registry: List<String> = emptyList()) {
         state.value.selectedDeviceId ?: return setMessage("Select a TV first")

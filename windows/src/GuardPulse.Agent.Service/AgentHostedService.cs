@@ -233,7 +233,7 @@ public sealed partial class AgentHostedService(
                 IntervalLoopAsync("hardening", TimeSpan.FromMinutes(5), UploadHardeningAsync),
                 IntervalLoopAsync("dns-queries", TimeSpan.FromMinutes(1), UploadDnsQueriesAsync),
                 IntervalLoopAsync("rtdb-prune", TimeSpan.FromDays(1), PruneRtdbNodesAsync),
-                IntervalLoopAsync("update-check", TimeSpan.FromDays(1), CheckForUpdatesAsync));
+                IntervalLoopAsync("update-check", TimeSpan.FromMinutes(30), CheckForUpdatesAsync));
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -2277,6 +2277,10 @@ public sealed partial class AgentHostedService(
 
             case PolicyConstants.COMMAND_CAPTURE_SNAPSHOT:
                 await CaptureAndUploadSnapshotAsync();
+                return;
+
+            case PolicyConstants.COMMAND_CHECK_UPDATE:
+                await CheckForUpdatesAsync();
                 return;
 
             default:

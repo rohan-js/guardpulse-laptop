@@ -1834,6 +1834,15 @@ test("commands allow captureSnapshot and grantBonus", async () => {
       status: "pending",
     })
   );
+
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/commands/cmdUpdate").set({
+      type: "checkUpdate",
+      requestedBy: "parentUid",
+      createdAt: 3,
+      status: "pending",
+    })
+  );
 });
 
 test("diagnostics hardening, snapshot, and dnsQueries permissions and validation", async () => {

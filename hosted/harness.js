@@ -387,6 +387,9 @@ function check(name, cond){
   await GP.sendCommand("dev1", "fetchLogs");
   const fetchCmd = Object.values(getNode("devices/dev1/commands") || {}).find(c => c && c.type === "fetchLogs");
   check("fetchLogs command shape", !!(fetchCmd && fetchCmd.status === "pending" && fetchCmd.requestedBy === "uid-parent"));
+  await GP.sendCommand("dev1", "checkUpdate");
+  const updCmd = Object.values(getNode("devices/dev1/commands") || {}).find(c => c && c.type === "checkUpdate");
+  check("checkUpdate command shape", !!(updCmd && updCmd.status === "pending" && updCmd.requestedBy === "uid-parent"));
   setIn(store, splitPath("devices/dev1/diagnostics/logs"), { logs: "line1\nline2", updatedAt: now });
   delete GP.devCache.dev1;
   const composed3 = await GP.composeDeviceState("dev1");

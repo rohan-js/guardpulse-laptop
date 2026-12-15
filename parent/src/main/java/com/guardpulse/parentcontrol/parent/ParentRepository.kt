@@ -603,6 +603,20 @@ class ParentRepository(
         )
     }
 
+    fun checkUpdate(
+        deviceId: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        sendCommand(
+            deviceId,
+            PolicyConstants.COMMAND_CHECK_UPDATE,
+            packageName = null,
+            onSuccess = onSuccess,
+            onError = onError
+        )
+    }
+
     fun captureSnapshot(
         deviceId: String,
         onSuccess: () -> Unit,

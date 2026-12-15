@@ -24,6 +24,7 @@ object PolicyConstants {
     const val COMMAND_FETCH_LOGS = "fetchLogs"
     const val COMMAND_CAPTURE_SNAPSHOT = "captureSnapshot"
     const val COMMAND_GRANT_BONUS = "grantBonus"
+    const val COMMAND_CHECK_UPDATE = "checkUpdate"
 
     const val PLATFORM_ANDROID_TV = "androidTv"
     const val PLATFORM_WINDOWS = "windows"

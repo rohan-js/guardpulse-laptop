@@ -28,6 +28,7 @@ public static class PolicyConstants
     public const string COMMAND_FETCH_LOGS = "fetchLogs";
     public const string COMMAND_CAPTURE_SNAPSHOT = "captureSnapshot";
     public const string COMMAND_GRANT_BONUS = "grantBonus";
+    public const string COMMAND_CHECK_UPDATE = "checkUpdate";
 
     public const string COMMAND_PENDING = "pending";
     public const string COMMAND_RUNNING = "running";
