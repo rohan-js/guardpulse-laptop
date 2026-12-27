@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,7 +44,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Timeline
-import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,11 +65,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.view.WindowCompat
@@ -77,6 +79,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -113,18 +116,20 @@ internal val OutlineSoft = Color(0xFFC5C6CF)
 internal val TextMuted = Color(0xFF44474E)
 internal val AlertRed = Color(0xFFBA1A1A)
 internal val ErrorSoft = Color(0xFFFFDAD6)
-internal val SuccessGreen = Color(0xFF10B981)
+internal val SuccessGreen = Color(0xFF047857)
 internal val SuccessSoft = Color(0xFFDCFCE7)
 
 @Composable
-internal fun visibleUsageClock(initialNow: Long) =
-    produceState(initialValue = initialNow, key1 = Unit) {
-        val serverOffset = initialNow - System.currentTimeMillis()
+internal fun visibleUsageClock(initialNow: Long): State<Long> {
+    val latestServerNow by rememberUpdatedState(initialNow)
+    return produceState(initialValue = initialNow) {
         while (true) {
+            val serverOffset = latestServerNow - System.currentTimeMillis()
             value = System.currentTimeMillis() + serverOffset
             delay(1_000L)
         }
     }
+}
 
 internal fun defaultParentPolicy(packageName: String): ParentPolicy {
     return if (PolicyConstants.isDefaultLocked(packageName)) {
@@ -297,7 +302,12 @@ internal fun ConfirmDialog(
 }
 
 @Composable
-internal fun TopBar(selectedDeviceId: String?, onSignOut: () -> Unit) {
+internal fun TopBar(
+    selectedDeviceId: String?,
+    onOpenSecurity: () -> Unit = {},
+    onOpenDevices: () -> Unit = {},
+    onSignOut: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -312,8 +322,8 @@ internal fun TopBar(selectedDeviceId: String?, onSignOut: () -> Unit) {
             Text(selectedDeviceId ?: "No laptop selected", color = TextMuted, style = MaterialTheme.typography.labelMedium)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = {}) { Icon(Icons.Outlined.Security, contentDescription = "Protection", tint = GuardNavy) }
-            IconButton(onClick = {}) { Icon(Icons.Outlined.Lock, contentDescription = "Settings", tint = GuardNavy) }
+            IconButton(onClick = onOpenSecurity) { Icon(Icons.Outlined.Security, contentDescription = "Security", tint = GuardNavy) }
+            IconButton(onClick = onOpenDevices) { Icon(Icons.Outlined.Laptop, contentDescription = "Devices", tint = GuardNavy) }
             TextButton(onClick = onSignOut) { Text("Sign out", color = AlertRed) }
         }
     }
@@ -327,7 +337,7 @@ internal fun BottomNav(selected: Int, onSelect: (Int) -> Unit) {
             .fillMaxWidth()
             .background(SurfaceTint)
             .navigationBarsPadding()
-            .padding(horizontal = 6.dp, vertical = 10.dp),
+            .padding(horizontal = 6.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceAround,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -335,11 +345,17 @@ internal fun BottomNav(selected: Int, onSelect: (Int) -> Unit) {
             val active = selected == index
             Column(
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(if (active) ActionBlue else Color.Transparent)
-                    .clickable { onSelect(index) }
+                    .selectable(
+                        selected = active,
+                        onClick = { onSelect(index) },
+                        role = Role.Tab
+                    )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
             ) {
                 Icon(
                     imageVector = when (index) {
@@ -349,7 +365,7 @@ internal fun BottomNav(selected: Int, onSelect: (Int) -> Unit) {
                         3 -> Icons.Outlined.Security
                         else -> Icons.Outlined.Lock
                     },
-                    contentDescription = label,
+                    contentDescription = null,
                     tint = if (active) Color.White else TextMuted
                 )
                 Text(label, color = if (active) Color.White else GuardNavy, style = MaterialTheme.typography.labelSmall, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)

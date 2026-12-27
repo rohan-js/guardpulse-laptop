@@ -16,12 +16,17 @@ import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.FirebaseRuntime
 import com.guardpulse.parentcontrol.shared.FirebaseServerClock
+import com.guardpulse.parentcontrol.shared.PinHasher
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private sealed interface ControlOperation {
@@ -52,7 +57,8 @@ private sealed interface ControlOperation {
     data class UpdateCustomBlockedDomains(val domains: List<String>, val registry: List<String>) : ControlOperation
 }
 
-class ParentSyncViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class ParentSyncViewModel @Inject constructor(application: Application) : AndroidViewModel(application) {
     private val auth = FirebaseAuth.getInstance()
     private val serverClock = FirebaseServerClock()
     private val selectionPrefs = application.getSharedPreferences("parent_sync", 0)
@@ -72,6 +78,14 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         )
     )
     val state: StateFlow<ParentSyncUiState> = _state.asStateFlow()
+    private val _serverClockFlow = MutableStateFlow(serverClock.now())
+    val serverClockFlow: StateFlow<Long> = _serverClockFlow.asStateFlow()
+    private val _isOwner = MutableStateFlow(false)
+    val isOwner: StateFlow<Boolean> = _isOwner.asStateFlow()
+
+    private var activeUid: String? = auth.currentUser?.uid
+    private var optimisticBonus: OptimisticBonusEntry? = null
+    private var authTimeoutJob: Job? = null
 
     private var legacyPoliciesLoaded = false
     private var legacyModesLoaded = false
@@ -92,7 +106,13 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private val optimisticPolicyCleanupJobs = mutableMapOf<String, Job>()
 
     private val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-        val signedIn = firebaseAuth.currentUser != null
+        val newUid = firebaseAuth.currentUser?.uid
+        val previousUid = activeUid
+        if (previousUid != null && newUid != null && newUid != previousUid) {
+            clearUserSessionState(preserveMessage = false)
+        }
+        activeUid = newUid
+        val signedIn = newUid != null
         setState { it.copy(signedIn = signedIn, authBusy = false) }
         if (signedIn) {
             attachConnectionObserver()
@@ -112,7 +132,26 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         setState { it.copy(pushReady = GuardPulseMessagingService.isPushAvailable(application)) }
         viewModelScope.launch {
             ParentAlertWorker.isEnabledFlow.collect { running ->
-                setState { it.copy(monitorServiceRunning = running) }
+                setState { it.copy(monitorServiceRunning = running, monitorServiceActive = running) }
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(SERVER_NOW_TICK_MS)
+                val nowWall = System.currentTimeMillis()
+                val nowServer = serverClock.now()
+                _serverClockFlow.value = nowServer
+                val bonusEntry = optimisticBonus
+                if (bonusEntry != null && bonusEntry.expiresAtMs <= nowWall) {
+                    optimisticBonus = null
+                }
+                setState { current ->
+                    current.copy(
+                        serverNow = nowServer,
+                        optimisticPolicies = pruneOptimisticPolicies(current.optimisticPolicies, nowServer),
+                        optimisticPolicyEntries = pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, nowWall)
+                    )
+                }
             }
         }
         if (auth.currentUser != null) {
@@ -124,6 +163,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun fetchLatestLaptopVersion() {
+        setState { it.copy(checkingUpdate = true) }
         viewModelScope.launch {
             val latest = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -140,28 +180,83 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                     null
                 }
             }
-            if (!latest.isNullOrBlank()) {
-                setState { it.copy(latestLaptopVersion = latest) }
+            setState {
+                it.copy(
+                    checkingUpdate = false,
+                    latestLaptopVersion = latest?.takeIf { v -> v.isNotBlank() } ?: it.latestLaptopVersion
+                )
             }
         }
     }
 
     fun signIn(email: String, password: String) {
         if (!validateAuthInput(email, password)) return
-        setState { it.copy(authBusy = true) }
+        startAuthBusy()
         auth.signInWithEmailAndPassword(email.trim(), password)
             .addOnSuccessListener { setMessage("Signed in") }
             .addOnFailureListener { setMessage(it.message) }
-            .addOnCompleteListener { setState { current -> current.copy(authBusy = false) } }
+            .addOnCompleteListener { finishAuthBusy() }
     }
 
     fun createAccount(email: String, password: String) {
         if (!validateAuthInput(email, password)) return
-        setState { it.copy(authBusy = true) }
+        startAuthBusy()
         auth.createUserWithEmailAndPassword(email.trim(), password)
             .addOnSuccessListener { setMessage("Account created") }
             .addOnFailureListener { setMessage(it.message) }
-            .addOnCompleteListener { setState { current -> current.copy(authBusy = false) } }
+            .addOnCompleteListener { finishAuthBusy() }
+    }
+
+    fun sendPasswordReset(email: String) {
+        val trimmed = email.trim()
+        if (trimmed.isBlank()) {
+            setMessage("Enter an email address first")
+            return
+        }
+        startAuthBusy()
+        auth.sendPasswordResetEmail(trimmed)
+            .addOnSuccessListener { setMessage("Password reset email sent") }
+            .addOnFailureListener { setMessage(it.message ?: "Could not send reset email") }
+            .addOnCompleteListener { finishAuthBusy() }
+    }
+
+    fun deleteAccountAndData() {
+        val user = auth.currentUser ?: return setMessage("Sign in before deleting your account")
+        val repository = writer ?: return setMessage("Firebase is unavailable")
+        val devices = state.value.devices
+        startAuthBusy()
+        repository.deleteAccountAndData(
+            uid = user.uid,
+            devices = devices,
+            onSuccess = {
+                finishAuthBusy()
+                ParentAlertWorker.stop(getApplication())
+                syncRepository?.close()
+                setMessage("Account and device links deleted")
+            },
+            onError = { err ->
+                finishAuthBusy()
+                setMessage(err)
+            }
+        )
+    }
+
+    private fun startAuthBusy() {
+        authTimeoutJob?.cancel()
+        setState { it.copy(authBusy = true) }
+        authTimeoutJob = viewModelScope.launch {
+            delay(AUTH_TIMEOUT_MS)
+            if (state.value.authBusy) {
+                setState { it.copy(authBusy = false) }
+                setMessage("Authentication timed out. Check your connection and try again.")
+            }
+        }
+    }
+
+    private fun finishAuthBusy() {
+        authTimeoutJob?.cancel()
+        authTimeoutJob = null
+        setState { current -> current.copy(authBusy = false) }
     }
 
     fun signOut() {
@@ -213,18 +308,48 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         // Optimistic switch: the toggle responds on tap; it is confirmed (cleared)
         // when the laptop acks, or reverts after the TTL if the write never lands.
         val now = serverClock.now()
+        val nowWall = System.currentTimeMillis()
         setState {
             it.copy(
-                optimisticPolicies = it.optimisticPolicies + (packageName to OptimisticPolicy(policy, now))
+                optimisticPolicies = it.optimisticPolicies + (packageName to OptimisticPolicy(policy, now)),
+                optimisticPolicyEntries = it.optimisticPolicyEntries + (
+                    packageName to OptimisticPolicyEntry(
+                        policy = policy,
+                        expiresAtMs = nowWall + OPTIMISTIC_POLICY_TTL_MS
+                    )
+                )
             )
         }
         scheduleOptimisticPolicyCleanup(packageName, now)
         submitControlOperation(ControlOperation.UpdatePolicy(packageName, policy))
     }
 
-    fun setPin(pin: String) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV before setting a PIN")
+    fun setPin(
+        pin: String,
+        currentPin: String? = null,
+        biometricVerified: Boolean = false
+    ) {
+        val current = state.value
+        current.selectedDeviceId ?: return setMessage("Select a TV before setting a PIN")
         pinValidationMessage(pin)?.let { return setMessage(it) }
+        if (current.security.pinConfigured && !biometricVerified) {
+            val existingPin = current.desiredControl?.pin ?: legacyPin ?: current.confirmedControl?.pin
+            if (existingPin != null) {
+                if (currentPin.isNullOrBlank() || !PinHasher.verify(
+                        currentPin,
+                        existingPin.salt,
+                        existingPin.hash,
+                        existingPin.version,
+                        existingPin.algorithm,
+                        existingPin.iterations
+                    )
+                ) {
+                    return setMessage("Current PIN is incorrect")
+                }
+            } else if (currentPin.isNullOrBlank()) {
+                return setMessage("Verify your current PIN or use biometrics before changing the PIN")
+            }
+        }
         submitControlOperation(ControlOperation.SetPin(pin))
     }
 
@@ -411,16 +536,19 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun addCoOwner(coOwnerUid: String) {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val current = state.value
+        val deviceId = current.selectedDeviceId ?: return setMessage("Select a TV first")
         val trimmed = coOwnerUid.trim()
         if (trimmed.isEmpty() || trimmed.length > 128) {
             return setMessage("Enter a valid parent UID")
         }
+        val deviceLabel = current.devices.firstOrNull { it.deviceId == deviceId }?.label
         writer?.addCoOwner(
-            deviceId,
-            trimmed,
+            deviceId = deviceId,
+            coOwnerUid = trimmed,
             onSuccess = { setMessage("Co-parent added") },
-            onError = ::setMessage
+            onError = ::setMessage,
+            deviceLabel = deviceLabel
         ) ?: setMessage("Firebase is unavailable")
     }
 
@@ -692,6 +820,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             override fun onBrowser(value: BrowserState?) = setState { it.copy(browser = value) }
             override fun onCustomSites(value: List<String>) = setState { it.copy(customSites = value) }
             override fun onCoOwners(value: List<String>) = setState { it.copy(coOwners = value) }
+            override fun onCoOwnerEntries(value: List<CoOwnerEntry>) = setState { it.copy(coOwnerEntries = value) }
+            override fun onMessages(value: List<ParentMessage>) = setState { it.copy(messages = value) }
+            override fun onDiagnosticLogs(value: List<DiagnosticLogEntry>) = setState { it.copy(diagnosticLogs = value) }
             override fun onDiagnosticsLogs(logs: String?, updatedAt: Long?) =
                 setState { it.copy(diagnosticsLogs = logs, diagnosticsUpdatedAt = updatedAt) }
             override fun onHardening(value: HardeningReportState?) =
@@ -700,6 +831,12 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 setState { it.copy(snapshot = value) }
             override fun onDnsQueries(value: List<DnsQueryLog>) =
                 setState { it.copy(dnsQueries = value) }
+            override fun onOwnerUid(ownerUid: String?) {
+                val uid = auth.currentUser?.uid
+                val owner = ownerUid != null && ownerUid == uid
+                _isOwner.value = owner
+                setState { it.copy(isOwner = owner) }
+            }
 
             override fun onAppVersion(version: String?) =
                 setState { it.copy(appVersion = version) }
@@ -713,14 +850,33 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             override fun onAppliedRevision(value: com.guardpulse.parentcontrol.shared.SyncAppliedRevision) {
                 val failed = value.status == PolicyConstants.SYNC_STATUS_FAILED
                 if (failed) cancelAllOptimisticPolicyCleanupJobs()
-                setState {
-                    it.copy(
+                setState { current ->
+                    val matchesDesired = current.desiredRevision?.revisionId == value.revisionId
+                    val rolledBackEntries = if (failed) {
+                        val failedTarget = if (matchesDesired) current.desiredRevision?.target else null
+                        current.optimisticPolicyEntries.filterNot { (pkg, entry) ->
+                            entry.revisionId == value.revisionId ||
+                                (matchesDesired && entry.revisionId == null && pkg == failedTarget)
+                        }
+                    } else {
+                        pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, System.currentTimeMillis())
+                    }
+                    if (failed && matchesDesired && current.desiredRevision?.kind == PolicyConstants.REVISION_BONUS) {
+                        val optBonus = optimisticBonus
+                        if (optBonus == null || optBonus.revisionId == null || optBonus.revisionId == value.revisionId) {
+                            optimisticBonus = null
+                        }
+                    }
+                    current.copy(
                         appliedRevision = value,
+                        failedRevisionId = if (failed) value.revisionId else null,
+                        lastSyncError = if (failed) value.error else null,
                         optimisticPolicies = if (failed) {
                             emptyMap()
                         } else {
-                            pruneOptimisticPolicies(it.optimisticPolicies, serverClock.now())
-                        }
+                            pruneOptimisticPolicies(current.optimisticPolicies, serverClock.now())
+                        },
+                        optimisticPolicyEntries = rolledBackEntries
                     )
                 }
                 promoteConfirmedControl()
@@ -786,6 +942,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun resetDeviceLoading(deviceId: String) {
+        writer?.clearQueue()
         legacyPoliciesLoaded = false
         legacyModesLoaded = false
         legacyActiveModeLoaded = false
@@ -800,10 +957,13 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         latestRuntimeStates = emptyMap()
         migrationRequested = false
         pendingControlOperations.clear()
+        optimisticBonus = null
+        _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         setState {
             it.copy(
                 selectedDeviceId = deviceId,
+                isOwner = false,
                 apps = emptyMap(),
                 policies = emptyMap(),
                 states = emptyMap(),
@@ -811,6 +971,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 browser = null,
                 customSites = emptyList(),
                 coOwners = emptyList(),
+                coOwnerEntries = emptyList(),
+                messages = emptyList(),
+                diagnosticLogs = emptyList(),
                 diagnosticsLogs = null,
                 diagnosticsUpdatedAt = null,
                 hardening = null,
@@ -818,6 +981,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 dnsQueries = emptyList(),
                 appVersion = null,
                 optimisticPolicies = emptyMap(),
+                optimisticPolicyEntries = emptyMap(),
+                failedRevisionId = null,
+                lastSyncError = null,
                 modes = emptyList(),
                 activeMode = ActiveMode(),
                 safeMode = SafeModeState(),
@@ -842,12 +1008,16 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun clearSelectedDevice() {
         selectionPrefs.edit().remove("selectedDeviceId").apply()
+        writer?.clearQueue()
         pendingControlOperations.clear()
+        optimisticBonus = null
+        _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         syncRepository?.clearSelectedDevice()
         setState {
             it.copy(
                 selectedDeviceId = null,
+                isOwner = false,
                 apps = emptyMap(),
                 policies = emptyMap(),
                 states = emptyMap(),
@@ -855,6 +1025,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 browser = null,
                 customSites = emptyList(),
                 coOwners = emptyList(),
+                coOwnerEntries = emptyList(),
+                messages = emptyList(),
+                diagnosticLogs = emptyList(),
                 diagnosticsLogs = null,
                 diagnosticsUpdatedAt = null,
                 hardening = null,
@@ -862,6 +1035,9 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 dnsQueries = emptyList(),
                 appVersion = null,
                 optimisticPolicies = emptyMap(),
+                optimisticPolicyEntries = emptyMap(),
+                failedRevisionId = null,
+                lastSyncError = null,
                 modes = emptyList(),
                 activeMode = ActiveMode(),
                 safeMode = SafeModeState(),
@@ -884,9 +1060,28 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun clearSignedOutState() {
+    private fun clearUserSessionState(preserveMessage: Boolean) {
+        authTimeoutJob?.cancel()
+        authTimeoutJob = null
         syncRepository?.close()
+        syncRepository?.clearRetentionSessionCache()
+        writer?.clearQueue()
+        legacyPoliciesLoaded = false
+        legacyModesLoaded = false
+        legacyActiveModeLoaded = false
+        legacySafeModeLoaded = false
+        legacyPinLoaded = false
+        controlExistenceLoaded = false
+        legacyPin = null
+        legacyPolicies = emptyMap()
+        legacyModes = emptyList()
+        legacyActiveMode = ActiveMode()
+        legacySafeMode = SafeModeState()
+        latestRuntimeStates = emptyMap()
+        migrationRequested = false
         pendingControlOperations.clear()
+        optimisticBonus = null
+        _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         selectionPrefs.edit()
             .remove("selectedDeviceId")
@@ -901,9 +1096,15 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 firebaseMessage = firebaseStatus.message,
                 phoneConnected = it.phoneConnected,
                 serverNow = serverClock.now(),
-                message = it.message
+                pushReady = it.pushReady,
+                latestLaptopVersion = it.latestLaptopVersion,
+                message = if (preserveMessage) it.message else null
             )
         }
+    }
+
+    private fun clearSignedOutState() {
+        clearUserSessionState(preserveMessage = true)
     }
 
     private fun validateAuthInput(email: String, password: String): Boolean {
@@ -971,6 +1172,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             applied.status != PolicyConstants.SYNC_STATUS_APPLIED
         ) return
         cancelAllOptimisticPolicyCleanupJobs()
+        optimisticBonus = null
         setState {
             it.copy(
                 confirmedControl = desired,
@@ -979,6 +1181,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
                 activeMode = desired.toParentActiveMode(),
                 safeMode = desired.toParentSafeMode(),
                 optimisticPolicies = emptyMap(),
+                optimisticPolicyEntries = emptyMap(),
                 confirmedStates = matchingRuntimeStates(
                     desired.revisionId,
                     latestRuntimeStates
@@ -1019,16 +1222,34 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
         val repository = writer ?: return setMessage("Firebase is unavailable")
         when (operation) {
-            is ControlOperation.UpdatePolicy ->
+            is ControlOperation.UpdatePolicy -> {
+                var opRevisionId: String? = null
                 repository.updatePolicy(
                     deviceId,
                     operation.packageName,
                     operation.policy,
-                    ::controlSent
-                ) { msg ->
-                    clearOptimisticPolicy(operation.packageName)
-                    setMessage(msg)
-                }
+                    ::controlSent,
+                    onError = { msg ->
+                        clearOptimisticPolicy(operation.packageName, opRevisionId)
+                        setMessage(msg)
+                    },
+                    onRevisionId = { revId ->
+                        opRevisionId = revId
+                        setState { current ->
+                            val existing = current.optimisticPolicyEntries[operation.packageName]
+                            if (existing != null && existing.policy == operation.policy) {
+                                current.copy(
+                                    optimisticPolicyEntries = current.optimisticPolicyEntries + (
+                                        operation.packageName to existing.copy(revisionId = revId)
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
+            }
             is ControlOperation.SetPin ->
                 repository.setPin(deviceId, operation.pin, ::controlSent, ::setMessage)
             is ControlOperation.CreateMode ->
@@ -1111,9 +1332,20 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun clearOptimisticPolicy(packageName: String) {
+    private fun clearOptimisticPolicy(packageName: String, revisionId: String? = null) {
         optimisticPolicyCleanupJobs.remove(packageName)?.cancel()
-        setState { it.copy(optimisticPolicies = it.optimisticPolicies - packageName) }
+        setState { current ->
+            val existingEntry = current.optimisticPolicyEntries[packageName]
+            val nextEntries = if (existingEntry == null || existingEntry.revisionId == null || existingEntry.revisionId == revisionId) {
+                current.optimisticPolicyEntries - packageName
+            } else {
+                current.optimisticPolicyEntries
+            }
+            current.copy(
+                optimisticPolicies = current.optimisticPolicies - packageName,
+                optimisticPolicyEntries = nextEntries
+            )
+        }
     }
 
     private fun cancelAllOptimisticPolicyCleanupJobs() {
@@ -1124,13 +1356,20 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     private fun setMessage(message: String?) = setState { it.copy(message = message) }
 
     private inline fun setState(transform: (ParentSyncUiState) -> ParentSyncUiState) {
-        _state.value = transform(_state.value)
+        _state.update { transform(it) }
     }
 
     override fun onCleared() {
         auth.removeAuthStateListener(authListener)
+        authTimeoutJob?.cancel()
+        writer?.clearQueue()
         syncRepository?.close()
         serverClock.stop()
         super.onCleared()
+    }
+
+    private companion object {
+        const val SERVER_NOW_TICK_MS = 5_000L
+        const val AUTH_TIMEOUT_MS = 15_000L
     }
 }

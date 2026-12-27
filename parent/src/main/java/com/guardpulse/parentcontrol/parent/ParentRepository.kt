@@ -1,5 +1,7 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
+import android.os.Handler
+import android.os.Looper
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.ServerValue
@@ -25,6 +27,112 @@ internal fun encodedPolicyValues(
     PackageKeys.encode(packageName) to valueFactory(packageName, policy)
 }.toMap()
 
+internal fun buildAddCoOwnerUpdates(
+    deviceId: String,
+    coOwnerUid: String,
+    deviceLabel: String? = null
+): Map<String, Any?> {
+    val trimmedUid = coOwnerUid.trim()
+    val effectiveLabel = deviceLabel?.trim()?.takeIf { it.isNotBlank() } ?: deviceId
+    return mapOf(
+        "${FirebasePaths.deviceCoOwners(deviceId)}/$trimmedUid" to true,
+        FirebasePaths.userDevice(trimmedUid, deviceId) to mapOf(
+            "deviceId" to deviceId,
+            "label" to effectiveLabel,
+            "pairedAt" to ServerValue.TIMESTAMP
+        )
+    )
+}
+
+internal fun buildRemoveCoOwnerUpdates(
+    deviceId: String,
+    coOwnerUid: String
+): Map<String, Any?> {
+    val trimmedUid = coOwnerUid.trim()
+    return mapOf(
+        "${FirebasePaths.deviceCoOwners(deviceId)}/$trimmedUid" to null,
+        FirebasePaths.userDevice(trimmedUid, deviceId) to null
+    )
+}
+
+internal fun validateMessageText(rawText: String): String? {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return "Message cannot be empty"
+    if (trimmed.length > 500) return "Message must be 500 characters or fewer"
+    return null
+}
+
+internal fun buildMessagePayload(
+    messageId: String,
+    text: String,
+    uid: String
+): Map<String, Any?> = mapOf(
+    "messageId" to messageId,
+    "text" to text.trim(),
+    "createdAt" to ServerValue.TIMESTAMP,
+    "sentBy" to uid
+)
+
+internal fun buildBonusPayload(
+    bonus: ControlBonusGrants,
+    nowMs: Long
+): Map<String, Any?> {
+    val dayKey = bonus.dayKey?.takeIf { it.isNotBlank() }
+        ?: java.time.Instant.ofEpochMilli(nowMs).atZone(java.time.ZoneOffset.UTC).toLocalDate().toString()
+    val encodedAppBonuses = bonus.appBonusMinutes
+        ?.mapValues { (_, minutes) -> minutes.coerceIn(0, 1440) }
+        ?.filterValues { it > 0 }
+        ?.mapKeys { PackageKeys.encode(it.key) }
+        ?.takeIf { it.isNotEmpty() }
+    return buildMap {
+        put("deviceBonusMinutes", bonus.deviceBonusMinutes.coerceIn(0, 1440))
+        put("dayKey", dayKey)
+        encodedAppBonuses?.let { put("appBonusMinutes", it) }
+    }
+}
+
+internal fun validateUnlockUpdate(
+    status: String,
+    approvalType: String?,
+    approvalDurationMs: Long?
+): String? {
+    if (status == PolicyConstants.UNLOCK_APPROVED &&
+        approvalType == PolicyConstants.UNLOCK_APPROVAL_ONE_VISIT &&
+        approvalDurationMs != null
+    ) {
+        return "One-visit approvals cannot specify a duration"
+    }
+    if (approvalDurationMs != null &&
+        approvalDurationMs != PolicyConstants.UNLOCK_15_MINUTES_MS &&
+        approvalDurationMs != PolicyConstants.UNLOCK_30_MINUTES_MS
+    ) {
+        return "Approval duration must be 15 or 30 minutes"
+    }
+    return null
+}
+
+internal fun buildDeleteAccountUpdates(
+    uid: String,
+    devices: List<ParentDevice>,
+    commandIdProvider: (String) -> String?
+): Map<String, Any?> {
+    val updates = mutableMapOf<String, Any?>()
+    devices.forEach { device ->
+        updates[FirebasePaths.userDevice(uid, device.deviceId)] = null
+        val cmdId = commandIdProvider(device.deviceId)
+        if (cmdId != null) {
+            updates["${FirebasePaths.deviceCommands(device.deviceId)}/$cmdId"] = mapOf(
+                "type" to PolicyConstants.COMMAND_UNPAIR,
+                "requestedBy" to uid,
+                "createdAt" to ServerValue.TIMESTAMP,
+                "ttlMs" to PolicyConstants.commandTtlMs(PolicyConstants.COMMAND_UNPAIR),
+                "status" to PolicyConstants.COMMAND_PENDING
+            )
+        }
+    }
+    return updates
+}
+
 /** Phone-owned registry node of every custom site ever added (read by the card, never by the laptop). */
 internal fun deviceCustomSitesPath(deviceId: String) = FirebasePaths.deviceCustomSitesPath(deviceId)
 
@@ -36,16 +144,26 @@ class ParentRepository(
 ) {
     private data class QueuedWrite(
         val onError: (String) -> Unit,
-        val run: () -> Unit
+        val run: (generation: Long) -> Unit
     )
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val controlWriteQueue = ArrayDeque<QueuedWrite>()
     private var controlWriteInFlight = false
+    private var controlWriteGeneration = 0L
+    private var activeTimeoutRunnable: Runnable? = null
+
+    fun clearQueue() {
+        controlWriteGeneration++
+        activeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeTimeoutRunnable = null
+        controlWriteInFlight = false
+        controlWriteQueue.clear()
+    }
 
     fun onConnectionChanged(connected: Boolean) {
         if (!connected && controlWriteInFlight) {
-            controlWriteInFlight = false
-            startNextControlWrite()
+            releaseInFlight(controlWriteGeneration)
         }
     }
 
@@ -87,7 +205,7 @@ class ParentRepository(
         onError: (String) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        enqueueControlWrite(onError) {
+        enqueueControlWrite(onError) { generation ->
             val revisionId = newRevisionId(deviceId)
             val control = mapOf<String, Any?>(
                 "schemaVersion" to PolicyConstants.SYNC_PROTOCOL_VERSION,
@@ -122,7 +240,7 @@ class ParentRepository(
             )
             val updates = mutableMapOf<String, Any?>(FirebasePaths.deviceControlV2(deviceId) to control)
             addDesiredRevision(updates, deviceId, revisionId, PolicyConstants.REVISION_MIGRATION, "control", uid)
-            database.updateChildren(updates).finishQueuedWrite(onSuccess, onError, "Control migration failed")
+            database.updateChildren(updates).finishQueuedWrite(generation, onSuccess, onError, "Control migration failed")
         }
     }
 
@@ -131,10 +249,11 @@ class ParentRepository(
         packageName: String,
         policy: ParentPolicy,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onRevisionId: ((String) -> Unit)? = null
     ) {
         val value = appPolicyValue(packageName, policy)
-        controlUpdate(deviceId, PolicyConstants.REVISION_APP_POLICY, packageName, onSuccess, onError) { updates ->
+        controlUpdate(deviceId, PolicyConstants.REVISION_APP_POLICY, packageName, onSuccess, onError, onRevisionId) { updates ->
             updates[FirebasePaths.devicePolicyApp(deviceId, packageName)] = value
             updates[FirebasePaths.deviceControlV2App(deviceId, packageName)] = value
         }
@@ -414,11 +533,8 @@ class ParentRepository(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        if (approvalDurationMs != null &&
-            approvalDurationMs != PolicyConstants.UNLOCK_15_MINUTES_MS &&
-            approvalDurationMs != PolicyConstants.UNLOCK_30_MINUTES_MS
-        ) {
-            onError("Unlock duration must be 15 or 30 minutes")
+        validateUnlockUpdate(status, approvalType, approvalDurationMs)?.let {
+            onError(it)
             return
         }
         val value = mutableMapOf<String, Any?>(
@@ -646,7 +762,8 @@ class ParentRepository(
         deviceId: String,
         coOwnerUid: String,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        deviceLabel: String? = null
     ) {
         requireUid(onError) ?: return
         val trimmed = coOwnerUid.trim()
@@ -654,8 +771,8 @@ class ParentRepository(
             onError("Enter a valid parent UID")
             return
         }
-        database.child(FirebasePaths.deviceCoOwners(deviceId)).child(trimmed)
-            .setValue(true)
+        val updates = buildAddCoOwnerUpdates(deviceId, trimmed, deviceLabel)
+        database.updateChildren(updates)
             .complete(onSuccess, onError, "Add co-parent failed")
     }
 
@@ -671,8 +788,8 @@ class ParentRepository(
             onError("Invalid co-parent UID")
             return
         }
-        database.child(FirebasePaths.deviceCoOwners(deviceId)).child(trimmed)
-            .removeValue()
+        val updates = buildRemoveCoOwnerUpdates(deviceId, trimmed)
+        database.updateChildren(updates)
             .complete(onSuccess, onError, "Remove co-parent failed")
     }
 
@@ -683,21 +800,47 @@ class ParentRepository(
         onError: (String) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        val trimmed = text.trim()
-        if (trimmed.isEmpty() || trimmed.length > 500) {
-            onError("Message must be 1-500 characters")
+        validateMessageText(text)?.let {
+            onError(it)
             return
         }
         val messageId = database.child(FirebasePaths.deviceMessages(deviceId)).push().key
             ?: return onError("Could not create message")
-        val value = mapOf(
-            "messageId" to messageId,
-            "text" to trimmed,
-            "createdAt" to ServerValue.TIMESTAMP,
-            "sentBy" to uid
-        )
+        val value = buildMessagePayload(messageId, text, uid)
         database.child(FirebasePaths.deviceMessages(deviceId)).child(messageId).setValue(value)
             .complete(onSuccess, onError, "Message send failed")
+    }
+
+    fun deleteAccountAndData(
+        uid: String,
+        devices: List<ParentDevice>,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val currentUser = auth.currentUser
+        if (currentUser == null || currentUser.uid != uid) {
+            onError("Sign in again before deleting your account")
+            return
+        }
+        val deleteAuthAccount = {
+            currentUser.delete()
+                .addOnSuccessListener { onSuccess() }
+                .addOnFailureListener { err ->
+                    onError(err.message ?: "Account deletion failed — please sign in again and retry")
+                }
+        }
+        val updates = buildDeleteAccountUpdates(uid, devices) { deviceId ->
+            database.child(FirebasePaths.deviceCommands(deviceId)).push().key
+        }
+        if (updates.isEmpty()) {
+            deleteAuthAccount()
+            return
+        }
+        database.updateChildren(updates)
+            .addOnSuccessListener { deleteAuthAccount() }
+            .addOnFailureListener { err ->
+                onError(err.message ?: "Could not delete device links before account deletion")
+            }
     }
 
     fun removePairedDevice(
@@ -731,10 +874,11 @@ class ParentRepository(
         target: String,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
+        onRevisionId: ((String) -> Unit)? = null,
         mutate: (MutableMap<String, Any?>) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        enqueueControlWrite(onError) {
+        enqueueControlWrite(onError) { generation ->
             val revisionId = newRevisionId(deviceId)
             val updates = mutableMapOf<String, Any?>()
             mutate(updates)
@@ -744,7 +888,8 @@ class ParentRepository(
             updates["$controlPath/updatedAt"] = ServerValue.TIMESTAMP
             updates["$controlPath/updatedBy"] = uid
             addDesiredRevision(updates, deviceId, revisionId, kind, target, uid)
-            database.updateChildren(updates).finishQueuedWrite(onSuccess, onError, "Control update failed")
+            onRevisionId?.invoke(revisionId)
+            database.updateChildren(updates).finishQueuedWrite(generation, onSuccess, onError, "Control update failed")
         }
     }
 
@@ -794,7 +939,7 @@ class ParentRepository(
         }
     }
 
-    private fun enqueueControlWrite(onError: (String) -> Unit, write: () -> Unit) {
+    private fun enqueueControlWrite(onError: (String) -> Unit, write: (generation: Long) -> Unit) {
         controlWriteQueue.addLast(QueuedWrite(onError, write))
         startNextControlWrite()
     }
@@ -802,17 +947,31 @@ class ParentRepository(
     private fun startNextControlWrite() {
         if (controlWriteInFlight) return
         val next = controlWriteQueue.removeFirstOrNull() ?: return
+        val generation = ++controlWriteGeneration
         controlWriteInFlight = true
+        val timeoutRunnable = Runnable {
+            releaseInFlight(generation)
+        }
+        activeTimeoutRunnable = timeoutRunnable
+        mainHandler.postDelayed(timeoutRunnable, CONTROL_WRITE_IN_FLIGHT_TIMEOUT_MS)
         try {
-            next.run()
+            next.run(generation)
         } catch (e: Exception) {
-            controlWriteInFlight = false
             next.onError(e.message ?: "Control update failed")
-            startNextControlWrite()
+            releaseInFlight(generation)
         }
     }
 
+    private fun releaseInFlight(generation: Long) {
+        if (generation != controlWriteGeneration || !controlWriteInFlight) return
+        activeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeTimeoutRunnable = null
+        controlWriteInFlight = false
+        startNextControlWrite()
+    }
+
     private fun com.google.android.gms.tasks.Task<Void>.finishQueuedWrite(
+        generation: Long,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
         fallbackMessage: String
@@ -822,12 +981,10 @@ class ParentRepository(
         if (!isPhoneConnected()) {
             // Firebase's OnCompleteListener does not fire while offline; release the
             // queue slot so subsequent offline writes are not stalled behind this one.
-            controlWriteInFlight = false
-            startNextControlWrite()
+            releaseInFlight(generation)
         } else {
             addOnCompleteListener {
-                controlWriteInFlight = false
-                startNextControlWrite()
+                releaseInFlight(generation)
             }
         }
     }
@@ -839,5 +996,9 @@ class ParentRepository(
     ) {
         addOnSuccessListener { onSuccess() }
             .addOnFailureListener { onError(it.message ?: fallbackMessage) }
+    }
+
+    companion object {
+        private const val CONTROL_WRITE_IN_FLIGHT_TIMEOUT_MS = 10_000L
     }
 }

@@ -46,11 +46,15 @@ class ParentSyncRepository(
         fun onBrowser(value: BrowserState?)
         fun onCustomSites(value: List<String>)
         fun onCoOwners(value: List<String>)
+        fun onCoOwnerEntries(value: List<CoOwnerEntry>) {}
+        fun onMessages(value: List<ParentMessage>) {}
+        fun onDiagnosticLogs(value: List<DiagnosticLogEntry>) {}
         fun onDiagnosticsLogs(logs: String?, updatedAt: Long?)
         fun onHardening(value: HardeningReportState?)
         fun onSnapshot(value: ScreenSnapshotState?)
         fun onDnsQueries(value: List<DnsQueryLog>)
         fun onAppVersion(version: String?)
+        fun onOwnerUid(ownerUid: String?) {}
         fun onError(message: String)
     }
 
@@ -84,6 +88,10 @@ class ParentSyncRepository(
     private var retryDelayMs = INITIAL_RETRY_MS
     private val retryRunnable = Runnable(::reattach)
     private val retentionCleaner = ParentRetentionCleaner(database)
+
+    fun clearRetentionSessionCache() {
+        retentionCleaner.clearSessionCache()
+    }
 
     fun observeConnection(onConnected: (Boolean) -> Unit) {
         connectionRegistration?.remove()
@@ -241,10 +249,17 @@ class ParentSyncRepository(
     private fun attachDeviceDetails() {
         val deviceId = currentDeviceId ?: return
         val observer = currentObserver ?: return
-        retentionCleaner.cleanup(deviceId, nowProvider())
+        var cleanupStarted = false
 
         observe(FirebasePaths.deviceMeta(deviceId), observer, keepSynced = false) { snapshot ->
+            val ownerUid = snapshot.child("ownerUid").getValue(String::class.java)
             observer.onAppVersion(snapshot.child("appVersion").getValue(String::class.java))
+            observer.onOwnerUid(ownerUid)
+            if (!cleanupStarted) {
+                cleanupStarted = true
+                val isOwner = ownerUid != null && ownerUid == currentUid
+                retentionCleaner.cleanup(deviceId, nowProvider(), isOwner = isOwner)
+            }
         }
         observe(FirebasePaths.deviceApps(deviceId), observer) { snapshot ->
             observer.onApps(snapshot.children.mapNotNull { child ->
@@ -334,18 +349,98 @@ class ParentSyncRepository(
             observer.onCustomSites(domains)
         }
         observe(FirebasePaths.deviceCoOwners(deviceId), observer, keepSynced = false) { snapshot ->
-            val uids = snapshot.children.mapNotNull { child ->
-                if (child.value != null && child.value != false) child.key else null
-            }.sorted()
-            observer.onCoOwners(uids)
+            val entries = snapshot.children.mapNotNull { child ->
+                if (child.value == true) {
+                    val uid = child.key ?: return@mapNotNull null
+                    CoOwnerEntry(uid = uid)
+                } else if (child.value == false || child.value == null) {
+                    null
+                } else {
+                    val uid = child.child("uid").getValue(String::class.java)
+                        ?: child.key
+                        ?: return@mapNotNull null
+                    CoOwnerEntry(
+                        uid = uid,
+                        email = child.child("email").getValue(String::class.java),
+                        label = child.child("label").getValue(String::class.java),
+                        addedAt = child.child("addedAt").getValue(Long::class.java)
+                    )
+                }
+            }.sortedBy { it.uid }
+            observer.onCoOwners(entries.map { it.uid })
+            observer.onCoOwnerEntries(entries)
+        }
+        observe(
+            database.child(FirebasePaths.deviceMessages(deviceId))
+                .orderByChild("createdAt")
+                .limitToLast(20),
+            observer,
+            keepSynced = false
+        ) { snapshot ->
+            observer.onMessages(snapshot.children.mapNotNull { child ->
+                val text = child.child("text").getValue(String::class.java) ?: return@mapNotNull null
+                val sender = child.child("sentBy").getValue(String::class.java)
+                ParentMessage(
+                    messageId = child.child("messageId").getValue(String::class.java)
+                        ?: child.key
+                        ?: return@mapNotNull null,
+                    text = text,
+                    sentBy = sender,
+                    senderUid = sender,
+                    createdAt = child.child("createdAt").getValue(Long::class.java)
+                )
+            }.sortedByDescending { it.createdAt ?: 0L })
         }
         observe(FirebasePaths.deviceDiagnosticsLogs(deviceId), observer, keepSynced = false) { snapshot ->
             if (!snapshot.exists()) {
                 observer.onDiagnosticsLogs(null, null)
+                observer.onDiagnosticLogs(emptyList())
             } else {
                 val logs = snapshot.child("logs").getValue(String::class.java)
                 val updatedAt = snapshot.child("updatedAt").getValue(Long::class.java)
                 observer.onDiagnosticsLogs(logs, updatedAt)
+                if (logs != null) {
+                    val lineCount = snapshot.child("lineCount").getValue(Long::class.java)?.toInt()
+                    val hardeningScore = snapshot.child("hardeningScore").getValue(Long::class.java)?.toInt()
+                    val vpnActive = snapshot.child("vpnActive").getValue(Boolean::class.java)
+                    val queriesToday = snapshot.child("queriesToday").getValue(Long::class.java)?.toInt()
+                    val blockedToday = snapshot.child("blockedToday").getValue(Long::class.java)?.toInt()
+                    val lines = logs.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toList()
+                    val entries = lines.mapIndexed { idx, line ->
+                        val level = when {
+                            line.contains("[ERROR]", ignoreCase = true) || line.startsWith("E/") -> "ERROR"
+                            line.contains("[WARN]", ignoreCase = true) || line.startsWith("W/") -> "WARN"
+                            else -> "INFO"
+                        }
+                        DiagnosticLogEntry(
+                            id = "log-$idx",
+                            level = level,
+                            tag = "Laptop",
+                            message = line,
+                            timestamp = updatedAt,
+                            lineCount = lineCount,
+                            hardeningScore = hardeningScore,
+                            vpnActive = vpnActive,
+                            queriesToday = queriesToday,
+                            blockedToday = blockedToday
+                        )
+                    }.reversed()
+                    observer.onDiagnosticLogs(entries)
+                } else {
+                    observer.onDiagnosticLogs(snapshot.children.mapNotNull { child ->
+                        val msg = child.child("message").getValue(String::class.java) ?: return@mapNotNull null
+                        DiagnosticLogEntry(
+                            id = child.key ?: return@mapNotNull null,
+                            level = child.child("level").getValue(String::class.java) ?: "INFO",
+                            tag = child.child("tag").getValue(String::class.java) ?: "",
+                            message = msg,
+                            timestamp = child.child("timestamp").getValue(Long::class.java)
+                        )
+                    }.sortedByDescending { it.timestamp ?: 0L })
+                }
             }
         }
         observe(FirebasePaths.deviceDiagnosticsHardening(deviceId), observer, keepSynced = false) { snapshot ->
@@ -610,7 +705,9 @@ class ParentSyncRepository(
                 pending?.let { handler.removeCallbacks(it) }
                 pending = null
                 onError(error.message)
-                scheduleRetry()
+                if (error.code != DatabaseError.PERMISSION_DENIED) {
+                    scheduleRetry()
+                }
             }
         }
         query.addValueEventListener(listener)

@@ -24,8 +24,8 @@ internal sealed unsafe class WfpController : IDisposable
     private const uint FWP_DATA_TYPE_UINT8 = 1;
     private const uint FWP_DATA_TYPE_UINT16 = 2;
     private const uint FWP_DATA_TYPE_UINT32 = 3;
-    private const uint FWP_DATA_TYPE_BYTE_BLOB = 11;
-    private const uint FWP_DATA_TYPE_V4_ADDR_MASK = 16;
+    private const uint FWP_DATA_TYPE_BYTE_BLOB = 12;      // FWP_BYTE_BLOB_TYPE (fwptypes.h)
+    private const uint FWP_DATA_TYPE_V4_ADDR_MASK = 0x100; // FWP_V4_ADDR_MASK = FWP_SINGLE_DATA_TYPE_MAX + 1 (fwptypes.h)
 
     private const byte IPPROTO_TCP = 6;
     private const byte IPPROTO_UDP = 17;

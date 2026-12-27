@@ -1,74 +1,117 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
+import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import com.guardpulse.parentcontrol.parent.ensureChannel
-import com.guardpulse.parentcontrol.parent.notifyOffline
-import com.guardpulse.parentcontrol.parent.notifyTamper
-import com.guardpulse.parentcontrol.parent.notifyUnlockRequest
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.google.firebase.database.FirebaseDatabase
+import com.guardpulse.parentcontrol.parent.core.preferences.ParentPreferences
+import com.guardpulse.parentcontrol.parent.feature.settings.DiagnosticsScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.EventsScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.FamilyScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.NotificationsGuideScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.PinLockScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.SafetyWebsitesScreen
+import com.guardpulse.parentcontrol.parent.feature.settings.SettingsHubScreen
+import com.guardpulse.parentcontrol.parent.ui.components.ConfirmActionDialog
+import com.guardpulse.parentcontrol.parent.ui.components.SettingsSubScreenScaffold
+import com.guardpulse.parentcontrol.parent.ui.navigation.AdaptiveScaffold
+import com.guardpulse.parentcontrol.parent.ui.navigation.DeviceSwitcherSheet
+import com.guardpulse.parentcontrol.parent.ui.navigation.GuardPulseRoute
+import com.guardpulse.parentcontrol.parent.ui.navigation.TopLevelTab
+import com.guardpulse.parentcontrol.parent.ui.theme.GuardPulseTheme
 import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
+import com.guardpulse.parentcontrol.shared.ControlBudget
+import com.guardpulse.parentcontrol.shared.ControlBonusGrants
 import com.guardpulse.parentcontrol.shared.ControlContentFilter
 import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlSchedule
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.PolicyConstants
-import kotlinx.coroutines.flow.debounce
-import com.google.firebase.database.FirebaseDatabase
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
-class MainActivity : ComponentActivity() {
-    override fun onResume() {
-        super.onResume()
-        // Warm the RTDB socket so the first control write pays no reconnect.
-        if (syncViewModel.state.value.configured) {
-            runCatching { FirebaseDatabase.getInstance().goOnline() }
-        }
-    }
+@AndroidEntryPoint
+class MainActivity : FragmentActivity() {
+    @Inject lateinit var parentPreferences: ParentPreferences
 
     private val syncViewModel: ParentSyncViewModel by viewModels()
     private lateinit var qrScanLauncher: ActivityResultLauncher<ScanOptions>
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    private var appUnlocked by mutableStateOf(true)
+    private var biometricError by mutableStateOf<String?>(null)
+    private var pendingDeepLinkRoute by mutableStateOf<GuardPulseRoute?>(null)
+    private var skipNextRelock = false
+    private var stoppedAtElapsedMs = 0L
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
-        ensureChannel(this)
+        ParentNotifications.ensureChannels(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -78,40 +121,54 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+        appUnlocked = !ParentBiometricGate.isEnabled(this) || !ParentBiometricGate.canAuthenticate(this)
+        updateSecureFlag()
+        handleDeepLinkIntent(intent)
+
         qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
             val payload = result.contents
             if (!payload.isNullOrBlank()) {
                 syncViewModel.createPairRequest(payload, "", "")
-            } else {
-                syncViewModel.createPairRequest("", "", "")
             }
         }
 
         setContent {
-            // Coalesce the high-frequency Firebase observer stream into at most one
-            // UI update per frame-ish window. The laptop pushes many per-app state
-            // writes (and runtime ticks) in short bursts while connected; without
-            // this debounce every write re-composes the whole dashboard and the
-            // screen appears frozen. The ViewModel state itself is unchanged.
-            val state by syncViewModel.state
-                .debounce(60L)
-                .collectAsStateWithLifecycle(
-                    lifecycleOwner = this@MainActivity,
-                    initialValue = syncViewModel.state.value
-                )
-            ParentTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    if (!state.configured) {
+            val state by syncViewModel.state.collectAsStateWithLifecycle(
+                lifecycleOwner = this@MainActivity
+            )
+            val themeMode by parentPreferences.themeMode.collectAsStateWithLifecycle(
+                lifecycleOwner = this@MainActivity
+            )
+            val dynamicColor by parentPreferences.dynamicColor.collectAsStateWithLifecycle(
+                lifecycleOwner = this@MainActivity
+            )
+
+            GuardPulseTheme(
+                themeMode = themeMode,
+                dynamicColor = dynamicColor
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.surface
+                ) {
+                    if (!appUnlocked) {
+                        BiometricLockScreen(
+                            errorMessage = biometricError,
+                            onUnlock = ::promptAppUnlock
+                        )
+                    } else if (!state.configured) {
                         MissingFirebaseScreen(state.firebaseMessage.orEmpty())
                     } else if (!state.signedIn) {
                         AuthScreen(
                             message = state.message,
                             busy = state.authBusy,
                             onSignIn = syncViewModel::signIn,
-                            onCreate = syncViewModel::createAccount
+                            onCreate = syncViewModel::createAccount,
+                            onForgotPassword = syncViewModel::sendPasswordReset
                         )
                     } else {
                         ParentDashboard(
+                            preferences = parentPreferences,
                             message = state.message,
                             devices = state.devices,
                             loadingDevices = state.loadingDevices,
@@ -125,12 +182,22 @@ class MainActivity : ComponentActivity() {
                             security = state.security,
                             unlockRequests = state.unlockRequests,
                             tamperEvents = state.tamperEvents,
+                            activityCurrent = state.activityCurrent,
+                            activityHistory = state.activityHistory,
                             syncState = state,
                             loadingDeviceDetails = state.loadingDeviceDetails,
+                            pendingDeepLinkRoute = pendingDeepLinkRoute,
+                            onDeepLinkConsumed = { pendingDeepLinkRoute = null },
                             onSignOut = syncViewModel::signOut,
                             onSelectDevice = syncViewModel::selectDevice,
-                            onRemoveDevice = syncViewModel::removePairedDevice,
-                            onSendMessage = syncViewModel::sendMessage,
+                            onRemoveDevice = { deviceId ->
+                                ParentBiometricGate.runWithGateIfEnabled(
+                                    activity = this@MainActivity,
+                                    title = "Remove Paired Laptop",
+                                    subtitle = "Verify your identity before removing this laptop",
+                                    onAuthorized = { syncViewModel.removePairedDevice(deviceId) }
+                                )
+                            },
                             onPair = syncViewModel::createPairRequest,
                             onUpdatePolicy = syncViewModel::updatePolicy,
                             onSetPin = syncViewModel::setPin,
@@ -150,15 +217,53 @@ class MainActivity : ComponentActivity() {
                             onDeleteMode = syncViewModel::deleteMode,
                             onUpdateModePolicy = syncViewModel::updateModePolicy,
                             onSetActiveMode = syncViewModel::setActiveMode,
-                            onStartSafeMode = syncViewModel::startSafeMode,
+                            onStartSafeMode = { minutes ->
+                                ParentBiometricGate.runWithGateIfEnabled(
+                                    activity = this@MainActivity,
+                                    title = "Start Safe Mode",
+                                    subtitle = "Verify your identity before pausing all laptop locks",
+                                    onAuthorized = { syncViewModel.startSafeMode(minutes) }
+                                )
+                            },
                             onStopSafeMode = syncViewModel::stopSafeMode,
-                            onUpdateBudget = syncViewModel::updateBudget,
-                            onUpdateAllowlist = syncViewModel::updateAllowlist,
-                            onUpdateCustomBlockedDomains = syncViewModel::updateCustomBlockedDomains,
+                            onSetInstantLock = { enabled, durationMinutes ->
+                                val until = if (enabled && durationMinutes != null) {
+                                    state.serverNow + durationMinutes * 60_000L
+                                } else {
+                                    0L
+                                }
+                                syncViewModel.updateStrictFocus(
+                                    ControlStrictFocus(
+                                        enabled = enabled,
+                                        until = until,
+                                        challengeRequired = true
+                                    )
+                                )
+                            },
+                            onSetAllowlist = syncViewModel::updateAllowlist,
+                            onSaveSchedule = syncViewModel::updateSchedule,
+                            onSetBudget = syncViewModel::updateBudget,
+                            onGrantBonus = syncViewModel::grantBonus,
+                            onSaveAutoModes = syncViewModel::updateAutoModes,
+                            onSaveStrictFocus = syncViewModel::updateStrictFocus,
+                            onSaveGuardFlags = syncViewModel::updateGuardFlags,
+                            onSaveContentFilter = syncViewModel::updateContentFilter,
+                            onSaveCustomDomains = syncViewModel::updateCustomBlockedDomains,
+                            onSaveSiteRules = syncViewModel::updateSiteRules,
+                            onUpdateExemptAdmins = syncViewModel::updateExemptAdmins,
+                            onUpdateDisableTaskManager = syncViewModel::updateDisableTaskManager,
+                            onAddCoOwner = syncViewModel::addCoOwner,
+                            onRemoveCoOwner = syncViewModel::removeCoOwner,
+                            onSendMessage = syncViewModel::sendMessage,
+                            onFetchLogs = syncViewModel::fetchDiagnosticsLogs,
+                            onCaptureSnapshot = syncViewModel::captureSnapshot,
+                            onClearSnapshot = syncViewModel::clearSnapshot,
+                            onMonitorActiveChange = syncViewModel::toggleMonitorService,
+                            onCheckUpdate = syncViewModel::checkUpdate,
                             onRescan = {
                                 syncViewModel.sendCommand(PolicyConstants.COMMAND_RESCAN_APPS)
                             },
-                            onOpenTvSetup = {
+                            onOpenLaptopSetup = {
                                 syncViewModel.sendCommand(PolicyConstants.COMMAND_OPEN_SETUP)
                             },
                             onResetToday = { packageName ->
@@ -170,23 +275,9 @@ class MainActivity : ComponentActivity() {
                             onReconnect = syncViewModel::reconnect,
                             onRepairControl = syncViewModel::repairControlV2,
                             onScanQr = ::openExternalQrScanner,
-                            onClearMessage = syncViewModel::clearMessage,
-                            onUpdateSchedule = syncViewModel::updateSchedule,
-                            onUpdateContentFilter = syncViewModel::updateContentFilter,
-                            onAddCoOwner = syncViewModel::addCoOwner,
-                            onRemoveCoOwner = syncViewModel::removeCoOwner,
-                            onFetchDiagnosticsLogs = syncViewModel::fetchDiagnosticsLogs,
-                            onCheckUpdate = syncViewModel::checkUpdate,
-                            onUpdateExemptAdmins = syncViewModel::updateExemptAdmins,
-                            onUpdateDisableTaskManager = syncViewModel::updateDisableTaskManager,
-                            onUpdateAutoModes = syncViewModel::updateAutoModes,
-                            onUpdateSiteRules = syncViewModel::updateSiteRules,
-                            onUpdateStrictFocus = syncViewModel::updateStrictFocus,
-                            onUpdateGuardFlags = syncViewModel::updateGuardFlags,
-                            onGrantBonus = syncViewModel::grantBonus,
-                            onCaptureSnapshot = syncViewModel::captureSnapshot,
-                            onClearSnapshot = syncViewModel::clearSnapshot,
-                            onToggleMonitorService = syncViewModel::toggleMonitorService
+                            onRequestBiometricSkip = { skipNextRelock = true },
+                            onDeleteAccount = { syncViewModel.deleteAccountAndData() },
+                            onMessageShown = syncViewModel::clearMessage
                         )
                     }
                 }
@@ -194,42 +285,183 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        intent ?: return
+        val deviceId = intent.getStringExtra(ParentNotifications.EXTRA_DEVICE_ID)
+        if (!deviceId.isNullOrBlank()) {
+            syncViewModel.selectDevice(deviceId)
+        }
+        val openTab = intent.getStringExtra(ParentNotifications.EXTRA_OPEN_TAB)
+        if (!openTab.isNullOrBlank()) {
+            pendingDeepLinkRoute = when (openTab) {
+                ParentNotifications.TAB_SECURITY -> GuardPulseRoute.Events
+                ParentNotifications.TAB_ALERTS -> GuardPulseRoute.Home
+                ParentNotifications.TAB_DEVICES -> GuardPulseRoute.Home
+                else -> GuardPulseRoute.Home
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (ParentBiometricGate.isEnabled(this) && ParentBiometricGate.canAuthenticate(this)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Warm the RTDB socket so the first control write pays no reconnect.
+        if (syncViewModel.state.value.configured) {
+            runCatching { FirebaseDatabase.getInstance().goOnline() }
+        }
+        val gateActive = ParentBiometricGate.isEnabled(this) && ParentBiometricGate.canAuthenticate(this)
+        if (gateActive && !appUnlocked) {
+            val withinGrace = stoppedAtElapsedMs > 0L &&
+                (SystemClock.elapsedRealtime() - stoppedAtElapsedMs) < BIOMETRIC_GRACE_MS
+            if (withinGrace) {
+                appUnlocked = true
+                biometricError = null
+            } else {
+                // Never auto-unlock on cold start (stoppedAtElapsedMs == 0L) or after grace expires.
+                promptAppUnlock()
+            }
+        }
+        stoppedAtElapsedMs = 0L
+        updateSecureFlag()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (skipNextRelock) {
+            skipNextRelock = false
+            return
+        }
+        if (ParentBiometricGate.isEnabled(this) && ParentBiometricGate.canAuthenticate(this)) {
+            stoppedAtElapsedMs = SystemClock.elapsedRealtime()
+            appUnlocked = false
+            updateSecureFlag()
+        }
+    }
+
+    private fun updateSecureFlag() {
+        if (!appUnlocked) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun promptAppUnlock() {
+        biometricError = null
+        ParentBiometricGate.authenticate(
+            activity = this,
+            title = "Unlock GuardPulse Parent",
+            subtitle = "Verify your identity to manage laptop controls",
+            onSuccess = {
+                appUnlocked = true
+                biometricError = null
+                updateSecureFlag()
+            },
+            onError = { err ->
+                biometricError = err
+            }
+        )
+    }
+
     private fun openExternalQrScanner() {
+        skipNextRelock = true
         qrScanLauncher.launch(
             ScanOptions().apply {
                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 setCaptureActivity(PortraitCaptureActivity::class.java)
                 setPrompt("Scan the GuardPulse Laptop pairing QR")
                 setBeepEnabled(false)
-                setOrientationLocked(true)
+                setOrientationLocked(false)
             }
         )
+    }
+
+    companion object {
+        private const val BIOMETRIC_GRACE_MS = 30_000L
     }
 }
 
 @Composable
-private fun ParentTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = lightColorScheme(
-            primary = GuardNavy,
-            onPrimary = Color.White,
-            primaryContainer = GuardNavySoft,
-            secondary = ActionBlue,
-            onSecondary = Color.White,
-            secondaryContainer = ActionBlue,
-            onSecondaryContainer = Color.White,
-            tertiary = AlertRed,
-            surface = SurfaceLight,
-            background = SurfaceLight,
-            error = AlertRed,
-            errorContainer = ErrorSoft
-        ),
-        content = content
-    )
+private fun BiometricLockScreen(
+    errorMessage: String? = null,
+    onUnlock: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(scheme.surface)
+            .systemBarsPadding()
+            .padding(28.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(88.dp)
+                .clip(CircleShape)
+                .background(scheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = scheme.onPrimaryContainer,
+                modifier = Modifier.size(44.dp)
+            )
+        }
+        Spacer(Modifier.height(22.dp))
+        Text(
+            text = "GuardPulse Locked",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = scheme.onSurface
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Authenticate with biometrics or your device PIN to continue.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = scheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = err,
+                color = scheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center
+            )
+        }
+        Spacer(Modifier.height(28.dp))
+        Button(
+            onClick = onUnlock,
+            shape = CircleShape,
+            modifier = Modifier.height(52.dp)
+        ) {
+            Text(
+                text = "Unlock",
+                modifier = Modifier.padding(horizontal = 24.dp)
+            )
+        }
+    }
 }
 
 @Composable
 private fun ParentDashboard(
+    preferences: ParentPreferences,
     message: String?,
     devices: List<ParentDevice>,
     loadingDevices: Boolean,
@@ -243,15 +475,18 @@ private fun ParentDashboard(
     security: SecurityRuntime,
     unlockRequests: List<UnlockRequest>,
     tamperEvents: List<TamperEvent>,
+    activityCurrent: DeviceActivity?,
+    activityHistory: List<ActivityHistoryEntry>,
     syncState: ParentSyncUiState,
     loadingDeviceDetails: Boolean,
+    pendingDeepLinkRoute: GuardPulseRoute?,
+    onDeepLinkConsumed: () -> Unit,
     onSignOut: () -> Unit,
     onSelectDevice: (String) -> Unit,
     onRemoveDevice: (String) -> Unit,
-    onSendMessage: (String, String, () -> Unit, (String) -> Unit) -> Unit,
     onPair: (String, String, String) -> Unit,
     onUpdatePolicy: (String, ParentPolicy) -> Unit,
-    onSetPin: (String) -> Unit,
+    onSetPin: (String, String?, Boolean) -> Unit,
     onApproveUnlock: (UnlockRequest, String, Long?) -> Unit,
     onDenyUnlock: (UnlockRequest) -> Unit,
     onCreateMode: (String) -> Unit,
@@ -261,39 +496,66 @@ private fun ParentDashboard(
     onSetActiveMode: (ParentMode?) -> Unit,
     onStartSafeMode: (Int) -> Unit,
     onStopSafeMode: () -> Unit,
-    onUpdateBudget: (Int?) -> Unit,
-    onUpdateAllowlist: (Boolean) -> Unit,
-    onUpdateCustomBlockedDomains: (List<String>, List<String>) -> Unit,
+    onSetInstantLock: (Boolean, Int?) -> Unit,
+    onSetAllowlist: (Boolean) -> Unit,
+    onSaveSchedule: (ControlSchedule?) -> Unit,
+    onSetBudget: (Int?) -> Unit,
+    onGrantBonus: (String?, Int) -> Unit,
+    onSaveAutoModes: (List<ControlAutoModeRule>?) -> Unit,
+    onSaveStrictFocus: (ControlStrictFocus?) -> Unit,
+    onSaveGuardFlags: (ControlGuardFlags?) -> Unit,
+    onSaveContentFilter: (ControlContentFilter?) -> Unit,
+    onSaveCustomDomains: (List<String>, List<String>) -> Unit,
+    onSaveSiteRules: (Map<String, ControlSiteRule>?) -> Unit,
+    onUpdateExemptAdmins: (Boolean) -> Unit,
+    onUpdateDisableTaskManager: (Boolean) -> Unit,
+    onAddCoOwner: (String) -> Unit,
+    onRemoveCoOwner: (String) -> Unit,
+    onSendMessage: (String, String, () -> Unit, (String) -> Unit) -> Unit,
+    onFetchLogs: () -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onClearSnapshot: () -> Unit,
+    onMonitorActiveChange: (Boolean) -> Unit,
+    onCheckUpdate: () -> Unit,
     onRescan: () -> Unit,
-    onOpenTvSetup: () -> Unit,
+    onOpenLaptopSetup: () -> Unit,
     onResetToday: (String) -> Unit,
     onReconnect: () -> Unit,
     onRepairControl: () -> Unit,
     onScanQr: () -> Unit,
-    onClearMessage: () -> Unit,
-    onUpdateSchedule: (ControlSchedule?) -> Unit,
-    onUpdateContentFilter: (ControlContentFilter?) -> Unit,
-    onAddCoOwner: (String) -> Unit,
-    onRemoveCoOwner: (String) -> Unit,
-    onFetchDiagnosticsLogs: () -> Unit,
-    onCheckUpdate: () -> Unit,
-    onUpdateExemptAdmins: (Boolean) -> Unit,
-    onUpdateDisableTaskManager: (Boolean) -> Unit,
-    onUpdateAutoModes: (List<ControlAutoModeRule>?) -> Unit,
-    onUpdateSiteRules: (Map<String, ControlSiteRule>?) -> Unit,
-    onUpdateStrictFocus: (ControlStrictFocus?) -> Unit,
-    onUpdateGuardFlags: (ControlGuardFlags?) -> Unit,
-    onGrantBonus: (String?, Int) -> Unit,
-    onCaptureSnapshot: () -> Unit,
-    onClearSnapshot: () -> Unit,
-    onToggleMonitorService: (Boolean) -> Unit
+    onRequestBiometricSkip: () -> Unit = {},
+    onDeleteAccount: () -> Unit = {},
+    onMessageShown: () -> Unit
 ) {
-    var tab by remember { mutableIntStateOf(0) }
-    BackHandler(enabled = tab != 0) { tab = 0 }
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentDestination = backStackEntry?.destination
+    val context = LocalContext.current
+
+    val selectedTab = remember(currentDestination) {
+        when {
+            currentDestination?.hasRoute<GuardPulseRoute.Home>() == true -> TopLevelTab.HOME
+            currentDestination?.hasRoute<GuardPulseRoute.Activity>() == true -> TopLevelTab.ACTIVITY
+            currentDestination?.hasRoute<GuardPulseRoute.Apps>() == true -> TopLevelTab.APPS
+            currentDestination?.hasRoute<GuardPulseRoute.Controls>() == true -> TopLevelTab.CONTROLS
+            currentDestination?.hasRoute<GuardPulseRoute.Settings>() == true -> TopLevelTab.SETTINGS
+            else -> null
+        }
+    }
+
     var confirmAction by remember { mutableStateOf<ConfirmAction?>(null) }
+    var showPermissionDisclosure by remember { mutableStateOf(false) }
+    var showDeviceSwitcher by remember { mutableStateOf(false) }
+    var expandedModeId by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
+    var newModeName by remember(selectedDeviceId) { mutableStateOf("") }
     val snackbarHostState = remember { SnackbarHostState() }
     val selectedDevice = devices.firstOrNull { it.deviceId == selectedDeviceId }
-    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val confirm: (String, String, String, Boolean, () -> Unit) -> Unit = { title, body, label, destructive, action ->
+        confirmAction = ConfirmAction(title, body, label, destructive, action)
+    }
+
+    // Background notification dispatcher (pending unlocks, tamper events, offline/stoppedBy)
     var prevUnlockIds by remember { mutableStateOf(emptySet<String>()) }
     var prevTamperIds by remember { mutableStateOf(emptySet<String>()) }
     var prevOfflineNotified by remember { mutableStateOf(emptySet<String>()) }
@@ -305,7 +567,9 @@ private fun ParentDashboard(
             notifInitialized = true
             return@LaunchedEffect
         }
-        val newUnlocks = syncState.unlockRequests.filter { it.requestId !in prevUnlockIds && isPendingUnlock(it, syncState.serverNow) }
+        val newUnlocks = syncState.unlockRequests.filter {
+            it.requestId !in prevUnlockIds && isPendingUnlock(it, syncState.serverNow)
+        }
         newUnlocks.forEach { notifyUnlockRequest(context, it) }
         prevUnlockIds = syncState.unlockRequests.map { it.requestId }.toSet()
         val newTamper = syncState.tamperEvents.filter { it.eventId !in prevTamperIds }
@@ -331,78 +595,185 @@ private fun ParentDashboard(
             }
         }
     }
-    val confirm: (String, String, String, Boolean, () -> Unit) -> Unit = { title, body, label, destructive, action ->
-        confirmAction = ConfirmAction(title, body, label, destructive, action)
+
+    val pendingUnlockCount = remember(unlockRequests, syncState.serverNow) {
+        unlockRequests.count { isPendingUnlock(it, syncState.serverNow) }
     }
+    val criticalEventCount = remember(tamperEvents) {
+        tamperEvents.count {
+            it.type.contains("disabled", ignoreCase = true) ||
+                it.type.contains("risky", ignoreCase = true) ||
+                it.type.contains("tamper", ignoreCase = true) ||
+                it.type.contains("failed", ignoreCase = true) ||
+                it.type.contains("error", ignoreCase = true)
+        }
+    }
+
+    val controlPending = syncState.controlAvailability == ControlAvailability.INVALID ||
+        (syncState.phoneConnected &&
+            syncState.desiredRevision?.revisionId != null &&
+            syncState.appliedRevision.revisionId != syncState.desiredRevision.revisionId &&
+            syncState.appliedRevision.status != PolicyConstants.SYNC_STATUS_FAILED)
+
+    val effectiveControl = syncState.desiredControl ?: syncState.confirmedControl
+    val effectiveStrictFocus = effectiveControl?.strictFocus ?: ControlStrictFocus()
+    val effectiveSchedule = effectiveControl?.schedule ?: ControlSchedule()
+    val effectiveBudget: ControlBudget? = effectiveControl?.budget
+    val effectiveBonus: ControlBonusGrants = effectiveControl?.bonus ?: ControlBonusGrants()
+    val effectiveAutoModes: List<ControlAutoModeRule> = effectiveControl?.autoModes.orEmpty()
+    val effectiveGuardFlags: ControlGuardFlags = effectiveControl?.guardFlags ?: ControlGuardFlags()
+    val effectiveContentFilter: ControlContentFilter = effectiveControl?.contentFilter ?: ControlContentFilter()
+    val effectiveCustomDomains: List<String> = effectiveControl?.customBlockedDomains?.domains.orEmpty()
+    val effectiveSiteRules: Map<String, ControlSiteRule> = effectiveControl?.siteRules.orEmpty()
+    val effectiveAllowlistEnabled: Boolean = effectiveControl?.allowlist?.enabled ?: false
+    val effectiveExemptAdmins: Boolean = effectiveControl?.exemptAdmins?.enabled ?: false
+    val effectiveDisableTaskManager: Boolean = effectiveControl?.disableTaskManager?.enabled ?: false
+
     LaunchedEffect(message) {
         if (!message.isNullOrBlank()) {
             snackbarHostState.showSnackbar(message)
-            onClearMessage()
+            onMessageShown()
         }
     }
-    Scaffold(
-        containerColor = SurfaceLight,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopBar(selectedDevice?.label ?: selectedDeviceId) {
-                confirm(
-                    "Sign out?",
-                    "You will need to sign in again before managing this laptop.",
-                    "Sign out",
-                    true,
-                    onSignOut
+
+    LaunchedEffect(pendingDeepLinkRoute) {
+        val target = pendingDeepLinkRoute ?: return@LaunchedEffect
+        navController.navigate(target) {
+            launchSingleTop = true
+        }
+        onDeepLinkConsumed()
+    }
+
+    val navigateToTopLevel: (TopLevelTab) -> Unit = { tab ->
+        navController.navigate(tab.route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    AdaptiveScaffold(
+        selectedTab = selectedTab,
+        showChrome = selectedTab != null,
+        selectedDevice = selectedDevice,
+        serverNow = syncState.serverNow,
+        pendingUnlockCount = pendingUnlockCount,
+        criticalEventCount = criticalEventCount,
+        snackbarHostState = snackbarHostState,
+        onSelectTab = navigateToTopLevel,
+        onOpenDeviceSwitcher = { showDeviceSwitcher = true },
+        floatingActionButton = {
+            if (selectedTab == TopLevelTab.HOME) {
+                ExtendedFloatingActionButton(
+                    onClick = { navController.navigate(GuardPulseRoute.PairLaptop) },
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                    text = { Text("Pair Laptop") }
                 )
             }
-        },
-        bottomBar = { BottomNav(tab) { tab = it } }
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).imePadding()) {
-            when (tab) {
-                0 -> DevicesTab(
-                    devices,
-                    loadingDevices,
-                    selectedDeviceId,
-                    syncState.serverNow,
-                    onSelectDevice,
-                    { deviceId ->
+        }
+    ) {
+        NavHost(
+            navController = navController,
+            startDestination = GuardPulseRoute.Home,
+            enterTransition = { fadeIn(animationSpec = tween(220)) },
+            exitTransition = { fadeOut(animationSpec = tween(180)) },
+            popEnterTransition = {
+                slideInHorizontally(animationSpec = tween(240)) { -it / 6 } + fadeIn(tween(200))
+            },
+            popExitTransition = {
+                slideOutHorizontally(animationSpec = tween(220)) { it / 6 } + fadeOut(tween(180))
+            }
+        ) {
+            composable<GuardPulseRoute.Home> {
+                HomeScreen(
+                    devices = devices,
+                    loadingDevices = loadingDevices,
+                    selectedDeviceId = selectedDeviceId,
+                    serverNow = syncState.serverNow,
+                    strictFocus = effectiveStrictFocus,
+                    unlockRequests = unlockRequests,
+                    apps = apps,
+                    appVersion = syncState.appVersion,
+                    latestLaptopVersion = syncState.latestLaptopVersion,
+                    checkingUpdate = syncState.checkingUpdate,
+                    instantLockPending = controlPending,
+                    onSetInstantLock = onSetInstantLock,
+                    onApproveUnlock = onApproveUnlock,
+                    onDenyUnlock = onDenyUnlock,
+                    onSelectDevice = onSelectDevice,
+                    onRemoveDevice = { deviceId ->
                         val label = devices.firstOrNull { it.deviceId == deviceId }?.label ?: deviceId
                         confirm(
                             "Remove paired laptop?",
-                            "The removal completes once the laptop comes back online and confirms. "
-                                + "Until then it stays listed as \u0022Waiting for laptop\u0022 and keeps its current protections.",
+                            "The removal completes once $label comes back online and confirms. " +
+                                "Until then it stays listed as \"waiting for laptop\" and keeps its current protections.",
                             "Remove",
                             true
                         ) { onRemoveDevice(deviceId) }
                     },
-                    onSendMessage,
-                    syncState.pairRequest,
-                    onPair,
-                    onScanQr
+                    onCheckUpdate = onCheckUpdate,
+                    onOpenPairLaptop = { navController.navigate(GuardPulseRoute.PairLaptop) },
+                    onOpenSafetyWebsites = { navController.navigate(GuardPulseRoute.SafetyWebsites) },
+                    onOpenDiagnostics = { navController.navigate(GuardPulseRoute.Diagnostics) },
+                    onRefresh = onReconnect,
+                    isRefreshing = loadingDevices,
+                    onConfirmAction = confirm,
+                    onError = { err ->
+                        confirm("Could not open link", err, "OK", false) {}
+                    }
                 )
-                1 -> ActivityTab(
-                    selectedDevice,
-                    selectedDeviceId,
-                    loadingDeviceDetails,
-                    syncState.activityCurrent,
-                    syncState.activityHistory,
-                    syncState.serverNow,
-                    syncState.tamperEvents,
+            }
+
+            composable<GuardPulseRoute.Activity> {
+                ActivityTab(
+                    selectedDevice = selectedDevice,
+                    selectedDeviceId = selectedDeviceId,
+                    loadingDeviceDetails = loadingDeviceDetails,
+                    activityCurrent = activityCurrent,
+                    activityHistory = activityHistory,
+                    apps = apps,
+                    serverNow = syncState.serverNow,
                     browser = syncState.browser,
-                    dnsQueries = syncState.dnsQueries
+                    dnsQueries = syncState.dnsQueries,
+                    onQuickBlockDomain = { rawDomain ->
+                        val normalized = normalizeCustomDomainForUi(rawDomain)
+                        if (normalized != null && selectedDeviceId != null) {
+                            val alreadyBlocked = effectiveCustomDomains.any { it.equals(normalized, ignoreCase = true) }
+                            if (!alreadyBlocked) {
+                                confirm(
+                                    "Block $normalized?",
+                                    "Add $normalized to your laptop's blocked websites list.",
+                                    "Block",
+                                    true
+                                ) {
+                                    val nextBlocked = (effectiveCustomDomains + normalized).distinct()
+                                    val nextRegistry = (syncState.customSites + normalized).distinct()
+                                    onSaveCustomDomains(nextBlocked, nextRegistry)
+                                }
+                            }
+                        }
+                    }
                 )
-                2 -> AppsTab(
-                    selectedDevice,
-                    selectedDeviceId,
-                    loadingDeviceDetails,
-                    apps,
-                    policies,
-                    states,
-                    syncState.confirmedStates,
-                    syncState,
-                    syncState.serverNow,
-                    onUpdatePolicy,
-                    onRescan,
-                    { packageName ->
+            }
+
+            composable<GuardPulseRoute.Apps> {
+                AppsTab(
+                    selectedDevice = selectedDevice,
+                    selectedDeviceId = selectedDeviceId,
+                    loadingDeviceDetails = loadingDeviceDetails,
+                    apps = apps,
+                    policies = policies,
+                    states = states,
+                    confirmedStates = syncState.confirmedStates,
+                    syncState = syncState,
+                    serverNow = syncState.serverNow,
+                    onUpdatePolicy = onUpdatePolicy,
+                    onSetAllowlist = onSetAllowlist,
+                    onGrantAppBonus = { packageName, minutes -> onGrantBonus(packageName, minutes) },
+                    onRescan = onRescan,
+                    onResetToday = { packageName ->
                         val label = apps[packageName]?.label ?: packageName
                         confirm(
                             "Reset today's limit?",
@@ -411,27 +782,46 @@ private fun ParentDashboard(
                             false
                         ) { onResetToday(packageName) }
                     },
-                    onGrantBonus = { packageName, minutes -> onGrantBonus(packageName, minutes) }
+                    onConfirmAction = confirm
                 )
-                3 -> SecurityTab(
-                    selectedDeviceId,
-                    loadingDeviceDetails,
-                    apps,
-                    states,
-                    modes,
-                    activeMode,
-                    safeMode,
-                    security,
-                    unlockRequests,
-                    syncState,
-                    onSetPin,
-                    onApproveUnlock,
-                    onDenyUnlock,
-                    onCreateMode,
-                    onRenameMode,
-                    onDeleteMode,
-                    onUpdateModePolicy,
-                    { mode ->
+            }
+
+            composable<GuardPulseRoute.Controls> {
+                ControlsScreen(
+                    selectedDeviceLabel = selectedDevice?.label,
+                    apps = apps,
+                    states = states,
+                    serverNow = syncState.serverNow,
+                    modes = modes,
+                    activeMode = activeMode,
+                    expandedModeId = expandedModeId,
+                    newModeName = newModeName,
+                    schedule = effectiveSchedule,
+                    budget = effectiveBudget,
+                    bonus = effectiveBonus,
+                    autoModes = effectiveAutoModes,
+                    strictFocus = effectiveStrictFocus,
+                    pending = controlPending,
+                    onNewModeNameChange = { newModeName = it },
+                    onCreateMode = {
+                        if (newModeName.isNotBlank()) {
+                            onCreateMode(newModeName)
+                            newModeName = ""
+                        }
+                    },
+                    onToggleMode = { modeId ->
+                        expandedModeId = if (expandedModeId == modeId) null else modeId
+                    },
+                    onRenameMode = onRenameMode,
+                    onDeleteMode = { mode ->
+                        confirm(
+                            "Delete ${mode.name}?",
+                            "This removes the mode and its per-app rules from this laptop.",
+                            "Delete",
+                            true
+                        ) { onDeleteMode(mode.modeId) }
+                    },
+                    onSetActiveMode = { mode ->
                         confirm(
                             if (mode == null) "Disable active mode?" else "Activate ${mode.name}?",
                             if (mode == null) {
@@ -443,45 +833,232 @@ private fun ParentDashboard(
                             false
                         ) { onSetActiveMode(mode) }
                     },
-                    onStartSafeMode,
-                    onStopSafeMode,
-                    onUpdateBudget,
-                    onUpdateAllowlist,
-                    onUpdateCustomBlockedDomains,
-                    confirm,
-                    onOpenTvSetup,
-                    onReconnect,
-                    onRepairControl,
-                    onUpdateSchedule,
-                    onUpdateContentFilter,
-                    onAddCoOwner,
-                    onRemoveCoOwner,
-                    onFetchDiagnosticsLogs,
-                    onCheckUpdate,
-                    onUpdateExemptAdmins,
-                    onUpdateDisableTaskManager,
-                    onUpdateAutoModes,
-                    onUpdateSiteRules,
-                    onUpdateStrictFocus,
-                    onUpdateGuardFlags,
-                    onGrantBonus,
-                    onCaptureSnapshot,
-                    onClearSnapshot,
-                    onToggleMonitorService
+                    onUpdateModePolicy = onUpdateModePolicy,
+                    onSaveSchedule = onSaveSchedule,
+                    onSetBudget = onSetBudget,
+                    onGrantDeviceBonus = { minutes -> onGrantBonus(null, minutes) },
+                    onResetBonus = { onGrantBonus(null, 0) },
+                    onSaveAutoModes = onSaveAutoModes,
+                    onSaveStrictFocus = onSaveStrictFocus,
+                    exemptAdminsEnabled = effectiveExemptAdmins,
+                    disableTaskManagerEnabled = effectiveDisableTaskManager,
+                    onUpdateExemptAdmins = onUpdateExemptAdmins,
+                    onUpdateDisableTaskManager = onUpdateDisableTaskManager,
+                    onConfirmAction = confirm
                 )
-                4 -> EventsTab(tamperEvents)
             }
-            confirmAction?.let { action ->
-                ConfirmDialog(
-                    action = action,
-                    onDismiss = { confirmAction = null },
-                    onConfirm = {
-                        val pending = confirmAction ?: return@ConfirmDialog
-                        confirmAction = null
-                        pending.onConfirm()
+
+            composable<GuardPulseRoute.Settings> {
+                SettingsHubScreen(
+                    preferences = preferences,
+                    safetyActive = effectiveContentFilter.adult ||
+                        effectiveContentFilter.social ||
+                        effectiveContentFilter.gambling ||
+                        effectiveContentFilter.gaming ||
+                        effectiveCustomDomains.isNotEmpty(),
+                    alertsEnabled = syncState.monitorServiceActive,
+                    unreadEventsCount = criticalEventCount,
+                    pinConfigured = security.pinConfigured,
+                    biometricEnabled = ParentBiometricGate.isEnabled(context),
+                    onOpenSafetyWebsites = { navController.navigate(GuardPulseRoute.SafetyWebsites) },
+                    onOpenPinLock = { navController.navigate(GuardPulseRoute.PinLock) },
+                    onOpenFamily = { navController.navigate(GuardPulseRoute.Family) },
+                    onOpenNotificationsGuide = { navController.navigate(GuardPulseRoute.NotificationsGuide) },
+                    onOpenEvents = { navController.navigate(GuardPulseRoute.Events) },
+                    onOpenDiagnostics = { navController.navigate(GuardPulseRoute.Diagnostics) },
+                    onDeleteAccount = {
+                        confirm(
+                            "Delete account?",
+                            "This permanently removes your account and device links. This action cannot be undone.",
+                            "Delete account",
+                            true,
+                            onDeleteAccount
+                        )
+                    },
+                    appVersion = syncState.appVersion,
+                    latestLaptopVersion = syncState.latestLaptopVersion,
+                    selectedDeviceLabel = selectedDevice?.label,
+                    selectedDeviceId = selectedDeviceId,
+                    onSignOut = {
+                        confirm(
+                            "Sign out?",
+                            "You will need to sign in again before managing your laptops.",
+                            "Sign out",
+                            true,
+                            onSignOut
+                        )
                     }
                 )
             }
+
+            composable<GuardPulseRoute.PairLaptop> {
+                PairLaptopScreen(
+                    pairRequest = syncState.pairRequest,
+                    onPair = onPair,
+                    onScanQr = onScanQr,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<GuardPulseRoute.SafetyWebsites> {
+                SettingsSubScreenScaffold(
+                    title = "Safety & Websites",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    SafetyWebsitesScreen(
+                        selectedDeviceId = selectedDeviceId,
+                        flags = effectiveGuardFlags,
+                        contentFilter = effectiveContentFilter,
+                        customSites = syncState.customSites,
+                        customBlockedDomains = effectiveCustomDomains,
+                        siteRules = effectiveSiteRules,
+                        dnsQueries = syncState.dnsQueries,
+                        onSaveFlags = onSaveGuardFlags,
+                        onSaveContentFilter = onSaveContentFilter,
+                        onSaveCustomSites = onSaveCustomDomains,
+                        onSaveSiteRules = onSaveSiteRules,
+                        controlsEnabled = !controlPending,
+                        snackbarHostState = snackbarHostState,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
+
+            composable<GuardPulseRoute.Family> {
+                SettingsSubScreenScaffold(
+                    title = "Family & Messages",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    FamilyScreen(
+                        selectedDeviceId = selectedDeviceId,
+                        messages = syncState.messages,
+                        coOwners = syncState.coOwnerEntries,
+                        onSendMessage = { text ->
+                            selectedDeviceId?.let { id ->
+                                onSendMessage(id, text, {}, {})
+                            }
+                        },
+                        onAddCoOwner = { uid, _, _ -> onAddCoOwner(uid) },
+                        onRemoveCoOwner = onRemoveCoOwner,
+                        isOwner = syncState.isOwner,
+                        pending = controlPending,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
+
+            composable<GuardPulseRoute.Diagnostics> {
+                SettingsSubScreenScaffold(
+                    title = "Diagnostics & Health",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    DiagnosticsScreen(
+                        selectedDeviceId = selectedDeviceId,
+                        security = security,
+                        syncState = syncState,
+                        onReconnect = onReconnect,
+                        onRepairControl = onRepairControl,
+                        onOpenLaptopSetup = onOpenLaptopSetup,
+                        onFetchLogs = onFetchLogs,
+                        onCheckUpdate = onCheckUpdate,
+                        onCaptureSnapshot = onCaptureSnapshot,
+                        onClearSnapshot = onClearSnapshot,
+                        snackbarHostState = snackbarHostState,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
+
+            composable<GuardPulseRoute.PinLock> {
+                SettingsSubScreenScaffold(
+                    title = "PIN & App Lock",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    PinLockScreen(
+                        selectedDeviceId = selectedDeviceId,
+                        security = security,
+                        onSetPin = onSetPin,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
+
+            composable<GuardPulseRoute.NotificationsGuide> {
+                SettingsSubScreenScaffold(
+                    title = "Notifications & Battery",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    NotificationsGuideScreen(
+                        selectedDeviceId = selectedDeviceId,
+                        pushReady = syncState.pushReady,
+                        onMonitorActiveChange = onMonitorActiveChange,
+                        onShowPermissionDisclosure = { showPermissionDisclosure = true },
+                        onRequestBiometricSkip = onRequestBiometricSkip,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
+
+            composable<GuardPulseRoute.Events> {
+                SettingsSubScreenScaffold(
+                    title = "Events & Tamper Log",
+                    onBack = { navController.popBackStack() }
+                ) { contentModifier ->
+                    EventsScreen(
+                        tamperEvents = tamperEvents,
+                        showPageTitle = false,
+                        modifier = contentModifier
+                    )
+                }
+            }
         }
+    }
+
+    if (showDeviceSwitcher) {
+        DeviceSwitcherSheet(
+            devices = devices,
+            selectedDeviceId = selectedDeviceId,
+            serverNow = syncState.serverNow,
+            onSelectDevice = onSelectDevice,
+            onPairNewLaptop = { navController.navigate(GuardPulseRoute.PairLaptop) },
+            onDismiss = { showDeviceSwitcher = false }
+        )
+    }
+
+    if (showPermissionDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showPermissionDisclosure = false },
+            title = { Text("Permission Disclosure", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "GuardPulse Parent uses Notifications (to alert you of unlock and tamper events in real time) and Camera (only when you tap Scan QR Code to pair a laptop). No camera frames or contacts leave your device."
+                )
+            },
+            confirmButton = {
+                Button(onClick = { showPermissionDisclosure = false }) {
+                    Text("Got it")
+                }
+            }
+        )
+    }
+
+    confirmAction?.let { action ->
+        ConfirmActionDialog(
+            title = action.title,
+            message = action.body,
+            confirmLabel = action.confirmLabel,
+            destructive = action.destructive,
+            onDismiss = { confirmAction = null },
+            onConfirm = {
+                val pending = confirmAction ?: return@ConfirmActionDialog
+                confirmAction = null
+                pending.onConfirm()
+            }
+        )
     }
 }

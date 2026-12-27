@@ -1,11 +1,14 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
-import com.guardpulse.parentcontrol.shared.PolicyConstants
+import androidx.compose.runtime.Immutable
+import com.guardpulse.parentcontrol.shared.ControlBonusGrants
 import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
+import com.guardpulse.parentcontrol.shared.PolicyConstants
 import com.guardpulse.parentcontrol.shared.SyncAppliedRevision
 import com.guardpulse.parentcontrol.shared.SyncDesiredRevision
 import com.guardpulse.parentcontrol.shared.SyncRuntimeState
 
+@Immutable
 data class ParentDevice(
     val deviceId: String,
     val label: String,
@@ -21,6 +24,7 @@ data class ParentDevice(
     val appVersion: String? = null
 )
 
+@Immutable
 data class ParentApp(
     val packageName: String,
     val label: String,
@@ -28,12 +32,62 @@ data class ParentApp(
     val protectedReason: String?
 )
 
+@Immutable
 data class ParentPolicy(
     val manualBlocked: Boolean = false,
     val dailyLimitMinutes: Int? = null,
-    val sessionLimitMinutes: Int? = null
+    val sessionLimitMinutes: Int? = null,
+    val sessionCooldownMinutes: Int? = null
 )
 
+@Immutable
+data class OptimisticPolicyEntry(
+    val policy: ParentPolicy,
+    val expiresAtMs: Long,
+    val revisionId: String? = null
+)
+
+@Immutable
+data class OptimisticBonusEntry(
+    val bonus: ControlBonusGrants,
+    val expiresAtMs: Long,
+    val revisionId: String? = null
+)
+
+@Immutable
+data class CoOwnerEntry(
+    val uid: String,
+    val email: String? = null,
+    val label: String? = null,
+    val addedAt: Long? = null
+)
+
+@Immutable
+data class ParentMessage(
+    val messageId: String,
+    val text: String,
+    val sentBy: String? = null,
+    val senderUid: String? = sentBy,
+    val createdAt: Long? = null,
+    val deliveredAt: Long? = null,
+    val readAt: Long? = null
+)
+
+@Immutable
+data class DiagnosticLogEntry(
+    val id: String,
+    val level: String = "INFO",
+    val tag: String = "",
+    val message: String = "",
+    val timestamp: Long? = null,
+    val lineCount: Int? = null,
+    val hardeningScore: Int? = null,
+    val vpnActive: Boolean? = null,
+    val queriesToday: Int? = null,
+    val blockedToday: Int? = null
+)
+
+@Immutable
 data class ParentMode(
     val modeId: String,
     val name: String,
@@ -42,12 +96,14 @@ data class ParentMode(
     val updatedAt: Long? = null
 )
 
+@Immutable
 data class ActiveMode(
     val modeId: String? = null,
     val modeName: String? = null,
     val activatedAt: Long? = null
 )
 
+@Immutable
 data class SafeModeState(
     val enabled: Boolean = false,
     val until: Long? = null,
@@ -59,6 +115,7 @@ data class SafeModeState(
     }
 }
 
+@Immutable
 data class ParentState(
     val suspended: Boolean = false,
     val requestedSuspended: Boolean = false,
@@ -83,6 +140,7 @@ data class ParentState(
     val lastError: String? = null
 )
 
+@Immutable
 data class SecurityRuntime(
     val enforcementMode: String = PolicyConstants.ENFORCEMENT_UNPROTECTED,
     val deviceOwner: Boolean = false,
@@ -107,6 +165,7 @@ data class SecurityRuntime(
     val updatedAt: Long? = null
 )
 
+@Immutable
 data class UnlockRequest(
     val requestId: String,
     val packageName: String,
@@ -122,6 +181,7 @@ data class UnlockRequest(
     val note: String? = null
 )
 
+@Immutable
 data class TamperEvent(
     val eventId: String,
     val type: String,
@@ -129,6 +189,7 @@ data class TamperEvent(
     val createdAt: Long?
 )
 
+@Immutable
 data class HardeningReportState(
     val bitlocker: Boolean = false,
     val secureBoot: Boolean = false,
@@ -139,6 +200,7 @@ data class HardeningReportState(
     val updatedAt: Long? = null
 )
 
+@Immutable
 data class ScreenSnapshotState(
     val imageBase64: String,
     val capturedAt: Long,
@@ -146,6 +208,7 @@ data class ScreenSnapshotState(
     val encryptedEnvelope: SnapshotEnvelope? = null
 )
 
+@Immutable
 data class DnsQueryLog(
     val id: String,
     val domain: String,
@@ -153,6 +216,7 @@ data class DnsQueryLog(
     val timestampMs: Long = 0L
 )
 
+@Immutable
 data class DeviceActivity(
     val runtimeApp: String = "",
     val appKey: String = "",
@@ -173,6 +237,7 @@ data class DeviceActivity(
     val updatedAt: Long = 0L
 )
 
+@Immutable
 data class ActivityHistoryEntry(
     val id: String,
     val type: String,
@@ -190,6 +255,7 @@ data class ActivityHistoryEntry(
     val url: String? = null
 )
 
+@Immutable
 data class ParentCommand(
     val commandId: String,
     val type: String,
@@ -201,6 +267,7 @@ data class ParentCommand(
     val error: String? = null
 )
 
+@Immutable
 data class PairRequestState(
     val deviceId: String,
     val requestId: String,
@@ -228,6 +295,7 @@ enum class ControlAvailability {
     INVALID
 }
 
+@Immutable
 data class ParentSyncUiState(
     val configured: Boolean = true,
     val firebaseMessage: String? = null,
@@ -255,6 +323,8 @@ data class ParentSyncUiState(
     val appliedRevision: SyncAppliedRevision = SyncAppliedRevision(),
     val desiredControl: ControlSnapshotV2? = null,
     val confirmedControl: ControlSnapshotV2? = null,
+    val failedRevisionId: String? = null,
+    val lastSyncError: String? = null,
     val syncRuntime: SyncRuntimeState = SyncRuntimeState(),
     val controlV2Exists: Boolean = false,
     val controlAvailability: ControlAvailability = ControlAvailability.UNKNOWN,
@@ -268,19 +338,27 @@ data class ParentSyncUiState(
     // Switches the parent just tapped render instantly from here; cleared when the
     // laptop acks (promoteConfirmedControl) or after OPTIMISTIC_POLICY_TTL_MS.
     val optimisticPolicies: Map<String, OptimisticPolicy> = emptyMap(),
+    val optimisticPolicyEntries: Map<String, OptimisticPolicyEntry> = emptyMap(),
     val coOwners: List<String> = emptyList(),
+    val coOwnerEntries: List<CoOwnerEntry> = emptyList(),
+    val messages: List<ParentMessage> = emptyList(),
+    val diagnosticLogs: List<DiagnosticLogEntry> = emptyList(),
     val diagnosticsLogs: String? = null,
     val diagnosticsUpdatedAt: Long? = null,
     val hardening: HardeningReportState? = null,
     val snapshot: ScreenSnapshotState? = null,
     val dnsQueries: List<DnsQueryLog> = emptyList(),
     val monitorServiceRunning: Boolean = false,
+    val monitorServiceActive: Boolean = monitorServiceRunning,
+    val checkingUpdate: Boolean = false,
+    val isOwner: Boolean = false,
     val pushReady: Boolean = false,
     val appVersion: String? = null,
     val latestLaptopVersion: String? = null,
     val message: String? = null
 )
 
+@Immutable
 data class OptimisticPolicy(
     val policy: ParentPolicy,
     val timestamp: Long
@@ -323,4 +401,47 @@ internal fun ParentSyncUiState.isAppPolicyPending(packageName: String): Boolean 
         desiredRule?.dailyLimitMinutes != confirmedRule?.dailyLimitMinutes ||
         desiredRule?.sessionLimitMinutes != confirmedRule?.sessionLimitMinutes ||
         desired.activeMode != confirmed.activeMode
+}
+
+/**
+ * True while the parent's requested policy for an app has not been reflected
+ * by the laptop — either the laptop acked an older snapshot (desired vs
+ * confirmed differ) or it has never confirmed anything while a desired
+ * snapshot exists (the pre-confirmation hole the original predicate missed).
+ * Returns false once the laptop explicitly rejects the desired revision so
+ * controls unlock for retry/editing.
+ */
+internal fun ParentSyncUiState.isAppPolicyWaitingForLaptop(packageName: String): Boolean {
+    val desired = desiredControl ?: return false
+    if (appliedRevision.revisionId == desired.revisionId &&
+        appliedRevision.status == PolicyConstants.SYNC_STATUS_FAILED
+    ) {
+        return false
+    }
+    val confirmed = confirmedControl
+    val desiredRule = desired.apps[packageName]
+    if (confirmed == null) {
+        return appliedRevision.revisionId != desired.revisionId ||
+            appliedRevision.status != PolicyConstants.SYNC_STATUS_APPLIED
+    }
+    val confirmedRule = confirmed.apps[packageName]
+    val ruleChanged = desiredRule?.manualBlocked != confirmedRule?.manualBlocked ||
+        desiredRule?.dailyLimitMinutes != confirmedRule?.dailyLimitMinutes ||
+        desiredRule?.sessionLimitMinutes != confirmedRule?.sessionLimitMinutes
+    return ruleChanged || isAppPolicyPending(packageName)
+}
+
+internal fun ParentSyncUiState.isAppPolicyFailed(packageName: String): Boolean {
+    val desired = desiredControl ?: return false
+    val isFailed = (appliedRevision.revisionId == desired.revisionId &&
+        appliedRevision.status == PolicyConstants.SYNC_STATUS_FAILED) ||
+        failedRevisionId == desired.revisionId
+    if (!isFailed) return false
+    if (desiredRevision?.target == packageName) return true
+    val confirmed = confirmedControl ?: return true
+    val desiredRule = desired.apps[packageName]
+    val confirmedRule = confirmed.apps[packageName]
+    return desiredRule?.manualBlocked != confirmedRule?.manualBlocked ||
+        desiredRule?.dailyLimitMinutes != confirmedRule?.dailyLimitMinutes ||
+        desiredRule?.sessionLimitMinutes != confirmedRule?.sessionLimitMinutes
 }

@@ -1,0 +1,14 @@
+<resources>
+    <style name="Theme.GuardPulse" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:colorAccent">#93C5FD</item>
+    </style>
+
+    <style name="Theme.GuardPulse.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#0B1220</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <item name="postSplashScreenTheme">@style/Theme.GuardPulse</item>
+    </style>
+</resources>

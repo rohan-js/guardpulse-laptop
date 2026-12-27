@@ -3,7 +3,9 @@ package com.guardpulse.parentcontrol.parent
 import android.app.Application
 import com.guardpulse.parentcontrol.shared.FirebaseConfiguration
 import com.guardpulse.parentcontrol.shared.FirebaseRuntime
+import dagger.hilt.android.HiltAndroidApp
 
+@HiltAndroidApp
 class ParentControlApp : Application() {
     override fun onCreate() {
         super.onCreate()

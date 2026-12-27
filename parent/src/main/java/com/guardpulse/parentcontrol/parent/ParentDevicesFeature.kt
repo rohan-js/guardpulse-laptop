@@ -1,92 +1,97 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
-import android.graphics.Color as AndroidColor
 import android.net.Uri
-import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.result.ActivityResultLauncher
-import androidx.activity.viewModels
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Laptop
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.core.view.WindowCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.guardpulse.parentcontrol.shared.PolicyConstants
+import com.guardpulse.parentcontrol.parent.ui.components.HealthBadge
+import com.guardpulse.parentcontrol.parent.ui.components.HeroStatusCard
+import com.guardpulse.parentcontrol.parent.ui.components.LivePulseDot
+import com.guardpulse.parentcontrol.parent.ui.components.OtpCodeInput
+import com.guardpulse.parentcontrol.parent.ui.components.SectionHeader
+import com.guardpulse.parentcontrol.parent.ui.components.ShimmerCard
+import com.guardpulse.parentcontrol.parent.ui.components.StatusPill
+import com.guardpulse.parentcontrol.parent.ui.components.StatusTone
+import com.guardpulse.parentcontrol.parent.ui.components.TonalSurfaceCard
+import com.guardpulse.parentcontrol.parent.ui.theme.GuardPulseTheme
 import com.guardpulse.parentcontrol.shared.ControlProtocol
+import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.DeviceFreshness
-import com.guardpulse.parentcontrol.shared.PinHasher
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
-import java.util.Locale
+import com.guardpulse.parentcontrol.shared.PolicyConstants
 
 internal data class PairingPayload(
     val deviceId: String?,
@@ -114,106 +119,802 @@ internal fun preferredDeviceId(
         ?: devices.singleOrNull()?.deviceId
 }
 
-
+/**
+ * Laptop Home dashboard with pending unlock request banner, active laptop hero card,
+ * 3-tier offline/removal warning, update banner, quick Pause/Resume control,
+ * Safety & Websites 1-tap shortcut, and compact paired laptops list.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DevicesTab(
+internal fun HomeScreen(
     devices: List<ParentDevice>,
     loadingDevices: Boolean,
     selectedDeviceId: String?,
     serverNow: Long,
+    strictFocus: ControlStrictFocus,
+    unlockRequests: List<UnlockRequest>,
+    apps: Map<String, ParentApp>,
+    appVersion: String?,
+    latestLaptopVersion: String?,
+    checkingUpdate: Boolean,
+    instantLockPending: Boolean,
+    pendingUnpairIds: Set<String> = emptySet(),
+    onSetInstantLock: (Boolean, Int?) -> Unit,
+    onApproveUnlock: (UnlockRequest, String, Long?) -> Unit,
+    onDenyUnlock: (UnlockRequest) -> Unit,
     onSelectDevice: (String) -> Unit,
     onRemoveDevice: (String) -> Unit,
-    onSendMessage: (String, String, () -> Unit, (String) -> Unit) -> Unit,
-    pairRequest: PairRequestState?,
-    onPair: (String, String, String) -> Unit,
-    onScanQr: () -> Unit
+    onCheckUpdate: () -> Unit,
+    onOpenPairLaptop: () -> Unit,
+    onOpenSafetyWebsites: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
+    onRefresh: () -> Unit = {},
+    isRefreshing: Boolean = false,
+    onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit = { _, _, _, _, action -> action() },
+    onError: (String) -> Unit = {}
 ) {
-    var payload by remember { mutableStateOf("") }
-    var deviceId by remember { mutableStateOf("") }
-    var codeDigits by remember { mutableStateOf(List(6) { "" }) }
-    LazyColumn(
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        contentPadding = PaddingValues(18.dp)
+    val pendingUnlocks = remember(unlockRequests, serverNow) {
+        unlockRequests.filter { isPendingUnlock(it, serverNow) }
+    }
+    val selected = devices.firstOrNull { it.deviceId == selectedDeviceId }
+    val currentLaptopVer = selected?.appVersion ?: appVersion
+    val updateAvailable = isNewerLaptopVersion(currentLaptopVer, latestLaptopVersion)
+
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        item {
-            GuardSectionTitle("Laptop Control")
-            val selected = devices.firstOrNull { it.deviceId == selectedDeviceId }
-            selected?.let {
-                SelectedDeviceBanner(it)
-            }
-        }
-        item {
-            GuardCard {
-                Text("Pair New Laptop", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
-                Text("Scan the QR code displayed on your laptop or enter details manually.", color = TextMuted, modifier = Modifier.padding(top = 8.dp))
-                pairRequest?.let { request ->
-                    StatusLabel(
-                        "Pairing ${request.status}",
-                        when (request.status) {
-                            PolicyConstants.PAIR_ACCEPTED -> SuccessGreen
-                            PolicyConstants.PAIR_PENDING -> ActionBlue
-                            else -> AlertRed
-                        },
-                        Modifier.padding(top = 12.dp)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 12.dp,
+                bottom = 96.dp
+            )
+        ) {
+            if (pendingUnlocks.isNotEmpty()) {
+                item(key = "pending_unlocks") {
+                    PendingUnlockRequestsBanner(
+                        requests = pendingUnlocks,
+                        apps = apps,
+                        onApprove = onApproveUnlock,
+                        onDeny = onDenyUnlock
                     )
                 }
+            }
+
+            if (updateAvailable && !latestLaptopVersion.isNullOrBlank()) {
+                item(key = "update_banner") {
+                    UpdateBannerCard(
+                        latestVersion = latestLaptopVersion,
+                        currentVersion = currentLaptopVer,
+                        checking = checkingUpdate,
+                        onCheckUpdate = onCheckUpdate
+                    )
+                }
+            }
+
+            if (selected != null) {
+                item(key = "hero_device") {
+                    SelectedDeviceBanner(
+                        device = selected,
+                        serverNow = serverNow,
+                        isPendingUnpair = selected.deviceId in pendingUnpairIds ||
+                            selected.label.endsWith(" (waiting for laptop)")
+                    )
+                }
+                item(key = "instant_lock") {
+                    InstantLockActionCard(
+                        strictFocus = strictFocus,
+                        serverNow = serverNow,
+                        onToggleLock = onSetInstantLock,
+                        pending = instantLockPending,
+                        onConfirmAction = onConfirmAction
+                    )
+                }
+                item(key = "quick_actions_row") {
+                    QuickActionsRow(
+                        instantLockPending = instantLockPending,
+                        checkingUpdate = checkingUpdate,
+                        onPause30m = { onSetInstantLock(true, 30) },
+                        onOpenWebSites = onOpenSafetyWebsites,
+                        onOpenSnapshot = onOpenDiagnostics,
+                        onCheckUpdate = onCheckUpdate
+                    )
+                }
+                item(key = "safety_websites_shortcut") {
+                    SafetyWebsitesShortcutCard(onClick = onOpenSafetyWebsites)
+                }
+            } else if (loadingDevices) {
+                item(key = "loading_hero") {
+                    ShimmerCard(height = 148.dp)
+                }
+            } else {
+                item(key = "empty_home") {
+                    EmptyHomeCard(onPairLaptop = onOpenPairLaptop)
+                }
+            }
+
+            if (devices.isNotEmpty()) {
+                val activeCount = devices.count {
+                    ControlProtocol.freshness(it.online, it.lastSeen, serverNow) == DeviceFreshness.LIVE
+                }
+                item(key = "devices_header") {
+                    SectionHeader(
+                        title = "Paired Laptops ($activeCount online)",
+                        actionLabel = "+ Pair",
+                        onAction = onOpenPairLaptop
+                    )
+                }
+                items(devices, key = { it.deviceId }) { device ->
+                    CompactDeviceRowCard(
+                        device = device,
+                        selected = device.deviceId == selectedDeviceId,
+                        serverNow = serverNow,
+                        isPendingUnpair = device.deviceId in pendingUnpairIds ||
+                            device.label.endsWith(" (waiting for laptop)"),
+                        onSelectDevice = onSelectDevice,
+                        onRemoveDevice = onRemoveDevice
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickActionsRow(
+    instantLockPending: Boolean,
+    checkingUpdate: Boolean,
+    onPause30m: () -> Unit,
+    onOpenWebSites: () -> Unit,
+    onOpenSnapshot: () -> Unit,
+    onCheckUpdate: () -> Unit
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item(key = "qa_pause") {
+            AssistChip(
+                enabled = !instantLockPending,
+                onClick = onPause30m,
+                label = { Text("Pause 30m") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Pause,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            )
+        }
+        item(key = "qa_web") {
+            AssistChip(
+                onClick = onOpenWebSites,
+                label = { Text("Web & Sites") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            )
+        }
+        item(key = "qa_snapshot") {
+            AssistChip(
+                onClick = onOpenSnapshot,
+                label = { Text("Snapshot") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoCamera,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            )
+        }
+        item(key = "qa_update") {
+            AssistChip(
+                enabled = !checkingUpdate,
+                onClick = onCheckUpdate,
+                label = { Text(if (checkingUpdate) "Checking…" else "Check Update") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SafetyWebsitesShortcutCard(onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    TonalSurfaceCard(
+        containerColor = scheme.surfaceContainerLow,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(scheme.secondaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Language,
+                    contentDescription = null,
+                    tint = scheme.onSecondaryContainer,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Safety & Websites",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = scheme.onSurface,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Block custom sites, filters, and SafeSearch in 1 tap.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "Open Safety & Websites",
+                tint = scheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingUnlockRequestsBanner(
+    requests: List<UnlockRequest>,
+    apps: Map<String, ParentApp>,
+    onApprove: (UnlockRequest, String, Long?) -> Unit,
+    onDeny: (UnlockRequest) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val extended = GuardPulseTheme.extendedColors
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = extended.warningContainer
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.LockOpen,
+                    contentDescription = null,
+                    tint = extended.onWarningContainer
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (requests.size == 1) {
+                            "1 Pending Unlock Request"
+                        } else {
+                            "${requests.size} Pending Unlock Requests"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = extended.onWarningContainer,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Approve a temporary unlock or deny right from Home.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extended.onWarningContainer.copy(alpha = 0.85f)
+                    )
+                }
+            }
+
+            requests.forEachIndexed { index, request ->
+                val appLabel = apps[request.packageName]?.label
+                    ?.takeIf { it.isNotBlank() }
+                    ?: request.packageName.ifBlank { "App" }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (request.reason.isNotBlank()) {
+                            "$appLabel — ${request.reason}"
+                        } else {
+                            appLabel
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = extended.onWarningContainer,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onApprove(
+                                    request,
+                                    PolicyConstants.UNLOCK_APPROVAL_TIMED,
+                                    PolicyConstants.UNLOCK_15_MINUTES_MS
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text("Approve 15m")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                onApprove(
+                                    request,
+                                    PolicyConstants.UNLOCK_APPROVAL_TIMED,
+                                    PolicyConstants.UNLOCK_30_MINUTES_MS
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text("30m")
+                        }
+                        OutlinedButton(
+                            onClick = { onDeny(request) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = scheme.error
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text("Deny")
+                        }
+                    }
+                }
+                if (index < requests.lastIndex) {
+                    HorizontalDivider(
+                        color = extended.onWarningContainer.copy(alpha = 0.2f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyHomeCard(onPairLaptop: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    HeroStatusCard(
+        containerColor = scheme.primaryContainer,
+        contentColor = scheme.onPrimaryContainer
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Laptop,
+            contentDescription = null,
+            modifier = Modifier.size(40.dp)
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "No laptops paired yet",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Pair your Windows laptop in under a minute to manage apps, websites, limits, and bedtime schedules.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = scheme.onPrimaryContainer.copy(alpha = 0.85f),
+            modifier = Modifier.padding(top = 6.dp, bottom = 16.dp)
+        )
+        Button(
+            onClick = onPairLaptop,
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(imageVector = Icons.Rounded.Add, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Pair Your First Laptop")
+        }
+    }
+}
+
+/**
+ * Dedicated full-screen 3-step laptop pairing flow with QR hero action and expandable manual entry.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PairLaptopScreen(
+    pairRequest: PairRequestState?,
+    onPair: (String, String, String) -> Unit,
+    onScanQr: () -> Unit,
+    onBack: () -> Unit
+) {
+    var manualExpanded by remember { mutableStateOf(false) }
+    var payload by remember { mutableStateOf("") }
+    var deviceId by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    val scheme = MaterialTheme.colorScheme
+
+    Scaffold(
+        containerColor = scheme.surface,
+        topBar = {
+            TopAppBar(
+                title = { Text("Pair New Laptop") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = scheme.surface
+                )
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            HeroStatusCard(
+                containerColor = scheme.primaryContainer,
+                contentColor = scheme.onPrimaryContainer
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCodeScanner,
+                    contentDescription = null,
+                    modifier = Modifier.size(36.dp)
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Link your laptop in seconds",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Point your phone camera at the pairing QR code shown by the GuardPulse Laptop Device Service.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
+                )
                 Button(
                     onClick = onScanQr,
-                    colors = ButtonDefaults.buttonColors(containerColor = GuardNavy),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth().padding(top = 18.dp).height(52.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
                 ) {
-                    Icon(Icons.Outlined.Add, contentDescription = null)
+                    Icon(imageVector = Icons.Rounded.QrCodeScanner, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text("Scan QR Code")
                 }
-                Text("OR MANUAL ENTRY", style = MaterialTheme.typography.labelSmall, color = TextMuted, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 18.dp, bottom = 10.dp))
-                GuardTextField(payload, { payload = it }, "QR payload", "guardpulse://pair?deviceId=...")
-                Spacer(Modifier.height(12.dp))
-                GuardTextField(deviceId, { deviceId = it }, "Device ID", "e.g. LAPTOP-9A8B7C")
-                Text("6-Digit Code", style = MaterialTheme.typography.labelSmall, color = TextMuted, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    codeDigits.forEachIndexed { index, digit ->
-                        if (index == 3) Text("-", color = TextMuted)
-                        OutlinedTextField(
-                            value = digit,
-                            onValueChange = { value ->
-                                codeDigits = codeDigits.toMutableList().also { it[index] = value.filter(Char::isDigit).take(1) }
-                            },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.titleMedium.copy(textAlign = TextAlign.Center),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(42.dp)
-                        )
+            }
+
+            pairRequest?.let { request ->
+                val tone = when (request.status) {
+                    PolicyConstants.PAIR_ACCEPTED -> StatusTone.SUCCESS
+                    PolicyConstants.PAIR_PENDING -> StatusTone.INFO
+                    else -> StatusTone.ERROR
+                }
+                TonalSurfaceCard {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        StatusPill(label = "Pairing ${request.status}", tone = tone)
+                        if (request.status == PolicyConstants.PAIR_PENDING) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
                     }
                 }
-                Button(
-                    onClick = { onPair(payload, deviceId, codeDigits.joinToString("")) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ActionBlue),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth().padding(top = 18.dp).height(52.dp)
-                ) { Text("Connect Manually") }
+            }
+
+            TonalSurfaceCard {
+                Text(
+                    text = "How to pair",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(12.dp))
+                PairingStepRow(
+                    step = "1",
+                    title = "Open GuardPulse on your laptop",
+                    detail = "Launch the setup window from the tray icon to display your pairing QR code and 6-digit code."
+                )
+                Spacer(Modifier.height(10.dp))
+                PairingStepRow(
+                    step = "2",
+                    title = "Scan the QR code",
+                    detail = "Tap Scan QR Code above to pair automatically without typing."
+                )
+                Spacer(Modifier.height(10.dp))
+                PairingStepRow(
+                    step = "3",
+                    title = "Wait for confirmation",
+                    detail = "Your laptop will appear on Home once pairing is accepted."
+                )
+            }
+
+            TonalSurfaceCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { manualExpanded = !manualExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Enter code manually",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = scheme.onSurface,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Use the Device ID and 6-digit code shown on the laptop.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = if (manualExpanded) {
+                            Icons.Rounded.ExpandLess
+                        } else {
+                            Icons.Rounded.ExpandMore
+                        },
+                        contentDescription = if (manualExpanded) "Collapse" else "Expand",
+                        tint = scheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(visible = manualExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        GuardTextField(
+                            value = payload,
+                            onValueChange = { payload = it },
+                            label = "QR payload (optional)",
+                            placeholder = "guardpulse://pair?deviceId=..."
+                        )
+                        GuardTextField(
+                            value = deviceId,
+                            onValueChange = { deviceId = it },
+                            label = "Device ID",
+                            placeholder = "e.g. LAPTOP-9A8B7C"
+                        )
+                        Text(
+                            text = "6-Digit Code",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = scheme.onSurfaceVariant
+                        )
+                        OtpCodeInput(
+                            value = code,
+                            onValueChange = { code = it },
+                            onComplete = {
+                                if (deviceId.isNotBlank() || payload.isNotBlank()) {
+                                    onPair(payload, deviceId, code)
+                                }
+                            }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            onClick = { onPair(payload, deviceId, code) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                        ) {
+                            Text("Connect Manually")
+                        }
+                    }
+                }
             }
         }
-        if (loadingDevices) {
-            item {
-                EmptyPanel("Loading laptops", "Reading paired laptops from Firebase...")
+    }
+}
+
+@Composable
+private fun PairingStepRow(
+    step: String,
+    title: String,
+    detail: String
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(scheme.secondaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = step,
+                style = MaterialTheme.typography.labelLarge,
+                color = scheme.onSecondaryContainer,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurface,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun InstantLockActionCard(
+    strictFocus: ControlStrictFocus,
+    serverNow: Long,
+    onToggleLock: (Boolean, Int?) -> Unit,
+    pending: Boolean = false,
+    onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit = { _, _, _, _, action -> action() }
+) {
+    val active = strictFocus.enabled && (strictFocus.until == 0L || strictFocus.until > serverNow)
+    val scheme = MaterialTheme.colorScheme
+    val extended = GuardPulseTheme.extendedColors
+
+    TonalSurfaceCard(
+        containerColor = if (active) scheme.errorContainer.copy(alpha = 0.55f) else scheme.surfaceContainerLow
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
+                Text(
+                    text = if (active) "Laptop Paused" else "Pause Laptop",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (active) scheme.error else scheme.onSurface,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (active) {
+                        if (strictFocus.until > 0L) "Paused until ${formatTimestamp(strictFocus.until)}"
+                        else "Strict focus lock is active until you resume."
+                    } else {
+                        "Lock distractions immediately with strict focus mode."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
             }
-        } else if (devices.isEmpty()) {
-            item {
-                EmptyPanel("No laptops paired", "Pair the laptop using the QR payload or manual code shown by the Device Service agent.")
+            if (pending) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp
+                )
             }
         }
-        if (devices.isNotEmpty()) {
-            item { GuardSectionTitle("Paired Devices", "${devices.count { it.online }} Active") }
-            items(devices, key = { it.deviceId }) { device ->
-                DeviceCard(
-                    device = device,
-                    selected = device.deviceId == selectedDeviceId,
-                    serverNow = serverNow,
-                    onSelectDevice = onSelectDevice,
-                    onRemoveDevice = onRemoveDevice,
-                    onSendMessage = onSendMessage
+
+        Spacer(Modifier.height(14.dp))
+
+        Button(
+            enabled = !pending,
+            onClick = {
+                if (active) {
+                    onToggleLock(false, null)
+                } else {
+                    onConfirmAction(
+                        "Pause laptop indefinitely?",
+                        "Strict focus lock will stay active until you resume the laptop.",
+                        "Pause Now",
+                        true
+                    ) { onToggleLock(true, null) }
+                }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (active) extended.success else scheme.error,
+                contentColor = if (active) extended.onSuccess else scheme.onError
+            ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 50.dp)
+        ) {
+            Icon(
+                imageVector = if (active) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                contentDescription = null
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(if (active) "Resume Laptop" else "Pause Laptop Now")
+        }
+
+        if (!active) {
+            Spacer(Modifier.height(10.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = false,
+                    enabled = !pending,
+                    onClick = { onToggleLock(true, 30) },
+                    label = { Text("30m") }
+                )
+                FilterChip(
+                    selected = false,
+                    enabled = !pending,
+                    onClick = { onToggleLock(true, 60) },
+                    label = { Text("1h") }
+                )
+                FilterChip(
+                    selected = false,
+                    enabled = !pending,
+                    onClick = { onToggleLock(true, 120) },
+                    label = { Text("2h") }
+                )
+                FilterChip(
+                    selected = false,
+                    enabled = !pending,
+                    onClick = {
+                        onConfirmAction(
+                            "Pause laptop indefinitely?",
+                            "Strict focus lock will stay active until you resume the laptop.",
+                            "Pause Indefinitely",
+                            true
+                        ) { onToggleLock(true, null) }
+                    },
+                    label = { Text("Until I resume") }
                 )
             }
         }
@@ -221,164 +922,397 @@ internal fun DevicesTab(
 }
 
 @Composable
-internal fun SelectedDeviceBanner(device: ParentDevice) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 14.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(GuardNavy)
-            .padding(18.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+internal fun UpdateBannerCard(
+    latestVersion: String,
+    currentVersion: String?,
+    checking: Boolean,
+    onCheckUpdate: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val extended = GuardPulseTheme.extendedColors
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = extended.infoContainer
     ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Security, contentDescription = null, tint = Color.White)
-                Spacer(Modifier.width(8.dp))
-                Text(device.label, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = extended.info
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Update Laptop Now (v$latestVersion)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = scheme.onSurface,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (!currentVersion.isNullOrBlank()) {
+                        "Laptop is running v$currentVersion. Tap to trigger an update."
+                    } else {
+                        "A newer laptop agent version is available."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
             }
-            Text(device.deviceId, color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+            Button(
+                enabled = !checking,
+                onClick = onCheckUpdate,
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(if (checking) "Checking..." else "Update")
+            }
         }
-        StatusPill(if (device.online) "Online" else "Offline", device.online)
     }
 }
 
+private enum class OfflineBannerKind { NONE, PIN_STOPPED, STALE, POSSIBLE_REMOVAL }
+
+private fun classifyOfflineBanner(device: ParentDevice, serverNow: Long): Pair<OfflineBannerKind, String> {
+    val lastSeen = device.lastSeen
+    if (device.online || lastSeen == null) return OfflineBannerKind.NONE to ""
+    return when {
+        device.stoppedBy == "parentPin" ->
+            OfflineBannerKind.PIN_STOPPED to "Removed with parent PIN — ${formatTimestamp(lastSeen)}"
+        serverNow - lastSeen > 24 * 60 * 60 * 1000L ->
+            OfflineBannerKind.STALE to "Not reporting for over 24 hours"
+        else ->
+            OfflineBannerKind.POSSIBLE_REMOVAL to "POSSIBLE REMOVAL — protection was stopped"
+    }
+}
+
+@Composable
+private fun OfflineWarningBanner(
+    kind: OfflineBannerKind,
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    val extended = GuardPulseTheme.extendedColors
+    val (bg, fg, icon) = when (kind) {
+        OfflineBannerKind.POSSIBLE_REMOVAL -> Triple(scheme.error, scheme.onError, Icons.Rounded.WarningAmber)
+        OfflineBannerKind.STALE -> Triple(extended.warningContainer, extended.onWarningContainer, Icons.Rounded.WarningAmber)
+        OfflineBannerKind.PIN_STOPPED -> Triple(scheme.surfaceContainerHighest, scheme.onSurfaceVariant, Icons.Rounded.Shield)
+        OfflineBannerKind.NONE -> return
+    }
+    Surface(
+        color = bg,
+        contentColor = fg,
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(16.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (kind == OfflineBannerKind.POSSIBLE_REMOVAL) FontWeight.Bold else FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SelectedDeviceBanner(
+    device: ParentDevice,
+    serverNow: Long,
+    isPendingUnpair: Boolean = false
+) {
+    val freshness = ControlProtocol.freshness(device.online, device.lastSeen, serverNow)
+    val scheme = MaterialTheme.colorScheme
+    val tone = when (freshness) {
+        DeviceFreshness.LIVE -> StatusTone.SUCCESS
+        DeviceFreshness.DELAYED -> StatusTone.WARNING
+        DeviceFreshness.OFFLINE -> StatusTone.NEUTRAL
+    }
+    val statusText = when (freshness) {
+        DeviceFreshness.LIVE -> "Online"
+        DeviceFreshness.DELAYED -> "Delayed"
+        DeviceFreshness.OFFLINE -> "Offline"
+    }
+    val (offlineKind, offlineText) = classifyOfflineBanner(device, serverNow)
+
+    HeroStatusCard(
+        containerColor = scheme.primaryContainer,
+        contentColor = scheme.onPrimaryContainer
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(scheme.primary.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Laptop,
+                        contentDescription = null,
+                        tint = scheme.primary
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = device.label.removeSuffix(" (waiting for laptop)"),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Last seen ${formatAge(device.lastSeen, serverNow)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onPrimaryContainer.copy(alpha = 0.8f)
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            StatusPill(
+                label = statusText,
+                tone = tone,
+                pulsing = freshness == DeviceFreshness.LIVE
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            HealthBadge(
+                label = if (device.protectionHealthy) "Protection healthy" else "Needs setup",
+                healthy = device.protectionHealthy,
+                warning = !device.protectionHealthy
+            )
+            StatusPill(
+                label = device.enforcementMode.replaceFirstChar { it.uppercase() },
+                tone = if (device.enforcementMode != PolicyConstants.ENFORCEMENT_UNPROTECTED) {
+                    StatusTone.INFO
+                } else {
+                    StatusTone.WARNING
+                },
+                showDot = false
+            )
+        }
+
+        if (isPendingUnpair) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                color = scheme.surface.copy(alpha = 0.7f),
+                contentColor = scheme.onSurface,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.HourglassTop,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Removal pending — waiting for laptop to confirm.",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+
+        if (offlineKind != OfflineBannerKind.NONE) {
+            Spacer(Modifier.height(10.dp))
+            OfflineWarningBanner(kind = offlineKind, text = offlineText)
+        }
+    }
+}
+
+@Composable
+private fun CompactDeviceRowCard(
+    device: ParentDevice,
+    selected: Boolean,
+    serverNow: Long,
+    isPendingUnpair: Boolean,
+    onSelectDevice: (String) -> Unit,
+    onRemoveDevice: (String) -> Unit
+) {
+    val freshness = ControlProtocol.freshness(device.online, device.lastSeen, serverNow)
+    val scheme = MaterialTheme.colorScheme
+    val extended = GuardPulseTheme.extendedColors
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val statusColor = when (freshness) {
+        DeviceFreshness.LIVE -> extended.success
+        DeviceFreshness.DELAYED -> extended.warning
+        DeviceFreshness.OFFLINE -> scheme.outline
+    }
+    val (offlineKind, offlineText) = classifyOfflineBanner(device, serverNow)
+
+    TonalSurfaceCard(
+        containerColor = if (selected) {
+            scheme.secondaryContainer.copy(alpha = 0.45f)
+        } else {
+            scheme.surfaceContainerLow
+        },
+        border = null,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        onClick = { onSelectDevice(device.deviceId) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Laptop,
+                    contentDescription = null,
+                    tint = if (selected) scheme.onPrimaryContainer else scheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = device.label.removeSuffix(" (waiting for laptop)"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (freshness == DeviceFreshness.LIVE) {
+                        LivePulseDot(color = statusColor, size = 7.dp)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                    }
+                    Text(
+                        text = buildString {
+                            append(formatAge(device.lastSeen, serverNow))
+                            append(" · ")
+                            append(if (device.protectionHealthy) "Healthy" else "Needs setup")
+                            if (isPendingUnpair) append(" · waiting for laptop")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Active laptop",
+                    tint = scheme.primary,
+                    modifier = Modifier.padding(end = 4.dp)
+                )
+            }
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "Device actions",
+                        tint = scheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    if (!selected) {
+                        DropdownMenuItem(
+                            text = { Text("Set as active") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onSelectDevice(device.deviceId)
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Remove Laptop", color = scheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = scheme.error
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onRemoveDevice(device.deviceId)
+                        }
+                    )
+                }
+            }
+        }
+
+        if (offlineKind != OfflineBannerKind.NONE) {
+            Spacer(Modifier.height(10.dp))
+            OfflineWarningBanner(kind = offlineKind, text = offlineText)
+        }
+    }
+}
+
+/**
+ * Legacy-compatible DeviceCard kept for existing callers and tests.
+ */
 @Composable
 internal fun DeviceCard(
     device: ParentDevice,
     selected: Boolean,
     serverNow: Long,
     onSelectDevice: (String) -> Unit,
-    onRemoveDevice: (String) -> Unit,
-    onSendMessage: (String, String, () -> Unit, (String) -> Unit) -> Unit
+    onRemoveDevice: (String) -> Unit
 ) {
-    GuardCard(
-        modifier = Modifier
-            .border(if (selected) 2.dp else 1.dp, if (selected) GuardNavy else OutlineSoft, RoundedCornerShape(14.dp))
-            .clickable { onSelectDevice(device.deviceId) }
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Box(Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)).background(GuardNavy), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.Laptop, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp))
-            }
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                Text(device.label, style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(device.deviceId, color = TextMuted, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (selected) {
-                StatusPill("Active", true, Modifier.weight(1f))
-            } else {
-                OutlinedButton(
-                    onClick = { onSelectDevice(device.deviceId) },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Select")
-                }
-            }
-            OutlinedButton(
-                onClick = { onRemoveDevice(device.deviceId) },
-                modifier = Modifier.weight(1f),
-                border = BorderStroke(1.dp, AlertRed)
-            ) {
-                Icon(Icons.Outlined.Close, contentDescription = null, tint = AlertRed)
-                Spacer(Modifier.width(6.dp))
-                Text("Remove", color = AlertRed)
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            MetaTile("Mode", device.enforcementMode, device.enforcementMode != PolicyConstants.ENFORCEMENT_UNPROTECTED, Modifier.weight(1f))
-            MetaTile("Health", if (device.protectionHealthy) "Healthy" else "Needs setup", device.protectionHealthy, Modifier.weight(1f))
-        }
-        MetaTile("Last seen", formatTimestamp(device.lastSeen), device.online, Modifier.fillMaxWidth().padding(top = 12.dp))
-
-        // Device-gone-dark banner: mirrors the notification tiers so the state is
-        // visible even with notifications dismissed.
-        if (!device.online && device.lastSeen != null) {
-            val (bannerText, isAlarm) = when {
-                device.stoppedBy == "parentPin" ->
-                    "Removed with parent PIN — ${formatTimestamp(device.lastSeen)}" to false
-                serverNow - device.lastSeen > 24 * 60 * 60 * 1000L ->
-                    "Not reporting for over 24 hours" to false
-                else ->
-                    "POSSIBLE REMOVAL — protection was stopped" to true
-            }
-            Surface(
-                color = if (isAlarm) AlertRed else OutlineSoft,
-                contentColor = if (isAlarm) Color.White else TextMuted,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp)
-            ) {
-                Text(
-                    bannerText,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (isAlarm) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-            }
-        }
-
-        var messageText by remember(device.deviceId) { mutableStateOf("") }
-        var sending by remember(device.deviceId) { mutableStateOf(false) }
-        var sendError by remember(device.deviceId) { mutableStateOf<String?>(null) }
-        var recentMessages by remember(device.deviceId) { mutableStateOf(listOf<Pair<String, Long>>()) }
-        Row(
-            Modifier.fillMaxWidth().padding(top = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = messageText,
-                onValueChange = { messageText = it.take(500) },
-                label = { Text("Message to laptop") },
-                placeholder = { Text("Shown on the laptop screen") },
-                enabled = !sending,
-                isError = sendError != null,
-                supportingText = sendError?.let { { Text(it, color = AlertRed) } },
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(10.dp))
-            Button(
-                onClick = {
-                    if (messageText.isNotBlank()) {
-                        sending = true
-                        sendError = null
-                        val pending = messageText
-                        onSendMessage(
-                            device.deviceId,
-                            pending,
-                            {
-                                recentMessages = (listOf(pending to System.currentTimeMillis()) + recentMessages).take(5)
-                                messageText = ""
-                                sending = false
-                            },
-                            { error ->
-                                sendError = error
-                                sending = false
-                            }
-                        )
-                    }
-                },
-                enabled = !sending && messageText.isNotBlank()
-            ) {
-                Text("Send")
-            }
-        }
-        if (recentMessages.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Recent messages", style = MaterialTheme.typography.labelSmall, color = TextMuted, fontWeight = FontWeight.Bold)
-                recentMessages.forEach { (text, sentAt) ->
-                    Text(
-                        "$text — ${formatTimestamp(sentAt)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-    }
+    CompactDeviceRowCard(
+        device = device,
+        selected = selected,
+        serverNow = serverNow,
+        isPendingUnpair = device.label.endsWith(" (waiting for laptop)"),
+        onSelectDevice = onSelectDevice,
+        onRemoveDevice = onRemoveDevice
+    )
 }
