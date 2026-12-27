@@ -84,7 +84,7 @@ public partial class SetupWindow : Window
                 return;
             }
 
-            var reply = await _pipe.SendRequestAsync("deviceInfo", new { }, DeviceInfoTimeout);
+            var reply = await _pipe.SendRequestAsync("deviceInfo", DeviceInfoTimeout);
             if (reply is not JsonElement info)
             {
                 Console.Error.WriteLine("[SetupWindow] deviceInfo request timed out or the pipe dropped; retrying on next tick");

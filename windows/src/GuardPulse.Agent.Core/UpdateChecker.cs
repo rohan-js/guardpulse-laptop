@@ -9,7 +9,16 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
-public sealed record UpdateManifest(string Version, string Sha256, string Url);
+/// <summary>
+/// Parsed HTTPS update manifest. Backwards-compatible with the v0.2.50 3-field
+/// manifest (<c>version</c>, <c>sha256</c>, <c>url</c>) and supports an optional
+/// detached base64 ECDSA P-256 <c>signature</c> over the installer bytes.
+/// </summary>
+public sealed record UpdateManifest(
+    string Version,
+    string Sha256,
+    string Url,
+    string? Signature = null);
 
 public enum UpdateCheckStatus
 {
@@ -18,6 +27,7 @@ public enum UpdateCheckStatus
     UpToDate,
     DownloadFailed,
     HashMismatch,
+    SignatureInvalid,
     LaunchFailed,
     Launched,
 }
@@ -26,20 +36,21 @@ public sealed record UpdateCheckResult(UpdateCheckStatus Status, string? TargetV
 
 /// <summary>
 /// Checks an optional HTTPS JSON update manifest, verifies the downloaded installer's
-/// SHA-256 digest, and launches it silently only when all checks pass.
+/// SHA-256 digest (and optional detached ECDSA P-256 signature when a pinned public key
+/// is provided), and launches it silently only when all checks pass.
+/// Also provides <see cref="RollbackMetadata"/> persistence so the Watchdog can execute
+/// 60-second health-check rollbacks.
 /// </summary>
 public sealed class UpdateChecker
 {
     public const string SilentInstallerArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
+    public const string RollbackFileName = "update-rollback.json";
+    public const int DefaultHealthCheckWindowSeconds = 60;
+
     private const long MaxManifestBytes = 64 * 1024;
     private const long MaxInstallerBytes = 256L * 1024 * 1024;
 
     private static readonly HttpClient DefaultHttpClient = new() { Timeout = TimeSpan.FromSeconds(30) };
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-    };
 
     private readonly HttpClient _httpClient;
     private readonly Func<string, string, bool> _launchInstaller;
@@ -59,7 +70,7 @@ public sealed class UpdateChecker
 
         try
         {
-            var raw = JsonSerializer.Deserialize<ManifestDto>(json, JsonOptions);
+            var raw = JsonSerializer.Deserialize(json, CoreWebJsonContext.Default.ManifestDto);
             if (raw is null)
             {
                 return null;
@@ -68,6 +79,7 @@ public sealed class UpdateChecker
             var version = raw.Version?.Trim();
             var sha256 = raw.Sha256?.Trim().ToLowerInvariant();
             var url = raw.Url?.Trim();
+            var signature = string.IsNullOrWhiteSpace(raw.Signature) ? null : raw.Signature.Trim();
 
             if (!TryParseVersion(version, out _)
                 || !IsValidSha256Hex(sha256)
@@ -77,7 +89,7 @@ public sealed class UpdateChecker
                 return null;
             }
 
-            return new UpdateManifest(version!, sha256!, url!);
+            return new UpdateManifest(version!, sha256!, url!, signature);
         }
         catch (JsonException)
         {
@@ -129,10 +141,104 @@ public sealed class UpdateChecker
         }
     }
 
+    /// <summary>
+    /// Verifies a detached base64-encoded ECDSA P-256 signature over the installer file
+    /// using a pinned public key (PEM or base64 SubjectPublicKeyInfo DER).
+    /// Supports both IEEE P1363 and RFC 3279 DER signature encodings.
+    /// </summary>
+    public static bool VerifySignature(string filePath, string? signatureBase64, string? pinnedPublicKeyPemOrSpki)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)
+            || string.IsNullOrWhiteSpace(signatureBase64)
+            || string.IsNullOrWhiteSpace(pinnedPublicKeyPemOrSpki))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length > MaxInstallerBytes)
+            {
+                return false;
+            }
+
+            var digest = SHA256.HashData(stream);
+            var sigBytes = Convert.FromBase64String(signatureBase64.Trim());
+
+            using var ecdsa = ECDsa.Create();
+            var keyText = pinnedPublicKeyPemOrSpki.Trim();
+            if (keyText.StartsWith("-----BEGIN", StringComparison.Ordinal))
+            {
+                ecdsa.ImportFromPem(keyText);
+            }
+            else
+            {
+                ecdsa.ImportSubjectPublicKeyInfo(Convert.FromBase64String(keyText), out _);
+            }
+
+            if (ecdsa.VerifyHash(digest, sigBytes, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+            {
+                return true;
+            }
+
+            return ecdsa.VerifyHash(digest, sigBytes, DSASignatureFormat.Rfc3279DerSequence);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Persists rollback metadata so the Watchdog can revert if the new version fails health check.</summary>
+    public static void WriteRollbackMetadata(string stateDirectory, RollbackMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        Directory.CreateDirectory(stateDirectory);
+        var path = Path.Combine(stateDirectory, RollbackFileName);
+        var json = JsonSerializer.Serialize(metadata, CoreWebJsonContext.Default.RollbackMetadata);
+        AtomicFile.WriteAllText(path, json);
+    }
+
+    /// <summary>Reads pending rollback metadata, or returns <see langword="null"/> if absent/invalid.</summary>
+    public static RollbackMetadata? ReadRollbackMetadata(string stateDirectory)
+    {
+        try
+        {
+            var path = Path.Combine(stateDirectory, RollbackFileName);
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            return JsonSerializer.Deserialize(File.ReadAllText(path), CoreWebJsonContext.Default.RollbackMetadata);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Clears rollback metadata once the updated build passes its health check.</summary>
+    public static void ClearRollbackMetadata(string stateDirectory)
+    {
+        TryDeleteFile(Path.Combine(stateDirectory, RollbackFileName));
+    }
+
     public async Task<UpdateCheckResult> CheckAndApplyAsync(
         string? manifestUrl,
         string currentVersion,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? pinnedPublicKeyPemOrSpki = null)
     {
         if (string.IsNullOrWhiteSpace(manifestUrl)
             || !Uri.TryCreate(manifestUrl.Trim(), UriKind.Absolute, out var manifestUri)
@@ -196,6 +302,13 @@ public sealed class UpdateChecker
             {
                 TryDeleteFile(tempPath);
                 return new UpdateCheckResult(UpdateCheckStatus.HashMismatch, manifest.Version);
+            }
+
+            if (!string.IsNullOrWhiteSpace(pinnedPublicKeyPemOrSpki)
+                && !VerifySignature(tempPath, manifest.Signature, pinnedPublicKeyPemOrSpki))
+            {
+                TryDeleteFile(tempPath);
+                return new UpdateCheckResult(UpdateCheckStatus.SignatureInvalid, manifest.Version);
             }
 
             return _launchInstaller(tempPath, SilentInstallerArgs)
@@ -296,10 +409,23 @@ public sealed class UpdateChecker
         }
     }
 
-    private sealed class ManifestDto
+    /// <summary>Metadata persisted across an update so the Watchdog can roll back on health-check failure.</summary>
+    public sealed class RollbackMetadata
+    {
+        public string PreviousVersion { get; set; } = string.Empty;
+        public string TargetVersion { get; set; } = string.Empty;
+        public string PreviousBinaryDir { get; set; } = string.Empty;
+        public string? PreviousInstallerPath { get; set; }
+        public long InitiatedAtMs { get; set; }
+        public long HealthCheckDeadlineMs { get; set; }
+        public bool HealthCheckPassed { get; set; }
+    }
+
+    internal sealed class ManifestDto
     {
         public string? Version { get; set; }
         public string? Sha256 { get; set; }
         public string? Url { get; set; }
+        public string? Signature { get; set; }
     }
 }

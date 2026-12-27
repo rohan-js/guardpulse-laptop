@@ -4,7 +4,8 @@
 # Usage: .\build.ps1 [-Configuration Release]
 
 param(
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [switch]$UseNativeAot
 )
 
 $ErrorActionPreference = "Stop"
@@ -64,18 +65,25 @@ foreach ($line in (Get-Content (Join-Path $Root "gradle.properties"))) {
 if ([string]::IsNullOrWhiteSpace($VersionName)) { throw "guardpulse.versionName not found in gradle.properties" }
 if ([string]::IsNullOrWhiteSpace($VersionCode)) { throw "guardpulse.versionCode not found in gradle.properties" }
 
-# --- 1. Publish both projects (clean: dotnet publish accumulates, so a
+# --- 1. Publish projects (clean: dotnet publish accumulates, so a
 #        removed feature would keep shipping from stale intermediates) ---
 Write-Host "`n[1/5] Publishing GuardPulse.Agent.Service ($VersionName)..." -ForegroundColor Yellow
 Remove-Item -Path (Join-Path $WinDir "publish\service") -Recurse -Force -ErrorAction SilentlyContinue
+$aotArgs = @()
+if ($UseNativeAot) {
+    $aotArgs += "-p:PublishAot=true"
+    Write-Host "  (NativeAOT enabled for supported console/service projects)" -ForegroundColor DarkGray
+} else {
+    $aotArgs += "-p:PublishReadyToRun=true"
+}
 & $DotNet publish (Join-Path $WinDir "src\GuardPulse.Agent.Service\GuardPulse.Agent.Service.csproj") `
     -c $Configuration -r win-x64 --self-contained `
-    -p:PublishReadyToRun=true -p:Version=$VersionName --nologo -v q `
+    @aotArgs -p:Version=$VersionName --nologo -v q `
     -o (Join-Path $WinDir "publish\service")
 if ($LASTEXITCODE -ne 0) { throw "Service publish failed ($LASTEXITCODE)" }
 Write-Host "  OK" -ForegroundColor Green
 
-Write-Host "[2/5] Publishing GuardPulse.Agent.Session ($VersionName)..." -ForegroundColor Yellow
+Write-Host "[2/5] Publishing GuardPulse.Agent.Session ($VersionName, net10.0-windows)..." -ForegroundColor Yellow
 Remove-Item -Path (Join-Path $WinDir "publish\session") -Recurse -Force -ErrorAction SilentlyContinue
 & $DotNet publish (Join-Path $WinDir "src\GuardPulse.Agent.Session\GuardPulse.Agent.Session.csproj") `
     -c $Configuration -r win-x64 --self-contained `
@@ -83,6 +91,31 @@ Remove-Item -Path (Join-Path $WinDir "publish\session") -Recurse -Force -ErrorAc
     -o (Join-Path $WinDir "publish\session")
 if ($LASTEXITCODE -ne 0) { throw "Session publish failed ($LASTEXITCODE)" }
 Write-Host "  OK" -ForegroundColor Green
+
+# Optional Phase 1 & 2 companion binaries (published automatically when present).
+$optionalProjects = @(
+    @{ Name = "GuardPulse.Watchdog"; Out = "watchdog"; Exe = "GuardPulse.Watchdog.exe" },
+    @{ Name = "GuardPulse.Healer"; Out = "healer"; Exe = "GuardPulse.Healer.exe" },
+    @{ Name = "GuardPulse.NativeHost"; Out = "nativehost"; Exe = "GuardPulse.NativeHost.exe" }
+)
+$publishedOptional = @()
+foreach ($proj in $optionalProjects) {
+    $csproj = Join-Path $WinDir "src\$($proj.Name)\$($proj.Name).csproj"
+    if (Test-Path $csproj) {
+        Write-Host "  Publishing optional $($proj.Name) ($VersionName)..." -ForegroundColor Yellow
+        $outDir = Join-Path $WinDir "publish\$($proj.Out)"
+        Remove-Item -Path $outDir -Recurse -Force -ErrorAction SilentlyContinue
+        & $DotNet publish $csproj `
+            -c $Configuration -r win-x64 --self-contained `
+            @aotArgs -p:Version=$VersionName --nologo -v q `
+            -o $outDir
+        if ($LASTEXITCODE -ne 0) { throw "$($proj.Name) publish failed ($LASTEXITCODE)" }
+        $publishedOptional += @{ OutDir = $outDir; Name = $proj.Name; Exe = $proj.Exe }
+        Write-Host "  OK" -ForegroundColor Green
+    } else {
+        Write-Host "  skip: $($proj.Name) (not yet present)" -ForegroundColor DarkGray
+    }
+}
 
 # --- 2. Merge into installer/publish ---
 Write-Host "[3/5] Merging publish payloads..." -ForegroundColor Yellow
@@ -98,6 +131,11 @@ Remove-Item -Path $PublishDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 Copy-Item -Path (Join-Path $WinDir "publish\service\*") -Destination $PublishDir -Recurse -Force
 Copy-Item -Path (Join-Path $WinDir "publish\session\*") -Destination $PublishDir -Recurse -Force
+foreach ($opt in $publishedOptional) {
+    if (Test-Path (Join-Path $opt.OutDir $opt.Exe)) {
+        Copy-Item -Path (Join-Path $opt.OutDir "*") -Destination $PublishDir -Recurse -Force
+    }
+}
 # PDBs ship source paths on disk for no benefit in a de-branded installer.
 Get-ChildItem $PublishDir -Filter "*.pdb" -Recurse | Remove-Item -Force
 

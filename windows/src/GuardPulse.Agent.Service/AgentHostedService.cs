@@ -115,10 +115,11 @@ public sealed partial class AgentHostedService(
     private Watchdog _watchdog = null!;
     private PinRetryGate _pinRetry = null!;
     private UninstallGate _uninstallGate = null!;
-    private LocalDnsProxy? _dnsProxy;
     private BlockPageServer? _blockPageServer;
-    private DnsAdapterManager _dnsAdapter = null!;
-    private bool _dnsProxyActive;
+    private EtwProcessMonitor _etwMonitor = null!;
+    private WfpController _wfp = null!;
+    private TpmStateSeal _stateSeal = null!;
+    private HashChainAuditLog _auditLog = null!;
     private RecoveryCodeStore _recoveryCodes = null!;
     private IReadOnlyList<string>? _pendingRecoveryPlainCodes;
     private readonly HashSet<string> _knownVpnAdapters = new(StringComparer.OrdinalIgnoreCase);
@@ -190,10 +191,6 @@ public sealed partial class AgentHostedService(
             // encrypted local store in its constructor, so re-applying it now strips any stale
             // entries. Safe to call before listeners attach; a null snapshot (fresh device) is
             // a no-op.
-            // Always ensure any leftover loopback DNS adapter override or firewall block
-            // rule from earlier builds is cleanly restored on startup.
-            _ = RunSafeAsync("dns-adapter-restore-startup", () => _dnsAdapter.RestoreAsync(_ct));
-
             if (_syncEngine.LastValidSnapshot != null)
             {
                 ApplyContentFilterHosts(_syncEngine.LastValidSnapshot);
@@ -203,6 +200,9 @@ public sealed partial class AgentHostedService(
                 WritePolicyCache(_syncEngine.LastValidSnapshot);
             }
 
+            _auditLog.Append("serviceStart", $"pid={Environment.ProcessId},tpm={_stateSeal.IsTpmBacked}");
+            _etwMonitor.Start(_ct);
+            _wfp.TryInitialize();
 
             _pipeHost.Start(_ct);
             _watchdog.Start(_ct);
@@ -235,7 +235,6 @@ public sealed partial class AgentHostedService(
                 IntervalLoopAsync("browser-rollup", TimeSpan.FromSeconds(10), BrowserRollupTickAsync),
                 IntervalLoopAsync("dead-man", DeadManCheckInterval, () => { DeadManCheck(); return Task.CompletedTask; }),
                 IntervalLoopAsync("hardening", TimeSpan.FromMinutes(5), UploadHardeningAsync),
-                IntervalLoopAsync("dns-queries", TimeSpan.FromMinutes(1), UploadDnsQueriesAsync),
                 IntervalLoopAsync("rtdb-prune", TimeSpan.FromDays(1), PruneRtdbNodesAsync),
                 IntervalLoopAsync("update-check", TimeSpan.FromMinutes(30), CheckForUpdatesAsync));
         }
@@ -312,18 +311,14 @@ public sealed partial class AgentHostedService(
 
         try
         {
-            _dnsProxy?.Dispose();
-            _dnsProxy = null;
-            _dnsProxyActive = false;
+            _etwMonitor?.Dispose();
+            _wfp?.Dispose();
             _blockPageServer?.Dispose();
             _blockPageServer = null;
-            using var dnsRestoreCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            dnsRestoreCts.CancelAfter(TimeSpan.FromSeconds(5));
-            await _dnsAdapter.RestoreAsync(dnsRestoreCts.Token);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "DNS restore during stop failed");
+            _logger.LogWarning(ex, "Monitor/WFP cleanup during stop failed");
         }
 
         try
@@ -584,7 +579,22 @@ public sealed partial class AgentHostedService(
 
         _pinRetry = new PinRetryGate(_time, Path.Combine(_stateDir, "pin-retry.json"));
         _uninstallGate = new UninstallGate(_stateDir, _time);
-        _dnsAdapter = new DnsAdapterManager(_stateDir, _logger);
+        _stateSeal = new TpmStateSeal(_stateDir, diagnostics: msg => _logger.LogDebug("TpmStateSeal: {Msg}", msg));
+        var auditKeyHex = _secrets.Get("audit.hmac.key");
+        byte[] auditKey;
+        if (string.IsNullOrWhiteSpace(auditKeyHex))
+        {
+            auditKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            _secrets.Set("audit.hmac.key", Convert.ToHexString(auditKey).ToLowerInvariant());
+        }
+        else
+        {
+            auditKey = Convert.FromHexString(auditKeyHex);
+        }
+
+        _auditLog = new HashChainAuditLog(Path.Combine(_stateDir, "audit.jsonl"), auditKey, _time);
+        _etwMonitor = new EtwProcessMonitor(_logger);
+        _wfp = new WfpController(_logger);
         _recoveryCodes = new RecoveryCodeStore(_secrets);
         TrimWorkingSet(); // release JIT/startup pages; the loops allocate little
         _logger.LogInformation("Components wired for device {DeviceId}", _deviceId);
@@ -614,7 +624,7 @@ public sealed partial class AgentHostedService(
         // NEVER hold the pairing secret — only the stable deviceId and the short-lived
         // 6-digit manual code. The QR secret reaches the setup window over the pipe
         // ("deviceInfo" request) straight from the secret store.
-        var json = JsonSerializer.Serialize(new DeviceIdentityJson(deviceId, code), JsonOpts);
+        var json = JsonSerializer.Serialize(new DeviceIdentityJson(deviceId, code), ServiceJsonContext.Relaxed.DeviceIdentityJson);
         var path = Path.Combine(_stateDir, "device.json");
         var created = !File.Exists(path);
         File.WriteAllText(path, json);
@@ -663,8 +673,8 @@ public sealed partial class AgentHostedService(
         _syncEngine.StreamError += (path, error) =>
             _logger.LogWarning(error, "Sync stream {Path} error (client will reconnect)", path);
 
-        _pipeHost.ForegroundReceived += (appKey, exePath, windowTitle) =>
-            RunSafe("foreground", () => OnForegroundReceived(appKey, exePath, windowTitle));
+        _pipeHost.ForegroundReceived += (appKey, exePath, windowTitle, engaged) =>
+            RunSafe("foreground", () => OnForegroundReceived(appKey, exePath, windowTitle, engaged));
         _pipeHost.TabClosedReceived += url =>
         {
             try
@@ -741,8 +751,8 @@ public sealed partial class AgentHostedService(
             try
             {
                 var (deviceId, secret, code) = _pairing.GetOrCreate();
-                return JsonSerializer.Serialize(
-                    new { t = "deviceInfo", req, deviceId, secret, code, recoveryCodes = _pendingRecoveryPlainCodes }, JsonOpts);
+                var reply = new DeviceInfoReply("deviceInfo", req, deviceId, secret, code, _pendingRecoveryPlainCodes);
+                return JsonSerializer.Serialize(reply, ServiceJsonContext.Relaxed.DeviceInfoReply);
             }
             catch (Exception ex)
             {
@@ -919,17 +929,17 @@ public sealed partial class AgentHostedService(
                 {
                     if (rule.ManualBlocked)
                     {
-                        blocked.Add(appKey);
+                        blocked.Add((JsonNode?)JsonValue.Create(appKey));
                     }
                     else if (rule.DailyLimitMinutes is int minutes
                         && _ledger.EffectiveUsageMsToday(appKey) >= (long)minutes * 60_000L)
                     {
-                        dailyBlocked.Add(appKey);
+                        dailyBlocked.Add((JsonNode?)JsonValue.Create(appKey));
                     }
                     else if (rule.SessionLimitMinutes is int sessionMinutes
                         && _sessions.EffectiveSessionMs(appKey, NowMs()) >= (long)sessionMinutes * 60_000L)
                     {
-                        sessionBlocked.Add(appKey);
+                        sessionBlocked.Add((JsonNode?)JsonValue.Create(appKey));
                     }
                 }
 
@@ -943,7 +953,7 @@ public sealed partial class AgentHostedService(
                     {
                         if (!rule.ManualBlocked)
                         {
-                            allowlistApps.Add(appKey);
+                            allowlistApps.Add((JsonNode?)JsonValue.Create(appKey));
                         }
                     }
                 }
@@ -970,7 +980,7 @@ public sealed partial class AgentHostedService(
                 {
                     if (!apps.ContainsKey(bypass))
                     {
-                        blocked.Add(bypass);
+                        blocked.Add((JsonNode?)JsonValue.Create(bypass));
                     }
                 }
             }
@@ -1045,7 +1055,6 @@ public sealed partial class AgentHostedService(
             var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
             BrowserPolicyManager.ApplySafeSearchPolicies(includeSafeSearch);
 
-            var wantDnsProxy = false;
             var curatedCategories = categories.Values.SelectMany(v => v).ToList();
             var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
 
@@ -1054,37 +1063,6 @@ public sealed partial class AgentHostedService(
             if (!_blockPageServer.IsRunning)
             {
                 _blockPageServer.TryStart();
-            }
-
-            if (wantDnsProxy)
-            {
-                _dnsProxy ??= new LocalDnsProxy(port: 53, logger: _logger);
-                var proxyBlocked = curatedCategories.Concat(siteRuleBlocked).Distinct(StringComparer.OrdinalIgnoreCase);
-                _dnsProxy.UpdateRules(proxyBlocked, tabExactDomains, includeSafeSearch);
-                try { NativeMethods.DnsFlushResolverCache(); } catch { }
-                if (!_dnsProxy.IsRunning)
-                {
-                    if (_dnsProxy.TryStart())
-                    {
-                        _dnsProxyActive = true;
-                        var serviceExe = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
-                        _ = RunSafeAsync("dns-adapter-apply", () => _dnsAdapter.ApplyLoopbackDnsAsync(serviceExe, _ct));
-                    }
-                    else
-                    {
-                        _dnsProxyActive = false;
-                        _dnsProxy.Dispose();
-                        _dnsProxy = null;
-                        _logger.LogWarning("LocalDnsProxy failed to bind port 53; falling back to hosts file + SafeSearch");
-                    }
-                }
-            }
-            else if (_dnsProxyActive || _dnsProxy is not null)
-            {
-                _dnsProxy?.Dispose();
-                _dnsProxy = null;
-                _dnsProxyActive = false;
-                _ = RunSafeAsync("dns-adapter-restore", () => _dnsAdapter.RestoreAsync(_ct));
             }
 
             var block = (categories.Count > 0 || includeSafeSearch)
@@ -1101,6 +1079,7 @@ public sealed partial class AgentHostedService(
 
             BrowserPolicyManager.ApplyUrlBlocklist(effectiveCustomUrls);
             BrowserPolicyManager.ApplyNetworkDoTBlock(categories.Count > 0 || effectiveCustomUrls.Count > 0);
+            _wfp.SetEncryptedDnsBlocked(snapshot.GuardFlags?.DnsProxy == true);
 
             // Real-time layer: push per-tab rules to the session agent (UIA tab close).
             // Parent-typed domains are exact (+www canonical); curated category lists
@@ -1110,8 +1089,9 @@ public sealed partial class AgentHostedService(
             var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
             _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort);
             TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
-                System.Text.Json.JsonSerializer.Serialize(
-                    new { exactDomains = tabExactDomains, domains = tabDomains, paths = tabPaths, blockPagePort }, JsonOpts));
+                JsonSerializer.Serialize(
+                    new BlockRulesFile(tabExactDomains, tabDomains, tabPaths, blockPagePort),
+                    ServiceJsonContext.Relaxed.BlockRulesFile));
         }
         catch (Exception ex)
         {
@@ -1481,6 +1461,7 @@ public sealed partial class AgentHostedService(
                 _pipeHost.BroadcastLock(appKey, LabelFor(appKey), reason);
                 _pipeHost.BroadcastPinState(_syncEngine.LastValidSnapshot?.Pin is not null, _pinRetry.BlockedUntilMs());
                 _activity.SetOverlayState("locked");
+                _auditLog?.Append("enforcementLock", $"appKey={appKey},reason={reason}");
             }
             else
             {
@@ -1504,7 +1485,7 @@ public sealed partial class AgentHostedService(
         }
     }
 
-    private void OnForegroundReceived(string rawAppKey, string? exePath, string? windowTitle)
+    private void OnForegroundReceived(string rawAppKey, string? exePath, string? windowTitle, bool? engaged = null)
     {
         // The agent's own UI (lock overlay, setup window) being foreground is not a
         // user app switch: switching to it would revoke the locked app's unlock
@@ -2406,8 +2387,37 @@ public sealed partial class AgentHostedService(
         }
 
         var currentVersion = typeof(AgentHostedService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        var now = NowMs();
+        UpdateChecker.WriteRollbackMetadata(_stateDir, new UpdateChecker.RollbackMetadata
+        {
+            PreviousVersion = currentVersion,
+            TargetVersion = currentVersion,
+            PreviousBinaryDir = AppContext.BaseDirectory,
+            InitiatedAtMs = now,
+            HealthCheckDeadlineMs = now + UpdateChecker.DefaultHealthCheckWindowSeconds * 1000L,
+            HealthCheckPassed = false,
+        });
+
         var checker = new UpdateChecker();
         var result = await checker.CheckAndApplyAsync(manifestUrl, currentVersion, _ct);
+        _auditLog?.Append("otaAttempt", $"status={result.Status},target={result.TargetVersion ?? "none"}");
+        if (result.Status == UpdateCheckStatus.Launched && !string.IsNullOrWhiteSpace(result.TargetVersion))
+        {
+            UpdateChecker.WriteRollbackMetadata(_stateDir, new UpdateChecker.RollbackMetadata
+            {
+                PreviousVersion = currentVersion,
+                TargetVersion = result.TargetVersion,
+                PreviousBinaryDir = AppContext.BaseDirectory,
+                InitiatedAtMs = now,
+                HealthCheckDeadlineMs = now + UpdateChecker.DefaultHealthCheckWindowSeconds * 1000L,
+                HealthCheckPassed = false,
+            });
+        }
+        else if (result.Status is UpdateCheckStatus.UpToDate or UpdateCheckStatus.NotConfigured)
+        {
+            UpdateChecker.ClearRollbackMetadata(_stateDir);
+        }
+
         _logger.LogInformation("Update check completed: {Status} (target={TargetVersion})",
             result.Status, result.TargetVersion ?? "none");
     }
@@ -2746,7 +2756,7 @@ public sealed partial class AgentHostedService(
             var (plainCodes, publicHashes) = _recoveryCodes.GenerateNewSet();
             _pendingRecoveryPlainCodes = plainCodes;
             var hashesArray = new JsonArray();
-            foreach (var h in publicHashes) hashesArray.Add(h);
+            foreach (var h in publicHashes) hashesArray.Add((JsonNode?)JsonValue.Create(h));
             await _firebase.PutAsync(
                 FirebasePaths.DeviceSecurityRecoveryHashes(_deviceId),
                 hashesArray.ToJsonString(JsonOpts),
@@ -3221,7 +3231,7 @@ public sealed partial class AgentHostedService(
                 entry["url"] = Truncate(tab.Url, BrowserUrlMax);
             }
 
-            array.Add(entry);
+            array.Add((JsonNode)entry);
         }
 
         return array;
@@ -3328,24 +3338,13 @@ public sealed partial class AgentHostedService(
                 break;
             }
 
-            var node = SerializeRecord(entry);
-            if (node is null)
+            if (string.IsNullOrEmpty(entry.id))
             {
                 continue;
             }
 
-            var id = PickString(node, "Id", "id", "SessionId", "sessionId");
-            if (string.IsNullOrEmpty(id))
-            {
-                continue;
-            }
-
-            var startedAt = PickLong(node, "StartedAt", "startedAt", "StartedAtMs", "startedAtMs");
-            var endedAt = PickLong(node, "EndedAt", "endedAt", "EndedAtMs", "endedAtMs");
-            // Tab sessions arrive with type "tab" (ActivityLog queue); default to app.
-            var entryType = PickString(node, "Type", "type", "EntryType", "entryType");
-            var historyAppKey = Truncate(PickString(node, "AppKey", "appKey", "PackageName", "packageName"), AppKeyMax);
-            var historyAppLabel = Truncate(PickString(node, "Label", "label", "AppLabel", "appLabel"), ActivityLabelMax);
+            var historyAppKey = Truncate(entry.appKey, AppKeyMax);
+            var historyAppLabel = Truncate(entry.appLabel, ActivityLabelMax);
             if (string.IsNullOrEmpty(historyAppLabel))
             {
                 // RTDB rules reject missing labels; fall back to the package name and
@@ -3355,35 +3354,35 @@ public sealed partial class AgentHostedService(
 
             var history = new JsonObject
             {
-                ["id"] = id,
-                ["type"] = string.IsNullOrEmpty(entryType) ? "app" : entryType,
+                ["id"] = entry.id,
+                ["type"] = string.IsNullOrEmpty(entry.type) ? "app" : entry.type,
                 ["appKey"] = historyAppKey,
                 ["appLabel"] = historyAppLabel,
-                ["title"] = Truncate(PickString(node, "Title", "title"), ActivityLabelMax),
+                ["title"] = null,
                 // SPA URLs routinely exceed the rules' 2048 cap — clamp.
-                ["url"] = Truncate(PickString(node, "Url", "url"), ActivityUrlMax),
+                ["url"] = Truncate(entry.url, ActivityUrlMax),
                 ["subtitle"] = null,
-                ["startedAt"] = startedAt,
-                ["endedAt"] = endedAt,
+                ["startedAt"] = entry.startedAt,
+                ["endedAt"] = entry.endedAt,
                 ["lastPositionMs"] = null,
                 ["durationMs"] = null,
                 ["playbackState"] = null,
                 ["confidence"] = null,
                 ["captureSource"] = "agent",
-                ["updatedAt"] = endedAt
+                ["updatedAt"] = entry.endedAt
             };
 
             try
             {
                 await _firebase.PutAsync(
-                    FirebasePaths.DeviceActivityHistoryItem(_deviceId, id), history.ToJsonString(JsonOpts), _ct);
-                _activity.MarkUploaded(id);
+                    FirebasePaths.DeviceActivityHistoryItem(_deviceId, entry.id), history.ToJsonString(JsonOpts), _ct);
+                _activity.MarkUploaded(entry.id);
                 consecutiveFailures = 0;
             }
             catch (Exception ex)
             {
                 consecutiveFailures++;
-                _logger.LogWarning(ex, "Activity history upload failed for {Id} (consecutive: {N})", id, consecutiveFailures);
+                _logger.LogWarning(ex, "Activity history upload failed for {Id} (consecutive: {N})", entry.id, consecutiveFailures);
                 if (consecutiveFailures < MaxConsecutiveFailures)
                 {
                     break; // transport likely down: retry the batch next flush
@@ -3618,6 +3617,7 @@ public sealed partial class AgentHostedService(
     // ------------------------------------------------------------------- tamper
     private async Task PushTamperEventAsync(string type, string message)
     {
+        _auditLog?.Append("tamper", $"type={type},msg={message}");
         var eventId = Guid.NewGuid().ToString("N");
         var payload = new JsonObject
         {
@@ -4174,7 +4174,7 @@ public sealed partial class AgentHostedService(
         var adaptersArray = new JsonArray();
         foreach (var adapter in report.VpnAdapters)
         {
-            adaptersArray.Add(adapter);
+            adaptersArray.Add((JsonNode?)JsonValue.Create(adapter));
         }
 
         var payload = new JsonObject
@@ -4208,42 +4208,6 @@ public sealed partial class AgentHostedService(
                 "vpnAdapterDetected",
                 $"VPN adapter detected: {string.Join(", ", newlyDetected)}");
         }
-    }
-
-    private async Task UploadDnsQueriesAsync()
-    {
-        if (_dnsProxy is not { IsRunning: true } proxy)
-        {
-            return;
-        }
-
-        var queries = proxy.GetRecentQueries(50);
-        if (queries.Count == 0)
-        {
-            return;
-        }
-
-        var list = new JsonArray();
-        foreach (var (domain, blocked, timestampMs) in queries)
-        {
-            list.Add(new JsonObject
-            {
-                ["domain"] = domain,
-                ["blocked"] = blocked,
-                ["timestampMs"] = timestampMs,
-            });
-        }
-
-        var payload = new JsonObject
-        {
-            ["queries"] = list,
-            ["updatedAt"] = Sv(),
-        };
-
-        await _firebase.PutAsync(
-            FirebasePaths.DeviceDiagnosticsDnsQueries(_deviceId),
-            payload.ToJsonString(JsonOpts),
-            _ct);
     }
 
     private async Task CaptureAndUploadSnapshotAsync()
@@ -4368,75 +4332,7 @@ public sealed partial class AgentHostedService(
     /// <summary>{".sv":"timestamp"} - lets Firebase fill server time.</summary>
     private static JsonNode Sv() => new JsonObject { [".sv"] = "timestamp" };
 
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
-    private static JsonObject? SerializeRecord<T>(T record)
-    {
-        try
-        {
-            return JsonSerializer.SerializeToNode(record) as JsonObject;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static string PickString(JsonObject node, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            foreach (var (key, value) in node)
-            {
-                if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase)
-                    && value is not null
-                    && value.GetValueKind() == JsonValueKind.String)
-                {
-                    return value.GetValue<string>() ?? "";
-                }
-            }
-        }
-
-        return "";
-    }
-
-    private static long PickLong(JsonObject node, params string[] names)
-    {
-        foreach (var name in names)
-        {
-            foreach (var (key, value) in node)
-            {
-                if (!string.Equals(key, name, StringComparison.OrdinalIgnoreCase) || value is null)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    if (value.GetValueKind() == JsonValueKind.Number)
-                    {
-                        return value.GetValue<long>();
-                    }
-
-                    if (value.GetValueKind() == JsonValueKind.String
-                        && long.TryParse(value.GetValue<string>(), out var parsed))
-                    {
-                        return parsed;
-                    }
-                }
-                catch
-                {
-                    // try next
-                }
-            }
-        }
-
-        return 0;
-    }
+    private static readonly JsonSerializerOptions JsonOpts = ServiceJsonContext.RelaxedOptions;
 
     private static string GetString(JsonElement element, params string[] names)
     {
@@ -4526,8 +4422,6 @@ public sealed partial class AgentHostedService(
 
         return null;
     }
-
-    private sealed record DeviceIdentityJson(string DeviceId, string Code);
 
     // Local PIN retry policy: 5 failures inside 5 minutes block further attempts for
     // 60s, doubling per consecutive lock (capped at 15 minutes); success resets state.
@@ -4650,8 +4544,9 @@ public sealed partial class AgentHostedService(
 
             try
             {
-                var json = System.Text.Json.JsonSerializer.Serialize(
-                    new { strikeCount = _strikeCount, blockedUntilMs = _blockedUntilMs });
+                var json = JsonSerializer.Serialize(
+                    new PinRetryState(_strikeCount, _blockedUntilMs),
+                    ServiceJsonContext.Relaxed.PinRetryState);
                 GuardPulse.Agent.Core.AtomicFile.WriteAllText(_persistencePath, json);
             }
             catch

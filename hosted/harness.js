@@ -273,7 +273,7 @@ function check(name, cond){
 
   const wp = await GP.setPin("dev1", "123456");
   const pinNode = getNode("devices/dev1/control/v2/pin");
-  check("setPin v2 record at 210000 iters", !!(wp.ok && pinNode.version === 2 && pinNode.algorithm === "PBKDF2WithHmacSHA256" && pinNode.iterations === 210000));
+  check("setPin v2 record at 600000 iters", !!(wp.ok && pinNode.version === 2 && pinNode.algorithm === "PBKDF2WithHmacSHA256" && pinNode.iterations === 600000));
   check("pin hash 43-char b64url, salt 22-char", /^[A-Za-z0-9_-]{43}$/.test(pinNode.hash) && /^[A-Za-z0-9_-]{22}$/.test(pinNode.salt));
   check("security/pin mirror written", !!getNode("devices/dev1/security/pin"));
 
@@ -509,6 +509,64 @@ function check(name, cond){
   GP.__test.setState(composedWave);
   await GP.__test.clearSnapshot();
   check("clearSnapshot removes diagnostics/snapshot", getNode("devices/dev1/diagnostics/snapshot") === null);
+
+  console.log("live bug fixes:");
+  // Bug 1: pairing uses root pairRequests/{deviceId}/{requestId}, not devices/{deviceId}/pairRequests
+  check("pairLaptop targets root pairRequests/{deviceId}",
+    js.includes('dbPut("pairRequests/" + deviceId + "/" + requestId')
+    && js.includes('dbGet("pairRequests/" + deviceId + "/" + requestId')
+    && !js.includes('devices/" + deviceId + "/pairRequests/'));
+
+  // Bug 2: parseAppsState reads usageMsToday ?? usageMs and usageMinutesToday ?? minutes
+  const appsStateParsed = GP.__test.parseAppsState({
+    a1: { packageName: "today.exe", usageMsToday: 180000, usageMinutesToday: 3 },
+    a2: { packageName: "min.exe", usageMinutesToday: 5 },
+    a3: { packageName: "legacy.exe", usageMs: 120000, minutes: 1 },
+  }, {});
+  check("parseAppsState reads usageMsToday/usageMinutesToday with legacy fallback",
+    appsStateParsed.some(a => a.key === "a1" && a.ms === 180000 && a.minutes === 3)
+    && appsStateParsed.some(a => a.key === "a2" && a.ms === 300000 && a.minutes === 5)
+    && appsStateParsed.some(a => a.key === "a3" && a.ms === 120000 && a.minutes === 2));
+
+  // Bug 3: parseControl validates base64url {22}/{43} PIN lengths
+  const badPinSnap = Object.assign({}, snap, {
+    pin: { salt: "short", hash: "bad", version: 2, algorithm: "PBKDF2WithHmacSHA256", iterations: 600000 },
+  });
+  check("parseControl rejects malformed PIN salt/hash lengths", GP.parseControl(JSON.stringify(badPinSnap)).snapshot.pin === null);
+
+  // Bug 4: manifest version fetch + compareVersions
+  check("compareVersions orders semver correctly",
+    GP.__test.compareVersions("0.2.51", "0.2.50") > 0
+    && GP.__test.compareVersions("0.2.50", "0.2.50") === 0
+    && GP.__test.compareVersions("0.2.49", "0.2.50") < 0);
+  const savedFetch = sandbox.fetch;
+  sandbox.fetch = async (url) => {
+    if (String(url).includes("releases/latest/download/manifest.json")) {
+      return { ok: true, status: 200, json: async () => ({ version: "0.2.55" }) };
+    }
+    return savedFetch(url);
+  };
+  await GP.__test.fetchLatestLaptopVersion();
+  sandbox.fetch = savedFetch;
+  check("fetchLatestLaptopVersion populates window.__latestLaptopVersion", sandbox.window.__latestLaptopVersion === "0.2.55");
+  check("render includes Update Available when newer version exists", js.includes("Update Available"));
+
+  // Bug 5: customBlockedDomains accepts sparse objects AND btnWriteTest hidden in goHome / showDeviceList
+  const sparseCdSnap = Object.assign({}, snap, {
+    customBlockedDomains: { 0: "alpha.com", 2: "beta.com/path", 5: "alpha.com" },
+  });
+  const parsedSparseCd = GP.parseControl(JSON.stringify(sparseCdSnap));
+  check("parseControl accepts sparse customBlockedDomains object",
+    parsedSparseCd.status === "valid"
+    && JSON.stringify(parsedSparseCd.snapshot.customDomains) === JSON.stringify(["alpha.com", "beta.com/path"]));
+  elements.btnWriteTest = el("btnWriteTest");
+  elements.btnWriteTest.classList.remove("hidden");
+  GP.__test.goHome();
+  const hiddenAfterHome = elements.btnWriteTest.classList.contains("hidden");
+  elements.btnWriteTest.classList.remove("hidden");
+  GP.__test.showDeviceList();
+  const hiddenAfterList = elements.btnWriteTest.classList.contains("hidden");
+  check("btnWriteTest hidden in goHome() and showDeviceList()", hiddenAfterHome && hiddenAfterList);
 
   console.log("\n" + pass + " passed, " + fail + " failed");
   process.exit(fail ? 1 : 0);

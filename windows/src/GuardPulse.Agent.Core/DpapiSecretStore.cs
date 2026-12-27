@@ -24,24 +24,14 @@ public interface ISecretStore
 
 /// <summary>
 /// DPAPI-backed <see cref="ISecretStore"/> persisted at
-/// %ProgramData%\GuardPulse\Laptop\{fileName}. Uses crypt32 directly because the
-/// Agent.Core project (plain net8.0) must not take the ProtectedData package
-/// reference.
-/// Durability: every save also maintains a second, machine-scope encrypted
-/// mirror ({fileName}.mirror). The primary blob is CurrentUser-scoped, so a
-/// corrupted primary file (dirty shutdown losing a torn write) or a changed
-/// service principal would previously SILENTLY wipe the deviceId/refresh token
-/// and orphan the pairing. Load() now falls back to the mirror and restores the
-/// primary, so the identity survives either failure. Only when BOTH blobs are
-/// unreadable does the store start empty (intended for a deliberate data wipe).
+/// %ProgramData%\GuardPulse\Laptop\{fileName}. Uses crypt32 directly with strict
+/// <c>CurrentUser</c> (SYSTEM) DPAPI scope so non-SYSTEM processes cannot decrypt secrets.
 /// </summary>
 public sealed class DpapiSecretStore : ISecretStore
 {
     private const int CryptProtectUiForbidden = 0x1;
-    private const int CryptProtectLocalMachine = 0x4;
 
     private readonly string _path;
-    private readonly string _mirrorPath;
     private readonly object _gate = new();
     private readonly Action<string>? _diagnostics;
     private Dictionary<string, string> _values;
@@ -59,7 +49,6 @@ public sealed class DpapiSecretStore : ISecretStore
             "GuardPulse",
             "Laptop");
         _path = Path.Combine(root, fileName);
-        _mirrorPath = _path + ".mirror";
         _values = Load();
     }
 
@@ -123,52 +112,21 @@ public sealed class DpapiSecretStore : ISecretStore
 
     private Dictionary<string, string> Load()
     {
-        // Primary: CurrentUser-scope blob written by this service principal.
+        // Primary: CurrentUser-scope (SYSTEM) blob written by this service principal.
         try
         {
             var cipher = File.ReadAllBytes(_path);
             var plain = Unprotect(cipher);
-            var primary = JsonSerializer.Deserialize<Dictionary<string, string>>(plain)
+            var primary = JsonSerializer.Deserialize(plain, CoreJsonContext.Default.DictionaryStringString)
                 ?? new Dictionary<string, string>();
-            if (primary.Count > 0)
-            {
-                return primary;
-            }
-
-            // A decryptable-but-empty primary usually means a torn write took both
-            // blobs down at once (0.2.11 window) - still worth consulting the mirror
-            // before declaring the identity gone.
-            _diagnostics?.Invoke("DpapiSecretStore primary decrypts to empty; trying mirror.");
+            return primary;
         }
         catch (Exception ex)
         {
-            // Missing, corrupted, or encrypted for a different principal (e.g. after
-            // service account changes): fall back to the machine-scope mirror before
-            // starting empty - an empty store here means a NEW deviceId and anonymous
-            // uid, which orphans the pairing on the parent's phone.
             if (File.Exists(_path))
             {
                 _diagnostics?.Invoke("DpapiSecretStore load failed (file exists): " + ex.Message);
             }
-        }
-
-        // Mirror: LocalMachine-scope blob, decryptable by the service account
-        // regardless of what invalidated the primary.
-        try
-        {
-            var cipher = File.ReadAllBytes(_mirrorPath);
-            var plain = Unprotect(cipher, machineScope: true);
-            var restored = JsonSerializer.Deserialize<Dictionary<string, string>>(plain);
-            if (restored is not null && restored.Count > 0)
-            {
-                _diagnostics?.Invoke("DpapiSecretStore primary unreadable - identity restored from mirror (" + restored.Count + " keys)");
-                WritePrimary(restored);
-                return restored;
-            }
-        }
-        catch (Exception ex)
-        {
-            _diagnostics?.Invoke("DpapiSecretStore mirror restore failed: " + ex.Message);
         }
 
         return new Dictionary<string, string>();
@@ -182,24 +140,13 @@ public sealed class DpapiSecretStore : ISecretStore
             Directory.CreateDirectory(directory);
         }
 
-        WritePrimary(_values);
-        WriteMirror(_values);
+        WriteProtectedFile(_path, _values);
     }
 
-    private void WritePrimary(Dictionary<string, string> values)
+    private static void WriteProtectedFile(string destinationPath, Dictionary<string, string> values)
     {
-        WriteProtectedFile(_path, values, machineScope: false);
-    }
-
-    private void WriteMirror(Dictionary<string, string> values)
-    {
-        WriteProtectedFile(_mirrorPath, values, machineScope: true);
-    }
-
-    private static void WriteProtectedFile(string destinationPath, Dictionary<string, string> values, bool machineScope)
-    {
-        var plain = JsonSerializer.Serialize(values);
-        var cipher = Protect(Encoding.UTF8.GetBytes(plain), machineScope);
+        var plain = JsonSerializer.Serialize(values, CoreJsonContext.Default.DictionaryStringString);
+        var cipher = Protect(Encoding.UTF8.GetBytes(plain));
         var tempPath = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
         try
         {
@@ -227,13 +174,12 @@ public sealed class DpapiSecretStore : ISecretStore
         }
     }
 
-    private static byte[] Protect(byte[] data, bool machineScope = false)
+    private static byte[] Protect(byte[] data)
     {
         var input = ToBlob(data);
         try
         {
-            var flags = CryptProtectUiForbidden | (machineScope ? CryptProtectLocalMachine : 0);
-            if (!CryptProtectData(ref input, "GuardPulse.Agent.Core", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, flags, out var output))
+            if (!CryptProtectData(ref input, "GuardPulse.Agent.Core", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var output))
             {
                 throw new CryptographicException($"CryptProtectData failed with error {Marshal.GetLastWin32Error()}.");
             }
@@ -253,15 +199,12 @@ public sealed class DpapiSecretStore : ISecretStore
         }
     }
 
-    private static byte[] Unprotect(byte[] data, bool machineScope = false)
+    private static byte[] Unprotect(byte[] data)
     {
-        // DPAPI scopes are encoded in the blob itself; the flag only matters when
-        // protecting. Passing it on unprotect is harmless and keeps intent explicit.
         var input = ToBlob(data);
         try
         {
-            var flags = CryptProtectUiForbidden | (machineScope ? CryptProtectLocalMachine : 0);
-            if (!CryptUnprotectData(ref input, out _, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, flags, out var output))
+            if (!CryptUnprotectData(ref input, out _, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var output))
             {
                 throw new CryptographicException($"CryptUnprotectData failed with error {Marshal.GetLastWin32Error()}.");
             }

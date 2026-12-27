@@ -26,7 +26,7 @@ internal fun encodedPolicyValues(
 }.toMap()
 
 /** Phone-owned registry node of every custom site ever added (read by the card, never by the laptop). */
-internal fun deviceCustomSitesPath(deviceId: String) = "devices/$deviceId/customSites"
+internal fun deviceCustomSitesPath(deviceId: String) = FirebasePaths.deviceCustomSitesPath(deviceId)
 
 class ParentRepository(
     private val database: DatabaseReference,

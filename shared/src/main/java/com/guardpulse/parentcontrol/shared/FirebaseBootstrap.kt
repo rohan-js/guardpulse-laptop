@@ -14,7 +14,8 @@ data class FirebaseConfiguration(
     val appId: String,
     val apiKey: String,
     val projectId: String,
-    val databaseUrl: String
+    val databaseUrl: String,
+    val gcmSenderId: String? = null
 )
 
 object FirebaseBootstrap {
@@ -46,13 +47,16 @@ object FirebaseBootstrap {
             )
         }
 
-        val options = FirebaseOptions.Builder()
+        val optionsBuilder = FirebaseOptions.Builder()
             .setApplicationId(configuration.appId)
             .setApiKey(configuration.apiKey)
             .setProjectId(configuration.projectId)
             .setDatabaseUrl(configuration.databaseUrl)
-            .build()
-        FirebaseApp.initializeApp(context, options)
+        val senderId = configuration.gcmSenderId?.trim()
+        if (!senderId.isNullOrBlank() && !isPlaceholder(senderId)) {
+            optionsBuilder.setGcmSenderId(senderId)
+        }
+        FirebaseApp.initializeApp(context, optionsBuilder.build())
         return FirebaseStatus(configured = true, message = "Firebase initialized")
     }
 

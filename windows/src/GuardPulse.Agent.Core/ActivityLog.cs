@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 /// <summary>
 /// Foreground activity log for the Firebase activity schema (devices/{id}/activity/current and
@@ -37,11 +36,6 @@ public sealed class ActivityLog
 
     /// <summary>Hard cap on stored history rows (the parent UI reads at most the latest 500).</summary>
     private const int HistoryCap = 500;
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
 
     private readonly string stateDirectory;
     private readonly TimeProvider time;
@@ -260,7 +254,7 @@ public sealed class ActivityLog
                 return;
             }
 
-            var payload = JsonSerializer.Deserialize<Payload>(File.ReadAllText(this.filePath), JsonOptions);
+            var payload = JsonSerializer.Deserialize(File.ReadAllText(this.filePath), CoreIgnoreNullJsonContext.Default.ActivityLogPayload);
             if (payload?.History != null)
             {
                 this.history.AddRange(payload.History);
@@ -295,7 +289,7 @@ public sealed class ActivityLog
             Current = this.current,
             History = this.history.Select(e => new PersistedEntry(e.Id, e.AppKey, e.AppLabel, e.StartedAt, e.EndedAt, e.Uploaded, e.EntryType, e.Url)).ToList(),
         };
-        AtomicFile.WriteAllText(this.filePath, JsonSerializer.Serialize(payload, JsonOptions));
+        AtomicFile.WriteAllText(this.filePath, JsonSerializer.Serialize(payload, CoreIgnoreNullJsonContext.Default.ActivityLogPayload));
         this.dirty = false;
     }
 
@@ -312,7 +306,7 @@ public sealed class ActivityLog
         string captureSource = "agent",
         long updatedAt = 0)
     {
-        public string ToFirebaseJson() => JsonSerializer.Serialize(this, JsonOptions);
+        public string ToFirebaseJson() => JsonSerializer.Serialize(this, CoreIgnoreNullJsonContext.Default.CurrentSnapshot);
     }
 
     /// <summary>One entry of devices/{id}/activity/history/{id}. Property names match the Firebase schema exactly.</summary>
@@ -327,17 +321,17 @@ public sealed class ActivityLog
         string captureSource,
         string? url = null)
     {
-        public string ToFirebaseJson() => JsonSerializer.Serialize(this, JsonOptions);
+        public string ToFirebaseJson() => JsonSerializer.Serialize(this, CoreIgnoreNullJsonContext.Default.HistoryEntry);
     }
 
-    private sealed class Payload
+    internal sealed class Payload
     {
         public CurrentSnapshot? Current { get; set; }
 
         public List<PersistedEntry>? History { get; set; }
     }
 
-    private sealed class PersistedEntry
+    internal sealed class PersistedEntry
     {
         public PersistedEntry()
         {

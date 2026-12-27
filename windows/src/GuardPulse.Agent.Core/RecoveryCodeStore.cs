@@ -141,7 +141,7 @@ public sealed class RecoveryCodeStore
 
         try
         {
-            return JsonSerializer.Deserialize<List<StoredRecoveryEntry>>(raw) ?? new List<StoredRecoveryEntry>();
+            return JsonSerializer.Deserialize(raw, CoreJsonContext.Default.ListStoredRecoveryEntry) ?? new List<StoredRecoveryEntry>();
         }
         catch
         {
@@ -157,7 +157,7 @@ public sealed class RecoveryCodeStore
             return;
         }
 
-        var json = JsonSerializer.Serialize(entries);
+        var json = JsonSerializer.Serialize(entries, CoreJsonContext.Default.ListStoredRecoveryEntry);
         _secretStore.Set(SecretStoreKey, json);
     }
 
@@ -203,5 +203,5 @@ public sealed class RecoveryCodeStore
         return sb.ToString();
     }
 
-    private sealed record StoredRecoveryEntry(string Salt, string Hash);
+    internal sealed record StoredRecoveryEntry(string Salt, string Hash);
 }

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Site Blocked — GuardPulse</title>
+  <link rel="stylesheet" href="blocked.css">
+</head>
+<body>
+  <main class="shell">
+    <section class="card" aria-labelledby="title">
+      <div class="badge-row">
+        <span class="shield" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </span>
+        <span id="reasonBadge" class="reason-badge">Blocked Site</span>
+      </div>
+
+      <h1 id="title">This page is paused by GuardPulse</h1>
+      <p id="subtitle" class="subtitle">Your parent has restricted access to this destination on this laptop.</p>
+
+      <div class="meta-grid">
+        <div class="meta-item">
+          <span class="meta-label">Matched Rule</span>
+          <code id="ruleValue" class="meta-value">—</code>
+        </div>
+        <div id="categoryItem" class="meta-item hidden">
+          <span class="meta-label">Category</span>
+          <code id="categoryValue" class="meta-value">—</code>
+        </div>
+        <div id="urlItem" class="meta-item full">
+          <span class="meta-label">Requested URL</span>
+          <code id="urlValue" class="meta-value truncate">—</code>
+        </div>
+      </div>
+
+      <div id="budgetPanel" class="budget-panel hidden">
+        <div class="budget-header">
+          <span>Daily Site Budget</span>
+          <span id="budgetText">0m / 0m</span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="budgetBar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="goBackBtn" type="button" class="btn-primary">Go Back</button>
+        <span id="pollStatus" class="poll-status">Checking for unblock…</span>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="blocked.js"></script>
+</body>
+</html>

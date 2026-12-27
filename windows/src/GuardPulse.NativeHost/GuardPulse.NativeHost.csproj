@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>GuardPulse.NativeHost</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>GuardPulse.NativeHost</AssemblyName>
+    <Product>GuardPulse Native Messaging Host</Product>
+    <Description>Chrome/Edge/Firefox Native Messaging stdio-to-pipe bridge for GuardPulse</Description>
+  </PropertyGroup>
+
+</Project>

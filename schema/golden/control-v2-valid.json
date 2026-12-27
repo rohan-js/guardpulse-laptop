@@ -1,0 +1,172 @@
+{
+  "schemaVersion": 2,
+  "revisionId": "-O9GoldenRev0001",
+  "updatedAt": 1735200000000,
+  "updatedBy": "uid-parent-golden",
+  "apps": {
+    "QzpcUHJvZ3JhbSBGaWxlc1xHb29nbGVcQ2hyb21lXEFwcGxpY2F0aW9uXGNocm9tZS5leGU": {
+      "packageKey": "QzpcUHJvZ3JhbSBGaWxlc1xHb29nbGVcQ2hyb21lXEFwcGxpY2F0aW9uXGNocm9tZS5leGU",
+      "packageName": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "manualBlocked": false,
+      "dailyLimitMinutes": 120,
+      "sessionLimitMinutes": 45,
+      "updatedAt": 1735200000000
+    },
+    "QzpcVXNlcnNcS2lkXEFwcERhdGFcTG9jYWxcUm9ibG94XFZlcnNpb25zXHZlcnNpb24tYWJjMTIzXFJvYmxveFBsYXllckJldGEuZXhl": {
+      "packageKey": "QzpcVXNlcnNcS2lkXEFwcERhdGFcTG9jYWxcUm9ibG94XFZlcnNpb25zXHZlcnNpb24tYWJjMTIzXFJvYmxveFBsYXllckJldGEuZXhl",
+      "packageName": "C:\\Users\\Kid\\AppData\\Local\\Roblox\\Versions\\version-abc123\\RobloxPlayerBeta.exe",
+      "manualBlocked": true,
+      "dailyLimitMinutes": 60,
+      "updatedAt": 1735200000000
+    }
+  },
+  "modes": {
+    "homework": {
+      "modeId": "homework",
+      "name": "Homework",
+      "apps": {
+        "QzpcVXNlcnNcS2lkXEFwcERhdGFcTG9jYWxcUm9ibG94XFZlcnNpb25zXHZlcnNpb24tYWJjMTIzXFJvYmxveFBsYXllckJldGEuZXhl": {
+          "packageKey": "QzpcVXNlcnNcS2lkXEFwcERhdGFcTG9jYWxcUm9ibG94XFZlcnNpb25zXHZlcnNpb24tYWJjMTIzXFJvYmxveFBsYXllckJldGEuZXhl",
+          "packageName": "C:\\Users\\Kid\\AppData\\Local\\Roblox\\Versions\\version-abc123\\RobloxPlayerBeta.exe",
+          "manualBlocked": true,
+          "updatedAt": 1735200000000
+        }
+      },
+      "createdAt": 1735190000000,
+      "updatedAt": 1735200000000,
+      "updatedBy": "uid-parent-golden"
+    }
+  },
+  "activeMode": {
+    "modeId": "homework",
+    "modeName": "Homework",
+    "activatedAt": 1735200000000,
+    "updatedBy": "uid-parent-golden"
+  },
+  "safeMode": {
+    "enabled": false,
+    "until": 0
+  },
+  "pin": {
+    "salt": "ABEiM0RVZneImaq7zN3u_w",
+    "hash": "mnzJKCusV7VOTuLmlK_lR64tVUlgFG245x6fSf2TmTs",
+    "version": 2,
+    "algorithm": "PBKDF2WithHmacSHA256",
+    "iterations": 600000,
+    "updatedAt": 1735200000000,
+    "updatedBy": "uid-parent-golden"
+  },
+  "schedule": {
+    "enabled": true,
+    "startMinute": 420,
+    "endMinute": 1260,
+    "weeklyWindows": {
+      "mon": [
+        {
+          "startMinute": 420,
+          "endMinute": 1260
+        }
+      ],
+      "tue": [
+        {
+          "startMinute": 420,
+          "endMinute": 1260
+        }
+      ],
+      "wed": [
+        {
+          "startMinute": 420,
+          "endMinute": 1260
+        }
+      ],
+      "thu": [
+        {
+          "startMinute": 420,
+          "endMinute": 1260
+        }
+      ],
+      "fri": [
+        {
+          "startMinute": 420,
+          "endMinute": 1320
+        }
+      ],
+      "sat": [
+        {
+          "startMinute": 540,
+          "endMinute": 1380
+        }
+      ],
+      "sun": [
+        {
+          "startMinute": 540,
+          "endMinute": 1260
+        }
+      ]
+    }
+  },
+  "budget": {
+    "dailyLimitMinutes": 180
+  },
+  "contentFilter": {
+    "social": true,
+    "gambling": true,
+    "adult": true,
+    "gaming": false
+  },
+  "allowlist": {
+    "enabled": false
+  },
+  "customBlockedDomains": [
+    "youtube.com/shorts",
+    "tiktok.com"
+  ],
+  "exemptAdmins": {
+    "enabled": false
+  },
+  "disableTaskManager": {
+    "enabled": true
+  },
+  "autoModes": [
+    {
+      "modeId": "homework",
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
+      "startMinute": 960,
+      "endMinute": 1140
+    }
+  ],
+  "siteRules": {
+    "eW91dHViZS5jb20": {
+      "domain": "youtube.com",
+      "blocked": false,
+      "dailyLimitMinutes": 45,
+      "startMinute": 900,
+      "endMinute": 1200
+    }
+  },
+  "strictFocus": {
+    "enabled": false,
+    "until": 0,
+    "challengeRequired": true
+  },
+  "guardFlags": {
+    "safeSearch": true,
+    "blockPortableApps": true,
+    "blockUsbExecution": true,
+    "dnsProxy": false,
+    "pomodoroMinutes": 25
+  },
+  "bonus": {
+    "deviceBonusMinutes": 15,
+    "appBonusMinutes": {
+      "QzpcUHJvZ3JhbSBGaWxlc1xHb29nbGVcQ2hyb21lXEFwcGxpY2F0aW9uXGNocm9tZS5leGU": 10
+    },
+    "dayKey": "2026-12-26"
+  }
+}

@@ -1937,4 +1937,277 @@ test("security/recoveryHashes is writable by tvUid and readable by ownerUid and 
       0: "forged",
     })
   );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/recoveryHashes").set({
+      0: 12345,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/recoveryHashes").set({
+      0: "",
+    })
+  );
+  // legacy policy/recoveryHashes remains compatible
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/policy/recoveryHashes").set({
+      0: "legacy_hash",
+    })
+  );
+});
+
+test("users/$uid/devices/$deviceId allows optional stoppedBy and platform", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("users/parentUid/devices/tv1").update({
+      stoppedBy: "parentPin",
+      platform: "windows",
+    })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("users/parentUid/devices/tv1").update({
+      stoppedBy: "kid",
+    })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("users/parentUid/devices/tv1").update({
+      platform: "x".repeat(33),
+    })
+  );
+});
+
+test("diagnostics/dnsQueries enforces domain, blocked, and timestamp/timestampMs schema", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/dnsQueries/qMs").set({
+      domain: "example.org",
+      blocked: true,
+      timestampMs: 400,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/dnsQueries/qBad1").set("raw-string")
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/dnsQueries/qBad2").set({
+      domain: "example.org",
+      blocked: true,
+      // missing timestamp and timestampMs
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/dnsQueries/qBad3").set({
+      domain: "example.org",
+      blocked: true,
+      timestamp: 500,
+      extra: true,
+    })
+  );
+});
+
+test("autoModes.days accepts mon..sun and 0..6, rejects invalid values", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/control/v2").set({
+      schemaVersion: 2,
+      revisionId: "rev-am-days-ok",
+      updatedAt: 100,
+      updatedBy: "parentUid",
+      safeMode: { enabled: false, until: 0 },
+      autoModes: [
+        { modeId: "study", days: ["mon", "sun"], startMinute: 900, endMinute: 1080 },
+        { modeId: "weekend", days: [0, 6], startMinute: 600, endMinute: 1200 },
+      ],
+    })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/autoModes/0").set({
+      modeId: "study",
+      days: ["funday"],
+      startMinute: 900,
+      endMinute: 1080,
+    })
+  );
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/autoModes/0").set({
+      modeId: "study",
+      days: [7],
+      startMinute: 900,
+      endMinute: 1080,
+    })
+  );
+});
+
+test("V2.1 meta E2EE fields, devices/e2eeKeys, and users/pushTokens", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/meta").update({
+      devicePubKey: "pubKeyBase64Url",
+      keyAlgorithm: "X25519",
+      keyUpdatedAt: 1000,
+      e2eeVersion: 1,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/meta").update({
+      e2eeVersion: 0,
+    })
+  );
+
+  await assertSucceeds(dbAs("parentUid").ref("devices/tv1/coOwners/coUid").set(true));
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1/e2eeKeys/k1").set({
+      pubKey: "ownerPub",
+      algorithm: "X25519",
+      wrappedKey: "wrapped",
+      version: 1,
+      updatedAt: 1001,
+      updatedBy: "parentUid",
+    })
+  );
+  await assertSucceeds(
+    dbAs("coUid").ref("devices/tv1/e2eeKeys/k2").set({
+      pubKey: "coPub",
+      updatedAt: 1002,
+      updatedBy: "coUid",
+    })
+  );
+  await assertSucceeds(dbAs("tvUid").ref("devices/tv1/e2eeKeys/k1").get());
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/e2eeKeys/k3").set({
+      pubKey: "tvPub",
+      updatedAt: 1003,
+    })
+  );
+  await assertFails(dbAs("otherParent").ref("devices/tv1/e2eeKeys/k1").get());
+
+  await assertSucceeds(
+    dbAs("parentUid").ref("users/parentUid/pushTokens/t1").set({
+      token: "fcm-token-123",
+      platform: "android",
+      appVersion: "0.2.50",
+      updatedAt: 1004,
+    })
+  );
+  await assertSucceeds(dbAs("parentUid").ref("users/parentUid/pushTokens/t1").get());
+  await assertFails(dbAs("otherParent").ref("users/parentUid/pushTokens/t1").get());
+  await assertFails(
+    dbAs("otherParent").ref("users/parentUid/pushTokens/t2").set({
+      token: "forged",
+      updatedAt: 1005,
+    })
+  );
+});
+
+test("V2.1 optional stateSeq, encrypted snapshot, and SPAKE2+ pairRequests", async () => {
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/state/apps/Y29tLnZpZGVv").set({
+      packageName: "com.video",
+      requestedSuspended: false,
+      enforcementMode: "fallback",
+      fallbackLocked: false,
+      usageMinutesToday: 1,
+      stateSeq: 12,
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/state/apps/Y29tLnZpZGVv").update({
+      stateSeq: 1.5,
+    })
+  );
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/state/browser").set({
+      browser: "chrome",
+      tabCount: 2,
+      updatedAt: 100,
+      stateSeq: 3,
+    })
+  );
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/heartbeat").set({
+      online: true,
+      lastSeen: 100,
+      stateSeq: 4,
+    })
+  );
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1").update({
+      "control/v2": {
+        schemaVersion: 2,
+        revisionId: "rev-seq-1",
+        updatedAt: 100,
+        updatedBy: "parentUid",
+        safeMode: { enabled: false, until: 0 },
+      },
+      "sync/desired": {
+        revisionId: "rev-seq-1",
+        kind: "migration",
+        requestedAt: 100,
+        requestedBy: "parentUid",
+      },
+    })
+  );
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/sync/runtime").set({
+      connected: true,
+      sessionId: "sess-seq",
+      protocolVersion: 2,
+      stateSeq: 5,
+    })
+  );
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/sync/applied").set({
+      revisionId: "rev-seq-1",
+      status: "applied",
+      appliedAt: 101,
+      sessionId: "sess-seq",
+      stateSeq: 6,
+    })
+  );
+
+  // encrypted snapshot without plaintext imageBase64
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/snapshot").set({
+      enc: "ciphertextBase64",
+      iv: "ivBase64",
+      kid: "k1",
+      epk: "ephemeralPub",
+      alg: "AES-256-GCM",
+      v: 1,
+      capturedAt: 200,
+      expiresAt: 500,
+    })
+  );
+  // missing both imageBase64 and enc/iv fails
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/diagnostics/snapshot").set({
+      kid: "k1",
+      capturedAt: 200,
+      expiresAt: 500,
+    })
+  );
+
+  // SPAKE2+ / E2EE pairRequest fields
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.database().ref("devices/tv1/meta/ownerUid").remove();
+  });
+  await assertSucceeds(
+    dbAs("parentUid").ref("pairRequests/tv1/spake1").set({
+      parentUid: "parentUid",
+      createdAt: 1,
+      expiresAt: 300001,
+      status: "pending",
+      protocol: "spake2p",
+      spakeMsgA: "msgA",
+      parentPubKey: "pPub",
+      nonce: "n1",
+      state: "init",
+    })
+  );
+  await assertSucceeds(
+    dbAs("tvUid").ref("pairRequests/tv1/spake1").update({
+      status: "accepted",
+      spakeMsgB: "msgB",
+      confirmA: "cA",
+      confirmB: "cB",
+      devicePubKey: "dPub",
+      wrappedSecret: "wSec",
+      respondedAt: 2,
+    })
+  );
 });

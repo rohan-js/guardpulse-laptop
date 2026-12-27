@@ -3,8 +3,6 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -18,7 +16,6 @@
         android:theme="@style/Theme.GuardPulse">
         <activity
             android:name=".PortraitCaptureActivity"
-            android:screenOrientation="portrait"
             android:stateNotNeeded="true"
             android:theme="@style/zxing_CaptureTheme" />
         <activity
@@ -30,8 +27,11 @@
             </intent-filter>
         </activity>
         <service
-            android:name=".ParentMonitorService"
-            android:foregroundServiceType="dataSync"
-            android:exported="false" />
+            android:name=".GuardPulseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

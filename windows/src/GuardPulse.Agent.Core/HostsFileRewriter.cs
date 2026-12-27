@@ -15,6 +15,15 @@ public static class HostsFileRewriter
 {
     public const string BeginMarker = "# BEGIN GUARDPULSE CONTENT FILTER";
     public const string EndMarker = "# END GUARDPULSE CONTENT FILTER";
+    public const int DefaultMaxDomains = 5_000;
+
+    /// <summary>Windows NCSI connectivity probe domains that must never be blocked in the hosts file.</summary>
+    public static readonly IReadOnlySet<string> NeverBlockDomains =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "www.msftconnecttest.com",
+            "dns.msftncsi.com",
+        };
 
     public static readonly IReadOnlyList<string> DohBootstrapDomains = new[]
     {
@@ -64,25 +73,54 @@ public static class HostsFileRewriter
     /// <summary>The full marked block (markers included) redirecting every blocked domain to 0.0.0.0 and optionally enforcing SafeSearch VIPs. Line endings are LF; ApplyBlock re-emits with the hosts file's dominant ending.</summary>
     public static string BuildBlock(
         IReadOnlyDictionary<string, IEnumerable<string>> categoriesToDomains,
-        bool includeSafeSearch = false)
+        bool includeSafeSearch = false,
+        int maxDomains = DefaultMaxDomains)
     {
+        if (maxDomains < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxDomains), "maxDomains cannot be negative.");
+        }
+
         var builder = new StringBuilder();
         builder.Append(BeginMarker).Append('\n');
         var blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var hasEntries = false;
         foreach (var (category, domains) in categoriesToDomains)
         {
-            var materialized = domains.ToList();
-            if (materialized.Count == 0)
+            if (blockedDomains.Count >= maxDomains)
+            {
+                break;
+            }
+
+            var categoryEntries = new List<string>();
+            foreach (var raw in domains)
+            {
+                if (blockedDomains.Count >= maxDomains)
+                {
+                    break;
+                }
+
+                var domain = raw?.Trim();
+                if (string.IsNullOrEmpty(domain) || NeverBlockDomains.Contains(domain))
+                {
+                    continue;
+                }
+
+                if (blockedDomains.Add(domain))
+                {
+                    categoryEntries.Add(domain);
+                }
+            }
+
+            if (categoryEntries.Count == 0)
             {
                 continue;
             }
 
             hasEntries = true;
             builder.Append("# ").Append(category).Append('\n');
-            foreach (var domain in materialized)
+            foreach (var domain in categoryEntries)
             {
-                blockedDomains.Add(domain);
                 builder.Append("0.0.0.0 ").Append(domain).Append('\n');
             }
         }
@@ -90,7 +128,7 @@ public static class HostsFileRewriter
         if (includeSafeSearch)
         {
             var safeSearchEntries = SafeSearchDomains
-                .Where(kv => !blockedDomains.Contains(kv.Key))
+                .Where(kv => !blockedDomains.Contains(kv.Key) && !NeverBlockDomains.Contains(kv.Key))
                 .ToList();
             if (safeSearchEntries.Count > 0)
             {
@@ -108,7 +146,10 @@ public static class HostsFileRewriter
             builder.Append("# doh-bypass\n");
             foreach (var domain in DohBootstrapDomains)
             {
-                builder.Append("0.0.0.0 ").Append(domain).Append('\n');
+                if (!NeverBlockDomains.Contains(domain))
+                {
+                    builder.Append("0.0.0.0 ").Append(domain).Append('\n');
+                }
             }
         }
 

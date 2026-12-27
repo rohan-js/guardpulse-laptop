@@ -1,0 +1,376 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/v2/pipe-ipc.schema.json",
+  "title": "GuardPulse Named-Pipe IPC Protocol",
+  "description": "Newline-delimited JSON messages over named pipe guardpulse-laptop-agent between Service, Session UI, Watchdog, and NativeHost.",
+  "oneOf": [
+    { "$ref": "#/$defs/HelloMessage" },
+    { "$ref": "#/$defs/ForegroundMessage" },
+    { "$ref": "#/$defs/BrowserMessage" },
+    { "$ref": "#/$defs/PinMessage" },
+    { "$ref": "#/$defs/RecoveryCodeMessage" },
+    { "$ref": "#/$defs/FocusOverrideMessage" },
+    { "$ref": "#/$defs/SnapshotResultMessage" },
+    { "$ref": "#/$defs/AskParentMessage" },
+    { "$ref": "#/$defs/SetupClosedMessage" },
+    { "$ref": "#/$defs/AdminStateMessage" },
+    { "$ref": "#/$defs/TabClosedMessage" },
+    { "$ref": "#/$defs/TabRulesGetMessage" },
+    { "$ref": "#/$defs/DeviceInfoRequestMessage" },
+    { "$ref": "#/$defs/LockMessage" },
+    { "$ref": "#/$defs/UnlockMessage" },
+    { "$ref": "#/$defs/PinStateMessage" },
+    { "$ref": "#/$defs/OpenSetupMessage" },
+    { "$ref": "#/$defs/PairedStateMessage" },
+    { "$ref": "#/$defs/ActivityMessage" },
+    { "$ref": "#/$defs/WarningToastMessage" },
+    { "$ref": "#/$defs/TabRulesMessage" },
+    { "$ref": "#/$defs/ShowMessage" },
+    { "$ref": "#/$defs/FocusStateMessage" },
+    { "$ref": "#/$defs/CaptureSnapshotMessage" },
+    { "$ref": "#/$defs/DeviceInfoResponseMessage" },
+    { "$ref": "#/$defs/ControlResultMessage" },
+    { "$ref": "#/$defs/WatchdogPingMessage" },
+    { "$ref": "#/$defs/WatchdogAckMessage" },
+    { "$ref": "#/$defs/WatchdogRestartAgentMessage" },
+    { "$ref": "#/$defs/NativeHostHelloMessage" },
+    { "$ref": "#/$defs/NativeHostEventMessage" },
+    { "$ref": "#/$defs/NativeHostRulesMessage" }
+  ],
+  "$defs": {
+    "BrowserTab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "url": { "type": ["string", "null"], "maxLength": 2048 }
+      }
+    },
+    "HelloMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "session"],
+      "properties": {
+        "t": { "const": "hello" },
+        "session": { "type": "integer", "minimum": 0 },
+        "pid": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ForegroundMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "foreground" },
+        "appKey": { "type": "string" },
+        "exePath": { "type": ["string", "null"] },
+        "windowTitle": { "type": ["string", "null"] }
+      }
+    },
+    "BrowserMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "browser"],
+      "properties": {
+        "t": { "const": "browser" },
+        "browser": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "label": { "type": ["string", "null"], "maxLength": 100 },
+        "activeTab": { "type": ["string", "null"], "maxLength": 300 },
+        "activeUrl": { "type": ["string", "null"], "maxLength": 2048 },
+        "tabCount": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "tabs": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/BrowserTab" }
+        },
+        "urlSource": { "type": ["string", "null"] }
+      }
+    },
+    "PinMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "digits"],
+      "properties": {
+        "t": { "const": "pin" },
+        "digits": { "type": "string", "pattern": "^[0-9]{6}$" }
+      }
+    },
+    "RecoveryCodeMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "code"],
+      "properties": {
+        "t": { "const": "recoveryCode" },
+        "code": { "type": "string", "minLength": 1 }
+      }
+    },
+    "FocusOverrideMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "phrase"],
+      "properties": {
+        "t": { "const": "focusOverride" },
+        "phrase": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SnapshotResultMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req"],
+      "properties": {
+        "t": { "const": "snapshotResult" },
+        "req": { "type": "string", "minLength": 1 },
+        "imageBase64": { "type": ["string", "null"], "maxLength": 262144 }
+      }
+    },
+    "AskParentMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "appKey"],
+      "properties": {
+        "t": { "const": "askParent" },
+        "appKey": { "type": "string", "minLength": 1 },
+        "note": { "type": ["string", "null"], "maxLength": 120 }
+      }
+    },
+    "SetupClosedMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "setupClosed" }
+      }
+    },
+    "AdminStateMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "isAdmin"],
+      "properties": {
+        "t": { "const": "adminState" },
+        "isAdmin": { "type": "boolean" }
+      }
+    },
+    "TabClosedMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "url"],
+      "properties": {
+        "t": { "const": "tabClosed" },
+        "url": { "type": "string", "minLength": 1, "maxLength": 2048 }
+      }
+    },
+    "TabRulesGetMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req"],
+      "properties": {
+        "t": { "const": "tabRulesGet" },
+        "req": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DeviceInfoRequestMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req"],
+      "properties": {
+        "t": { "const": "deviceInfo" },
+        "req": { "type": "string", "minLength": 1 }
+      }
+    },
+    "LockMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "appKey", "appLabel", "reason"],
+      "properties": {
+        "t": { "const": "lock" },
+        "appKey": { "type": "string" },
+        "appLabel": { "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "UnlockMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "unlock" }
+      }
+    },
+    "PinStateMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "configured", "blockedUntilMs"],
+      "properties": {
+        "t": { "const": "pinState" },
+        "configured": { "type": "boolean" },
+        "blockedUntilMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "OpenSetupMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "openSetup" }
+      }
+    },
+    "PairedStateMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "paired"],
+      "properties": {
+        "t": { "const": "pairedState" },
+        "paired": { "type": "boolean" }
+      }
+    },
+    "ActivityMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "appLabel", "overlayState"],
+      "properties": {
+        "t": { "const": "activity" },
+        "appLabel": { "type": "string" },
+        "overlayState": { "type": "string", "enum": ["none", "locked"] },
+        "remainingSummary": { "type": ["string", "null"] }
+      }
+    },
+    "WarningToastMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "title", "message"],
+      "properties": {
+        "t": { "const": "warningToast" },
+        "title": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "TabRulesMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "tabRules" },
+        "req": { "type": "string" },
+        "domains": { "type": "array", "items": { "type": "string" } },
+        "exactDomains": { "type": "array", "items": { "type": "string" } },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "blockPagePort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "payload": { "type": "object" }
+      }
+    },
+    "ShowMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "text"],
+      "properties": {
+        "t": { "const": "showMessage" },
+        "text": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "FocusStateMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "strictActive", "untilMs", "challengeRequired"],
+      "properties": {
+        "t": { "const": "focusState" },
+        "strictActive": { "type": "boolean" },
+        "untilMs": { "type": "integer", "minimum": 0 },
+        "challengeRequired": { "type": "boolean" }
+      }
+    },
+    "CaptureSnapshotMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req"],
+      "properties": {
+        "t": { "const": "captureSnapshot" },
+        "req": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DeviceInfoResponseMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req", "ok"],
+      "properties": {
+        "t": { "const": "deviceInfo" },
+        "req": { "type": "string", "minLength": 1 },
+        "ok": { "type": "boolean" },
+        "deviceId": { "type": "string" },
+        "pairCode": { "type": "string" },
+        "qrPayload": { "type": "string" },
+        "error": { "type": "string" }
+      }
+    },
+    "ControlResultMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "req", "ok"],
+      "properties": {
+        "t": { "const": "controlResult" },
+        "req": { "type": "string", "minLength": 1 },
+        "ok": { "type": "boolean" },
+        "error": { "type": "string" }
+      }
+    },
+    "WatchdogPingMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "ts"],
+      "properties": {
+        "t": { "const": "watchdogPing" },
+        "ts": { "type": "integer" }
+      }
+    },
+    "WatchdogAckMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "ts", "healthy"],
+      "properties": {
+        "t": { "const": "watchdogAck" },
+        "ts": { "type": "integer" },
+        "healthy": { "type": "boolean" }
+      }
+    },
+    "WatchdogRestartAgentMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "session", "reason"],
+      "properties": {
+        "t": { "const": "watchdogRestartAgent" },
+        "session": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" }
+      }
+    },
+    "NativeHostHelloMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "browser", "extensionVersion"],
+      "properties": {
+        "t": { "const": "nativeHostHello" },
+        "browser": { "type": "string" },
+        "extensionVersion": { "type": "string" }
+      }
+    },
+    "NativeHostEventMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "event", "payload"],
+      "properties": {
+        "t": { "const": "nativeHostEvent" },
+        "event": { "type": "string" },
+        "payload": { "type": "object" }
+      }
+    },
+    "NativeHostRulesMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "revisionId", "rules"],
+      "properties": {
+        "t": { "const": "nativeHostRules" },
+        "revisionId": { "type": "string" },
+        "rules": { "type": "object" }
+      }
+    }
+  }
+}

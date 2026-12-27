@@ -453,11 +453,15 @@ public sealed class BrowserWatcher : IDisposable
                             ? capturedUrl
                             : $"https://{capturedUrl}";
                         var redirectUrl = $"http://127.0.0.1:{blockPagePort}/blocked?url={Uri.EscapeDataString(normalizedUrl)}&rule={Uri.EscapeDataString(capturedMatch)}";
+#pragma warning disable CS0618 // Legacy UIA fallback until GuardPulse.NativeHost is installed
                         enforced = TabEnforcer.RedirectSelectedTab(hwnd, redirectUrl);
+#pragma warning restore CS0618
                     }
                     else
                     {
+#pragma warning disable CS0618 // Legacy UIA fallback until GuardPulse.NativeHost is installed
                         enforced = TabEnforcer.CloseSelectedTab(hwnd);
+#pragma warning restore CS0618
                     }
 
                     if (!enforced)

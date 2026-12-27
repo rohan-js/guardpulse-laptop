@@ -1,9 +1,9 @@
 // CI guard: never deploy the laptop Firebase rules to the wrong project, and never
 // let an Android-only ruleset (which lacks the laptop control/v2 extensions) ship to
-// the laptop project (guardpulse-laptop-control).
+// the laptop project (guardpulse-laptop-sg).
 //
 // Fails when:
-//   1. .firebaserc default is not "guardpulse-laptop-control", or
+//   1. .firebaserc default is not "guardpulse-laptop-sg", or
 //   2. firebase/database.rules.json has no control/v2 with the laptop-only
 //      "budget" and "customBlockedDomains" keys.
 //
@@ -12,7 +12,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const EXPECTED_PROJECT = "guardpulse-laptop-control";
+const EXPECTED_PROJECT = "guardpulse-laptop-sg";
 const root = path.resolve(__dirname, "..");
 
 function fail(message) {

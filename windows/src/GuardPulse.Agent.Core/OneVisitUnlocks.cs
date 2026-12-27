@@ -3,7 +3,6 @@ namespace GuardPulse.Agent.Core;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 /// <summary>
 /// Locally granted app unlocks (approved unlockRequests). A one-visit grant
@@ -14,11 +13,6 @@ using System.Text.Json.Serialization;
 /// </summary>
 public sealed class OneVisitUnlocks
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly string stateFilePath;
     private readonly TimeProvider time;
     private readonly object gate = new();
@@ -170,7 +164,7 @@ public sealed class OneVisitUnlocks
                 return;
             }
 
-            var payload = JsonSerializer.Deserialize<Payload>(File.ReadAllText(this.stateFilePath), JsonOptions);
+            var payload = JsonSerializer.Deserialize(File.ReadAllText(this.stateFilePath), CoreIgnoreNullJsonContext.Default.OneVisitUnlocksPayload);
             if (payload?.Unlocks != null)
             {
                 foreach (var entry in payload.Unlocks)
@@ -196,15 +190,15 @@ public sealed class OneVisitUnlocks
                 .Select(kv => new Entry { AppKey = kv.Key, ExpiresAtMs = kv.Value })
                 .ToList(),
         };
-        AtomicFile.WriteAllText(this.stateFilePath, JsonSerializer.Serialize(payload, JsonOptions));
+        AtomicFile.WriteAllText(this.stateFilePath, JsonSerializer.Serialize(payload, CoreIgnoreNullJsonContext.Default.OneVisitUnlocksPayload));
     }
 
-    private sealed class Payload
+    internal sealed class Payload
     {
         public List<Entry> Unlocks { get; set; } = new();
     }
 
-    private sealed class Entry
+    internal sealed class Entry
     {
         public string AppKey { get; set; } = string.Empty;
 

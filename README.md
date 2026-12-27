@@ -10,10 +10,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white" alt="Windows" />
-  <img src="https://img.shields.io/badge/.NET%208-512BD4?logo=dotnet&logoColor=white" alt=".NET 8" />
+  <img src="https://img.shields.io/badge/.NET%2010%20LTS-512BD4?logo=dotnet&logoColor=white" alt=".NET 10 LTS" />
   <img src="https://img.shields.io/badge/Kotlin-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Firebase-FFCA28?logo=firebase&logoColor=black" alt="Firebase" />
-  <img src="https://img.shields.io/badge/Realtime%20Database-FFCA28?logo=firebase&logoColor=black" alt="Firebase Realtime Database" />
+  <img src="https://img.shields.io/badge/Android%20API%2036-3DDC84?logo=android&logoColor=white" alt="Android API 36" />
   <img src="https://img.shields.io/badge/Gradle-02303A?logo=gradle&logoColor=white" alt="Gradle" />
   <img src="https://img.shields.io/badge/Public%20Template-Safe%20Config-2B7A77" alt="Public template with safe config" />
 </p>

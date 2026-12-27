@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 
 namespace GuardPulse.Agent.Session;
@@ -55,6 +56,9 @@ public sealed class PipeClient : IDisposable
     public event Action? Disconnected;
 
     public bool IsConnected => _stream?.IsConnected == true;
+
+    /// <summary>Optional engagement state provider (wired to <see cref="EngagementSensor"/>).</summary>
+    public Func<bool>? EngagementProvider { get; set; }
 
     public void Start()
     {
@@ -171,12 +175,14 @@ public sealed class PipeClient : IDisposable
                     NewLine = "\n"
                 };
 
-                Send(new
-                {
-                    t = "hello",
-                    pid = Environment.ProcessId,
-                    session = (uint)System.Diagnostics.Process.GetCurrentProcess().SessionId
-                });
+                SendJson(
+                    JsonSerializer.Serialize(
+                        new HelloMessage(
+                            "hello",
+                            Environment.ProcessId,
+                            (uint)System.Diagnostics.Process.GetCurrentProcess().SessionId),
+                        SessionJsonContext.Default.HelloMessage),
+                    "hello");
 
                 Connected?.Invoke();
 
@@ -189,7 +195,7 @@ public sealed class PipeClient : IDisposable
                     JsonElement element;
                     try
                     {
-                        element = JsonSerializer.Deserialize<JsonElement>(line);
+                        element = JsonSerializer.Deserialize(line, SessionJsonContext.Default.JsonElement);
                     }
                     catch (JsonException)
                     {
@@ -330,10 +336,12 @@ public sealed class PipeClient : IDisposable
 
     public void SendTabClosed(string url)
     {
-        Send(new { t = "tabClosed", url });
+        SendJson(
+            JsonSerializer.Serialize(new TabClosedMessage("tabClosed", url), SessionJsonContext.Default.TabClosedMessage),
+            "tabClosed");
     }
 
-    public void SendForeground(string appKey, string exePath, string? windowTitle)
+    public void SendForeground(string appKey, string exePath, string? windowTitle, bool? engaged = null)
     {
         var now = Environment.TickCount64;
         // Debounce identical rapid repeats (window churn) to 150ms.
@@ -341,7 +349,12 @@ public sealed class PipeClient : IDisposable
         _lastForegroundAppKey = appKey;
         _lastForegroundSentAt = now;
 
-        Send(new { t = "foreground", appKey, exePath, windowTitle });
+        var isEngaged = engaged ?? EngagementProvider?.Invoke();
+        SendJson(
+            JsonSerializer.Serialize(
+                new ForegroundMessage("foreground", appKey, exePath, windowTitle, isEngaged),
+                SessionJsonContext.Default.ForegroundMessage),
+            "foreground");
     }
 
     /// <summary>Bypasses the foreground dedupe once so the service re-evaluates
@@ -356,46 +369,75 @@ public sealed class PipeClient : IDisposable
     /// <summary>Live browser tab state from <see cref="BrowserWatcher"/>; shape fixed by CONTRACTS.md.</summary>
     internal void SendBrowser(BrowserSnapshot snapshot)
     {
-        Send(new
-        {
-            t = "browser",
-            browser = snapshot.AppKey,
-            label = snapshot.Label,
-            activeTab = snapshot.ActiveTab,
-            activeUrl = snapshot.ActiveUrl,
-            tabCount = snapshot.TabCount,
-            tabs = snapshot.Tabs.Select(t => t.Url is null
-                ? (object)new { title = t.Title }
-                : new { title = t.Title, url = t.Url }).ToArray(),
-            urlSource = snapshot.UrlSource,
-        });
+        var tabs = snapshot.Tabs
+            .Select(t => new BrowserTabMessage(t.Title, t.Url))
+            .ToArray();
+        SendJson(
+            JsonSerializer.Serialize(
+                new BrowserMessage(
+                    "browser",
+                    snapshot.AppKey,
+                    snapshot.Label,
+                    snapshot.ActiveTab,
+                    snapshot.ActiveUrl,
+                    snapshot.TabCount,
+                    tabs,
+                    snapshot.UrlSource),
+                SessionJsonContext.Default.BrowserMessage),
+            "browser");
     }
 
-    public void SendPin(string digits) => Send(new { t = "pin", digits });
-    public void SendRecoveryCode(string code) => Send(new { t = "recoveryCode", code });
-    public void SendFocusOverride(string phrase) => Send(new { t = "focusOverride", phrase });
+    public void SendPin(string digits) =>
+        SendJson(
+            JsonSerializer.Serialize(new PinMessage("pin", digits), SessionJsonContext.Default.PinMessage),
+            "pin");
+
+    public void SendRecoveryCode(string code) =>
+        SendJson(
+            JsonSerializer.Serialize(new RecoveryCodeMessage("recoveryCode", code), SessionJsonContext.Default.RecoveryCodeMessage),
+            "recoveryCode");
+
+    public void SendFocusOverride(string phrase) =>
+        SendJson(
+            JsonSerializer.Serialize(new FocusOverrideMessage("focusOverride", phrase), SessionJsonContext.Default.FocusOverrideMessage),
+            "focusOverride");
+
     public void SendSnapshotResult(string reqId, string? imageBase64) =>
-        Send(new { t = "snapshotResult", req = reqId, imageBase64 });
+        SendJson(
+            JsonSerializer.Serialize(new SnapshotResultMessage("snapshotResult", reqId, imageBase64), SessionJsonContext.Default.SnapshotResultMessage),
+            "snapshotResult");
+
     public void SendAskParent(string appKey, string? note = null)
     {
         var trimmed = note?.Trim();
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            Send(new { t = "askParent", appKey });
-        }
-        else
-        {
-            Send(new { t = "askParent", appKey, note = trimmed });
-        }
+        var noteValue = string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        SendJson(
+            JsonSerializer.Serialize(new AskParentMessage("askParent", appKey, noteValue), SessionJsonContext.Default.AskParentMessage),
+            "askParent");
     }
-    public void SendSetupClosed() => Send(new { t = "setupClosed" });
-    public void SendAdminState(bool isAdmin) => Send(new { t = "adminState", isAdmin });
+
+    public void SendSetupClosed() =>
+        SendJson(
+            JsonSerializer.Serialize(new SimpleTypeMessage("setupClosed"), SessionJsonContext.Default.SimpleTypeMessage),
+            "setupClosed");
+
+    public void SendAdminState(bool isAdmin) =>
+        SendJson(
+            JsonSerializer.Serialize(new AdminStateMessage("adminState", isAdmin), SessionJsonContext.Default.AdminStateMessage),
+            "adminState");
+
+    /// <summary>
+    /// Sends a request with no extra payload and waits for the correlated reply.
+    /// </summary>
+    public Task<JsonElement?> SendRequestAsync(string t, TimeSpan timeout) =>
+        SendRequestAsync(t, null, timeout);
 
     /// <summary>
     /// Sends a request and waits for the correlated reply, or null on timeout
-    /// or if the pipe disconnects before the reply arrives.
+    /// or if the pipe disconnects before the reply arrives. AOT-safe: merges
+    /// properties only when <paramref name="payload"/> is a <see cref="JsonObject"/>.
     /// </summary>
-    public async Task<JsonElement?> SendRequestAsync(string t, object payload, TimeSpan timeout)
+    public async Task<JsonElement?> SendRequestAsync(string t, JsonObject? payload, TimeSpan timeout)
     {
         var req = Guid.NewGuid().ToString("N");
 
@@ -404,9 +446,9 @@ public sealed class PipeClient : IDisposable
             ["t"] = t,
             ["req"] = req
         };
-        if (JsonSerializer.SerializeToNode(payload) is JsonObject props)
+        if (payload is not null)
         {
-            foreach (var prop in props)
+            foreach (var prop in payload)
             {
                 message[prop.Key] = prop.Value?.DeepClone();
             }
@@ -415,7 +457,7 @@ public sealed class PipeClient : IDisposable
         var tcs = new TaskCompletionSource<JsonElement?>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[req] = tcs;
 
-        SendRaw(message.ToJsonString());
+        SendJson(message.ToJsonString(), t);
 
         try
         {
@@ -430,30 +472,10 @@ public sealed class PipeClient : IDisposable
         }
     }
 
-    private void SendRaw(string json)
+    private void SendJson(string json, string? t)
     {
         // Never block callers on the pipe; the writer task drains the channel.
-        _outbound.Writer.TryWrite(new QueuedMessage(json, MessageTypeOf(json), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-    }
-
-    private void Send(object message)
-    {
-        var json = JsonSerializer.Serialize(message);
-        // Never block callers on the pipe; the writer task drains the channel.
-        _outbound.Writer.TryWrite(new QueuedMessage(json, MessageTypeOf(json), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-    }
-
-    private static string? MessageTypeOf(string json)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.TryGetProperty("t", out var t) ? t.GetString() : null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
+        _outbound.Writer.TryWrite(new QueuedMessage(json, t, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
     }
 
     public void Dispose()
@@ -477,4 +499,87 @@ public sealed class PipeClient : IDisposable
         _cts.Dispose();
         _stream?.Dispose();
     }
+}
+
+internal sealed record HelloMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("pid")] int Pid,
+    [property: JsonPropertyName("session")] uint Session);
+
+internal sealed record TabClosedMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("url")] string Url);
+
+internal sealed record ForegroundMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("appKey")] string AppKey,
+    [property: JsonPropertyName("exePath")] string ExePath,
+    [property: JsonPropertyName("windowTitle")] string? WindowTitle,
+    [property: JsonPropertyName("engaged")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? Engaged = null);
+
+internal sealed record BrowserTabMessage(
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("url")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Url = null);
+
+internal sealed record BrowserMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("browser")] string Browser,
+    [property: JsonPropertyName("label")] string Label,
+    [property: JsonPropertyName("activeTab")] string? ActiveTab,
+    [property: JsonPropertyName("activeUrl")] string? ActiveUrl,
+    [property: JsonPropertyName("tabCount")] int TabCount,
+    [property: JsonPropertyName("tabs")] BrowserTabMessage[] Tabs,
+    [property: JsonPropertyName("urlSource")] string UrlSource);
+
+internal sealed record PinMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("digits")] string Digits);
+
+internal sealed record RecoveryCodeMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("code")] string Code);
+
+internal sealed record FocusOverrideMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("phrase")] string Phrase);
+
+internal sealed record SnapshotResultMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("req")] string Req,
+    [property: JsonPropertyName("imageBase64")] string? ImageBase64);
+
+internal sealed record AskParentMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("appKey")] string AppKey,
+    [property: JsonPropertyName("note")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Note = null);
+
+internal sealed record SimpleTypeMessage(
+    [property: JsonPropertyName("t")] string T);
+
+internal sealed record AdminStateMessage(
+    [property: JsonPropertyName("t")] string T,
+    [property: JsonPropertyName("isAdmin")] bool IsAdmin);
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.Never)]
+[JsonSerializable(typeof(HelloMessage))]
+[JsonSerializable(typeof(TabClosedMessage))]
+[JsonSerializable(typeof(ForegroundMessage))]
+[JsonSerializable(typeof(BrowserTabMessage))]
+[JsonSerializable(typeof(BrowserMessage))]
+[JsonSerializable(typeof(PinMessage))]
+[JsonSerializable(typeof(RecoveryCodeMessage))]
+[JsonSerializable(typeof(FocusOverrideMessage))]
+[JsonSerializable(typeof(SnapshotResultMessage))]
+[JsonSerializable(typeof(AskParentMessage))]
+[JsonSerializable(typeof(SimpleTypeMessage))]
+[JsonSerializable(typeof(AdminStateMessage))]
+[JsonSerializable(typeof(JsonElement))]
+internal partial class SessionJsonContext : JsonSerializerContext
+{
 }

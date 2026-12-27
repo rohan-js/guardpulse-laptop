@@ -63,7 +63,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import android.graphics.BitmapFactory
-import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -1138,7 +1137,11 @@ internal fun SecurityTab(
             ScreenSnapshotCard(syncState.snapshot, onCaptureSnapshot, onClearSnapshot)
         }
         item {
-            BackgroundMonitorCard(syncState.monitorServiceRunning, onToggleMonitorService)
+            BackgroundMonitorCard(
+                running = syncState.monitorServiceRunning,
+                pushReady = syncState.pushReady,
+                onToggleMonitorService = onToggleMonitorService
+            )
         }
         item {
             ContentFilterCard(syncState, onUpdateContentFilter)
@@ -1793,10 +1796,10 @@ private fun ScreenSnapshotCard(
     onCaptureSnapshot: () -> Unit,
     onClearSnapshot: () -> Unit
 ) {
-    val bitmap = remember(snapshot?.imageBase64) {
-        snapshot?.imageBase64?.let { encoded ->
+    val bitmap = remember(snapshot?.imageBase64, snapshot?.encryptedEnvelope) {
+        snapshot?.let { snap ->
             runCatching {
-                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                val bytes = E2eeCrypto.decodeSnapshotBytes(snap) ?: return@runCatching null
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
             }.getOrNull()
         }
@@ -1844,12 +1847,17 @@ private fun ScreenSnapshotCard(
 @Composable
 private fun BackgroundMonitorCard(
     running: Boolean,
+    pushReady: Boolean,
     onToggleMonitorService: (Boolean) -> Unit
 ) {
     GuardCard {
-        Text("Background Monitor", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
+        Text("Background Alerts", style = MaterialTheme.typography.titleLarge, color = GuardNavy, fontWeight = FontWeight.Bold)
         Text(
-            "Keep a silent foreground listener active so unlock requests and tamper alerts notify immediately even when the app is closed.",
+            if (pushReady) {
+                "Instant push notifications are configured. You can also keep 15-minute WorkManager checks on as a safety net."
+            } else {
+                "Periodically checks for unlock requests, tamper alerts, and offline laptops every 15 minutes using WorkManager (100% Spark free tier compatible, no foreground service crashes)."
+            },
             color = TextMuted,
             modifier = Modifier.padding(top = 6.dp)
         )
@@ -1858,7 +1866,14 @@ private fun BackgroundMonitorCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(if (running) "Monitor Active" else "Monitor Off", color = GuardNavy, fontWeight = FontWeight.Bold)
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(if (running) "Periodic Checks Active" else "Periodic Checks Off", color = GuardNavy, fontWeight = FontWeight.Bold)
+                Text(
+                    if (pushReady) "Push status: Ready" else "Push status: Spark mode (WorkManager)",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
             Switch(checked = running, onCheckedChange = onToggleMonitorService)
         }
     }

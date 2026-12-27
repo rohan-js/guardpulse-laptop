@@ -1,0 +1,23 @@
+{
+  "description": "Real X25519 + HKDF-SHA256 + AES-256-GCM test vector (raw 32-byte keys, unpadded base64url)",
+  "recipientPublicKey": "cSkme3Yc1askwnOWfPdzW0KIXy2m7x0s-Hszg-Bc6nk",
+  "recipientPrivateKey": "cOJ8GWMLk4UeUAHQ3WxB0N0qaj7gHksHEyVlDxhLAXI",
+  "ephemeralPrivateKey": "0OCZfyshZmtO4Up0F1tTssdDthQE7_Va5hCDyd-s6kU",
+  "sharedSecretHex": "99666318c6457226994ccbbb9cc4bece7a36fa1d01d62e1cafdfdb3c7744433e",
+  "derivedKeyHex": "84edd0e240452ed4b7deeccc5900e1a3683b7dc506fb4927fae730c114b246e6",
+  "plaintext": "{\"event\":\"diagnostics\",\"deviceId\":\"dev-golden-01\",\"healthy\":true,\"ts\":1735200000000}",
+  "envelope": {
+    "version": 1,
+    "suite": "X25519-HKDF-SHA256-AES-256-GCM",
+    "keyId": "parent-key-golden-1",
+    "ephemeralPublicKey": "rVQo0k3SraoeUCutVHmEz6dM1KrXd4UQlJnqNd5GLBE",
+    "salt": "Hy49TFtqeYiXprXE0-LxAAECAwQFBgcICQoLDA0ODxA",
+    "info": "guardpulse-e2ee-v1",
+    "nonce": "obLD1OX2BxgpOktc",
+    "aad": "device:dev-golden-01;type:application/json;v:1",
+    "ciphertext": "sTCfh4HmAe0wt__t6SMpPp3HG0UscrSpUUttXDrPqKRD8JjA5VNNtP2XIzzlczlkTZoT2bqzysbSF_Ltx9uHiS_-A9Sd_vznq7-jB_LcqkybMp-C",
+    "tag": "l6PGvKpaGsm4uLmnZoHBTA",
+    "contentType": "application/json",
+    "createdAt": 1735200000000
+  }
+}

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>GuardPulse.Healer</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>GuardPulseHealer</AssemblyName>
+    <Product>GuardPulse Healer</Product>
+    <Description>Native compiled scheduled-task healer replacing sentinel.ps1</Description>
+  </PropertyGroup>
+
+</Project>

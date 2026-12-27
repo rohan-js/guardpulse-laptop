@@ -39,30 +39,15 @@ public sealed class InstallerScriptTests
     }
 
     [Fact]
-    public void HideUninstallerMovesMsgSidecarWithRollbackBeforeStagingDelete()
+    public void TransparentUninstallerAndLegacyCleanupArePresent()
     {
         var text = ScriptText.Value;
 
-        // .msg sidecar is derived from the uninstaller exe path, same as .dat.
-        IndexOfOrThrow(
-            text,
-            "UninsMsg := Copy(UninsExe, 1, Length(UninsExe) - Length(ExtractFileExt(UninsExe))) + '.msg';");
-
-        var newMsgIdx = IndexOfOrThrow(text, @"NewMsg := NewDir + '\devdiag.msg';");
-        var guardedIdx = IndexOfOrThrow(text, "if FileExists(UninsMsg) then");
-        var msgRenameFailIdx = IndexOfOrThrow(text, "if not RenameFile(UninsMsg, NewMsg) then");
-        var rollbackDatIdx = IndexOfOrThrow(text, "RenameFile(NewDat, UninsDat);", msgRenameFailIdx);
-        var rollbackExeIdx = IndexOfOrThrow(text, "RenameFile(NewExe, UninsExe);", msgRenameFailIdx);
-        var stagingDeleteIdx = IndexOfOrThrow(
-            text,
-            @"DelTree(ExpandConstant('{commonappdata}\GuardPulse\Laptop\sys'), True, True, True);",
-            guardedIdx);
-
-        Assert.True(guardedIdx > newMsgIdx, "NewMsg target must be defined before the guarded rename");
-        Assert.True(rollbackDatIdx < rollbackExeIdx, "msg-failure rollback must restore the .dat before the .exe");
-        Assert.True(
-            msgRenameFailIdx < stagingDeleteIdx,
-            ".msg must be renamed out of the staging dir before DelTree destroys it");
+        Assert.DoesNotContain("procedure HideUninstaller", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("StripUninstallerMetadata", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("RegWriteDWordValue(HKLM, UninstallKey, 'SystemComponent'", text, StringComparison.Ordinal);
+        IndexOfOrThrow(text, "CleanupLegacyHiddenUninstaller");
+        IndexOfOrThrow(text, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;AU)");
     }
 
     [Fact]

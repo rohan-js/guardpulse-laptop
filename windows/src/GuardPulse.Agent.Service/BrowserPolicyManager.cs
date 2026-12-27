@@ -3,9 +3,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using System.Text.Json.Nodes;
 using Microsoft.Win32;
 
 /// <summary>
@@ -317,6 +319,140 @@ public static class BrowserPolicyManager
             NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
         }
         catch { }
+    }
+
+    public const string NativeMessagingHostName = "com.guardpulse.laptop.host";
+
+    /// <summary>
+    /// Applies browser extension force-install, native messaging allowlist, and anti-bypass
+    /// hardening policies (incognito/InPrivate/guest/DevTools/Brave VPN) across Chromium
+    /// browsers and writes Firefox <c>policies.json</c> when a Firefox extension ID is supplied.
+    /// Safe to call with null/empty extension IDs (leaves URLBlocklist untouched).
+    /// </summary>
+    public static void ApplyExtensionPolicies(
+        string? chromiumExtensionId,
+        string? edgeExtensionId,
+        string? firefoxExtensionId,
+        string? firefoxInstallUrl = null,
+        string? chromiumUpdateUrl = null,
+        string? edgeUpdateUrl = null)
+    {
+        var defaultChromiumUpdateUrl = string.IsNullOrWhiteSpace(chromiumUpdateUrl)
+            ? "https://clients2.google.com/service/update2/crx"
+            : chromiumUpdateUrl.Trim();
+        var defaultEdgeUpdateUrl = string.IsNullOrWhiteSpace(edgeUpdateUrl)
+            ? "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+            : edgeUpdateUrl.Trim();
+
+        foreach (var basePath in ChromiumPolicyPaths)
+        {
+            try
+            {
+                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
+                if (baseKey == null) continue;
+
+                var isEdge = basePath.Contains("Microsoft\\Edge", StringComparison.OrdinalIgnoreCase);
+                var isBrave = basePath.Contains("BraveSoftware", StringComparison.OrdinalIgnoreCase);
+                var extId = isEdge ? (edgeExtensionId ?? chromiumExtensionId) : chromiumExtensionId;
+                var updateUrl = isEdge ? defaultEdgeUpdateUrl : defaultChromiumUpdateUrl;
+
+                // Anti-bypass browser hardening
+                baseKey.SetValue("IncognitoModeAvailability", 1, RegistryValueKind.DWord);
+                if (isEdge)
+                {
+                    baseKey.SetValue("InPrivateModeAvailability", 1, RegistryValueKind.DWord);
+                }
+
+                baseKey.SetValue("BrowserGuestModeEnabled", 0, RegistryValueKind.DWord);
+                baseKey.SetValue("DeveloperToolsAvailability", 2, RegistryValueKind.DWord);
+                if (isBrave)
+                {
+                    baseKey.SetValue("BraveVPNDisabled", 1, RegistryValueKind.DWord);
+                }
+
+                // Native Messaging host allowlist
+                using (var nmKey = baseKey.CreateSubKey("NativeMessagingAllowlist"))
+                {
+                    nmKey?.SetValue("1", NativeMessagingHostName, RegistryValueKind.String);
+                }
+
+                // ExtensionInstallForcelist
+                if (!string.IsNullOrWhiteSpace(extId))
+                {
+                    using var forceKey = baseKey.CreateSubKey("ExtensionInstallForcelist");
+                    forceKey?.SetValue("1", $"{extId.Trim()};{updateUrl}", RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        // Firefox enterprise policies.json helper
+        ApplyFirefoxPoliciesJson(firefoxExtensionId, firefoxInstallUrl);
+
+        try
+        {
+            NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
+        }
+        catch { }
+    }
+
+    private static void ApplyFirefoxPoliciesJson(string? firefoxExtensionId, string? firefoxInstallUrl)
+    {
+        try
+        {
+            string[] candidateDirs =
+            [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Mozilla Firefox", "distribution"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Mozilla Firefox", "distribution"),
+            ];
+
+            var policies = new JsonObject
+            {
+                ["DisablePrivateBrowsing"] = true,
+                ["DisableDeveloperTools"] = true,
+                ["DNSOverHTTPS"] = new JsonObject
+                {
+                    ["Enabled"] = false,
+                    ["Locked"] = true,
+                },
+            };
+
+            if (!string.IsNullOrWhiteSpace(firefoxExtensionId))
+            {
+                var settings = new JsonObject
+                {
+                    ["installation_mode"] = "force_installed",
+                };
+                if (!string.IsNullOrWhiteSpace(firefoxInstallUrl))
+                {
+                    settings["install_url"] = firefoxInstallUrl.Trim();
+                }
+
+                policies["ExtensionSettings"] = new JsonObject
+                {
+                    [firefoxExtensionId.Trim()] = settings,
+                };
+            }
+
+            var root = new JsonObject { ["policies"] = policies };
+            var json = root.ToJsonString(ServiceJsonContext.RelaxedOptions);
+
+            foreach (var dir in candidateDirs)
+            {
+                var parent = Path.GetDirectoryName(dir);
+                if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+                {
+                    continue;
+                }
+
+                Directory.CreateDirectory(dir);
+                GuardPulse.Agent.Core.AtomicFile.WriteAllText(Path.Combine(dir, "policies.json"), json);
+            }
+        }
+        catch
+        {
+            // best-effort Firefox policy deployment
+        }
     }
 
     private static void RunNetsh(string arguments)

@@ -1,0 +1,17 @@
+{
+  "name": "GuardPulse Console",
+  "short_name": "GuardPulse",
+  "description": "Real-time parental control console for GuardPulse Laptop.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f6fa",
+  "theme_color": "#0058be",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

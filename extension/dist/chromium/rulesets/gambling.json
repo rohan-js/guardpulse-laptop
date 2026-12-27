@@ -1,0 +1,146 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=bet365.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "bet365.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=pokerstars.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "pokerstars.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=betfair.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "betfair.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=williamhill.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "williamhill.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=bwin.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "bwin.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=888casino.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "888casino.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 7,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=draftkings.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "draftkings.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 8,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gambling&rule=fanfuel.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "fanfuel.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  }
+]

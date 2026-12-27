@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsAotCompatible>true</IsAotCompatible>
+    <RootNamespace>GuardPulse.Watchdog</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>GuardPulse.Watchdog</AssemblyName>
+    <Product>GuardPulse Watchdog Service</Product>
+    <Description>Mutual SYSTEM watchdog and 60s OTA rollback guard for GuardPulseDeviceService</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GuardPulse.Agent.Core\GuardPulse.Agent.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
+  </ItemGroup>
+
+</Project>

@@ -11,6 +11,7 @@ public partial class App : Application
 
     private Mutex? _mutex;
     private PipeClient? _pipe;
+    private EngagementSensor? _engagementSensor;
     private ForegroundHook? _hook;
     private BrowserWatcher? _browserWatcher;
     private TrayHost? _tray;
@@ -71,7 +72,11 @@ public partial class App : Application
         }
         foreach (var b in PolicyCache.BypassAppKeys) _fallbackLockedApps.Add(b);
 
-        _pipe = new PipeClient();
+        _engagementSensor = new EngagementSensor();
+        _pipe = new PipeClient
+        {
+            EngagementProvider = () => _engagementSensor.IsEngaged
+        };
         _pipe.MessageReceived += OnPipeMessage;
         _onPipeConnectedAdmin = ReportAdminState;
         _onPipeConnectedTabRules = () => _ = RequestTabRulesAsync();
@@ -317,6 +322,15 @@ public partial class App : Application
                 case "captureSnapshot":
                 {
                     var snapReq = message.TryGetProperty("req", out var sr) ? sr.GetString() ?? "" : "";
+                    var showNotice = message.TryGetProperty("showNotice", out var sn)
+                        && sn.ValueKind == System.Text.Json.JsonValueKind.True;
+                    if (showNotice)
+                    {
+                        ToastWindow.ShowToast(
+                            Localization.Get("toast.snapshotTitle", "GuardPulse Screen Check"),
+                            Localization.Get("toast.snapshotBody", "Parent requested a screen check"));
+                    }
+
                     _ = Task.Run(() =>
                     {
                         string? imageBase64 = null;
@@ -378,7 +392,7 @@ public partial class App : Application
     {
         try
         {
-            var reply = await _pipe.SendRequestAsync("tabRulesGet", new { }, TimeSpan.FromSeconds(4));
+            var reply = await _pipe.SendRequestAsync("tabRulesGet", TimeSpan.FromSeconds(4));
             if (reply is not System.Text.Json.JsonElement wrapped
                 || !wrapped.TryGetProperty("payload", out var payload)) return;
             var (rules, blockPagePort) = ParseTabRulesPayload(payload);
@@ -562,6 +576,7 @@ public partial class App : Application
         _browserWatcher?.Dispose();
         _hook?.Dispose();
         _pipe?.Dispose();
+        _engagementSensor?.Dispose();
         _tray?.Dispose();
         try
         {

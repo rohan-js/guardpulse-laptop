@@ -1,0 +1,128 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=steampowered.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "steampowered.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=store.steampowered.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "store.steampowered.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=epicgames.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "epicgames.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=roblox.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "roblox.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=minecraft.net"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "minecraft.net"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=blizzard.com"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "blizzard.com"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 7,
+    "priority": 1,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "extensionPath": "/src/blocked.html?reason=category&category=gaming&rule=battle.net"
+      }
+    },
+    "condition": {
+      "requestDomains": [
+        "battle.net"
+      ],
+      "resourceTypes": [
+        "main_frame"
+      ]
+    }
+  }
+]

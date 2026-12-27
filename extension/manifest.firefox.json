@@ -1,0 +1,79 @@
+{
+  "manifest_version": 3,
+  "name": "GuardPulse Browser Guard",
+  "version": "0.2.46",
+  "description": "Unified Manifest V3 browser enforcement and per-site budget guard for GuardPulse Laptop.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "guardpulse@guardpulse.app",
+      "strict_min_version": "121.0"
+    }
+  },
+  "permissions": [
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "nativeMessaging",
+    "tabs",
+    "storage",
+    "alarms",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "src/service-worker.js"
+    ],
+    "type": "module"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "adult",
+        "enabled": false,
+        "path": "rulesets/adult.json"
+      },
+      {
+        "id": "gambling",
+        "enabled": false,
+        "path": "rulesets/gambling.json"
+      },
+      {
+        "id": "gaming",
+        "enabled": false,
+        "path": "rulesets/gaming.json"
+      },
+      {
+        "id": "social",
+        "enabled": false,
+        "path": "rulesets/social.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": [
+        "src/youtube-guard.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/blocked.html",
+        "src/blocked.js",
+        "src/blocked.css"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/v2/sync-protocol.schema.json",
+  "title": "GuardPulse Sync Protocol V2",
+  "description": "Schema for devices/{deviceId}/sync covering desired, applied, runtime, and monotonic stateSeq.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "desired": { "$ref": "#/$defs/SyncDesiredRevision" },
+    "applied": { "$ref": "#/$defs/SyncAppliedRevision" },
+    "runtime": { "$ref": "#/$defs/SyncRuntimeState" },
+    "stateSeq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic sequence number incremented on each authoritative device state flush."
+    }
+  },
+  "$defs": {
+    "RevisionKind": {
+      "type": "string",
+      "enum": [
+        "appPolicy",
+        "modeCreate",
+        "modeUpdate",
+        "modeDelete",
+        "modePolicy",
+        "activeMode",
+        "safeMode",
+        "pin",
+        "migration",
+        "schedule",
+        "budget",
+        "contentFilter",
+        "allowlist",
+        "customBlockedDomains",
+        "exemptAdmins",
+        "disableTaskManager",
+        "autoModes",
+        "siteRules",
+        "strictFocus",
+        "guardFlags",
+        "bonus"
+      ]
+    },
+    "SyncDesiredRevision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revisionId", "kind", "requestedAt", "requestedBy"],
+      "properties": {
+        "revisionId": { "type": "string", "minLength": 1 },
+        "kind": { "$ref": "#/$defs/RevisionKind" },
+        "target": { "type": ["string", "null"] },
+        "requestedAt": { "type": "integer" },
+        "requestedBy": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SyncAppliedRevision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revisionId", "status", "appliedAt", "sessionId"],
+      "properties": {
+        "revisionId": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["applied", "failed"] },
+        "appliedAt": { "type": "integer" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "error": { "type": ["string", "null"] }
+      }
+    },
+    "SyncRuntimeState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connected": { "type": "boolean" },
+        "sessionId": { "type": ["string", "null"] },
+        "protocolVersion": { "type": "integer", "const": 2 },
+        "connectedAt": { "type": ["integer", "null"] },
+        "disconnectedAt": { "type": ["integer", "null"] },
+        "lastPolicyReceivedAt": { "type": ["integer", "null"] },
+        "lastPolicyAppliedAt": { "type": ["integer", "null"] },
+        "lastStateWriteAt": { "type": ["integer", "null"] },
+        "lastUsageWriteAt": { "type": ["integer", "null"] },
+        "lastBrowserWriteAt": { "type": ["integer", "null"] },
+        "lastHeartbeatWriteAt": { "type": ["integer", "null"] },
+        "lastInventoryWriteAt": { "type": ["integer", "null"] },
+        "lastHealthWriteAt": { "type": ["integer", "null"] },
+        "lastCommandWriteAt": { "type": ["integer", "null"] },
+        "lastUnlockWriteAt": { "type": ["integer", "null"] },
+        "lastTamperWriteAt": { "type": ["integer", "null"] },
+        "lastSuccessAt": { "type": ["integer", "null"] },
+        "pipelineLatencyMs": { "type": ["integer", "null"], "minimum": 0 },
+        "lastFailedChannel": { "type": ["string", "null"] },
+        "lastError": { "type": ["string", "null"] },
+        "lastErrorAt": { "type": ["integer", "null"] },
+        "inventoryRevision": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

@@ -6,6 +6,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using GuardPulse.Agent.Core;
 using GuardPulse.Protocol;
 using Microsoft.Extensions.Logging;
 
@@ -72,13 +73,161 @@ internal sealed class ProcessSuspender
     public const string LockdownTag = "__lockdown__";
 
     private readonly ILogger _logger;
+    private readonly AppIdentityResolver _identityResolver = new();
     private readonly object _gate = new();
     private readonly Dictionary<int, SuspendedProcess> _suspendedByPid = new();
+    private readonly Dictionary<string, IntPtr> _jobHandlesByApp = new(StringComparer.OrdinalIgnoreCase);
 
     public ProcessSuspender(ILogger logger)
     {
         _logger = logger;
     }
+
+    /// <summary>
+    /// Creates (or reuses) a Windows Job Object for <paramref name="appKey"/> and assigns
+    /// <paramref name="pid"/> to it so child processes can be terminated cleanly together.
+    /// Gracefully returns false if the process is already in an incompatible job.
+    /// </summary>
+    public bool TryAssignToJobObject(string appKey, int pid)
+    {
+        if (string.IsNullOrWhiteSpace(appKey) || pid <= 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            if (!_jobHandlesByApp.TryGetValue(appKey, out var jobHandle) || jobHandle == IntPtr.Zero)
+            {
+                jobHandle = CreateJobObjectW(IntPtr.Zero, null);
+                if (jobHandle == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                _jobHandlesByApp[appKey] = jobHandle;
+            }
+
+            var processHandle = NativeMethods.OpenProcess(
+                PROCESS_SET_QUOTA | NativeMethods.PROCESS_TERMINATE,
+                false,
+                pid);
+            if (processHandle == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!AssignProcessToJobObject(jobHandle, processHandle))
+                {
+                    _logger.LogDebug("AssignProcessToJobObject failed for pid {Pid} (win32 error {Error}); continuing without job containment",
+                        pid, Marshal.GetLastWin32Error());
+                    return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(processHandle);
+            }
+        }
+    }
+
+    /// <summary>Terminates all processes contained in the Job Object for <paramref name="appKey"/>.</summary>
+    public bool TerminateJobForApp(string appKey, uint exitCode = 1)
+    {
+        IntPtr jobHandle;
+        lock (_gate)
+        {
+            if (!_jobHandlesByApp.Remove(appKey, out jobHandle) || jobHandle == IntPtr.Zero)
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            return TerminateJobObject(jobHandle, exitCode);
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(jobHandle);
+        }
+    }
+
+    /// <summary>
+    /// Verifies that every tracked suspended PID is still suspended. If a thread is no longer
+    /// in WaitReason.Suspended, logs a warning and returns the externally resumed PIDs.
+    /// </summary>
+    public IReadOnlyList<int> VerifySuspendedNotResumed()
+    {
+        var resumed = new List<int>();
+        List<SuspendedProcess> snapshot;
+        lock (_gate)
+        {
+            snapshot = [.. _suspendedByPid.Values];
+        }
+
+        foreach (var entry in snapshot)
+        {
+            try
+            {
+                if (entry.Process.HasExited)
+                {
+                    continue;
+                }
+
+                entry.Process.Refresh();
+                var hasRunningThread = false;
+                foreach (ProcessThread thread in entry.Process.Threads)
+                {
+                    try
+                    {
+                        if (thread.ThreadState != System.Diagnostics.ThreadState.Wait
+                            || thread.WaitReason != ThreadWaitReason.Suspended)
+                        {
+                            hasRunningThread = true;
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        thread.Dispose();
+                    }
+                }
+
+                if (hasRunningThread)
+                {
+                    resumed.Add(entry.Process.Id);
+                    _logger.LogWarning(
+                        "Externally resumed process detected: pid {Pid} ({AppKey}) has active non-suspended thread(s); re-suspending",
+                        entry.Process.Id, entry.AppKey);
+                    _ = NativeMethods.NtSuspendProcess(entry.Handle.DangerousGetHandle());
+                }
+            }
+            catch
+            {
+                // exited or access denied
+            }
+        }
+
+        return resumed;
+    }
+
+    private const int PROCESS_SET_QUOTA = 0x0100;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
 
     public int SuspendedCount
     {
@@ -506,7 +655,7 @@ internal sealed class ProcessSuspender
         return (ok, failed);
     }
 
-    private static bool MatchesApp(Process process, string appKey)
+    private bool MatchesApp(Process process, string appKey)
     {
         try
         {
@@ -546,6 +695,31 @@ internal sealed class ProcessSuspender
                 if (string.Equals(modulePath, appKey, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
+                }
+
+                // Multi-signal identity match (PE OriginalFilename / Authenticode publisher / SHA-256 digest)
+                // catches renamed copies of a blocked executable path.
+                if (File.Exists(appKey) && !BypassExeNames.ContainsKey(appKey))
+                {
+                    var targetId = _identityResolver.Resolve(appKey);
+                    var candidateId = _identityResolver.Resolve(modulePath);
+                    if (targetId is not null && candidateId is not null)
+                    {
+                        if (!string.IsNullOrEmpty(targetId.Digest)
+                            && string.Equals(targetId.Digest, candidateId.Digest, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+
+                        if (!string.IsNullOrEmpty(targetId.OriginalFilename)
+                            && !string.IsNullOrEmpty(candidateId.OriginalFilename)
+                            && string.Equals(targetId.OriginalFilename, candidateId.OriginalFilename, StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrEmpty(targetId.PublisherThumbprint)
+                            && string.Equals(targetId.PublisherThumbprint, candidateId.PublisherThumbprint, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
             else

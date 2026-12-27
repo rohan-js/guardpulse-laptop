@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/v2/browser-native-msg.schema.json",
+  "title": "GuardPulse MV3 Browser Native Messaging Protocol",
+  "description": "4-byte little-endian length-prefixed JSON messages exchanged over stdio between the MV3 browser extension and GuardPulse.NativeHost.exe.",
+  "oneOf": [
+    { "$ref": "#/$defs/HelloMessage" },
+    { "$ref": "#/$defs/SyncRulesMessage" },
+    { "$ref": "#/$defs/TabEventMessage" },
+    { "$ref": "#/$defs/SiteBlockedMessage" },
+    { "$ref": "#/$defs/UsageTickMessage" },
+    { "$ref": "#/$defs/HeartbeatMessage" },
+    { "$ref": "#/$defs/RequestStatusMessage" }
+  ],
+  "$defs": {
+    "HelloMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "protocolVersion", "browser", "extensionId", "extensionVersion"],
+      "properties": {
+        "type": { "const": "hello" },
+        "protocolVersion": { "type": "integer", "const": 2 },
+        "browser": { "type": "string", "enum": ["chrome", "edge", "brave", "opera", "vivaldi", "firefox"] },
+        "extensionId": { "type": "string", "minLength": 1 },
+        "extensionVersion": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SyncRulesMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "revisionId", "exactDomains", "domains", "paths", "safeSearch"],
+      "properties": {
+        "type": { "const": "syncRules" },
+        "revisionId": { "type": "string", "minLength": 1 },
+        "exactDomains": { "type": "array", "items": { "type": "string" } },
+        "domains": { "type": "array", "items": { "type": "string" } },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "safeSearch": { "type": "boolean" },
+        "blockPageUrl": { "type": ["string", "null"] }
+      }
+    },
+    "TabEventMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "event", "tabId", "url", "timestampMs"],
+      "properties": {
+        "type": { "const": "tabEvent" },
+        "event": { "type": "string", "enum": ["created", "updated", "activated", "removed"] },
+        "tabId": { "type": "integer", "minimum": 0 },
+        "windowId": { "type": "integer", "minimum": 0 },
+        "url": { "type": "string", "maxLength": 2048 },
+        "title": { "type": ["string", "null"], "maxLength": 300 },
+        "timestampMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SiteBlockedMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "url", "domain", "ruleKind", "action", "timestampMs"],
+      "properties": {
+        "type": { "const": "siteBlocked" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "domain": { "type": "string", "maxLength": 253 },
+        "ruleKind": { "type": "string", "enum": ["exactDomain", "domainSuffix", "path", "dailyLimit", "schedule"] },
+        "action": { "type": "string", "enum": ["redirected", "closed", "dnrBlocked"] },
+        "timestampMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UsageTickMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "domainMs", "timestampMs"],
+      "properties": {
+        "type": { "const": "usageTick" },
+        "domainMs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400000
+          }
+        },
+        "timestampMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HeartbeatMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "revisionId", "tabCount", "timestampMs"],
+      "properties": {
+        "type": { "const": "heartbeat" },
+        "revisionId": { "type": "string" },
+        "tabCount": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "active": { "type": "boolean" },
+        "timestampMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "RequestStatusMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "reqId"],
+      "properties": {
+        "type": { "const": "requestStatus" },
+        "reqId": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/v2/e2ee-envelope.schema.json",
+  "title": "GuardPulse E2EE Envelope",
+  "description": "Versioned X25519 + HKDF-SHA256 + AES-256-GCM authenticated envelope for sensitive snapshots and diagnostics.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "suite",
+    "keyId",
+    "ephemeralPublicKey",
+    "salt",
+    "nonce",
+    "ciphertext",
+    "tag",
+    "contentType",
+    "createdAt"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "suite": {
+      "type": "string",
+      "const": "X25519-HKDF-SHA256-AES-256-GCM"
+    },
+    "keyId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "ephemeralPublicKey": {
+      "type": "string",
+      "description": "Raw 32-byte X25519 ephemeral public key encoded as unpadded base64url.",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "salt": {
+      "type": "string",
+      "description": "32-byte HKDF-SHA256 salt encoded as unpadded base64url.",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "info": {
+      "type": "string",
+      "description": "Optional domain-separation context string for HKDF-SHA256.",
+      "default": "guardpulse-e2ee-v1"
+    },
+    "nonce": {
+      "type": "string",
+      "description": "12-byte AES-256-GCM IV encoded as unpadded base64url.",
+      "pattern": "^[A-Za-z0-9_-]{16}$"
+    },
+    "aad": {
+      "type": ["string", "null"],
+      "description": "Optional additional authenticated data encoded as UTF-8 string."
+    },
+    "ciphertext": {
+      "type": "string",
+      "description": "AES-256-GCM ciphertext encoded as unpadded base64url.",
+      "pattern": "^[A-Za-z0-9_-]*$"
+    },
+    "tag": {
+      "type": "string",
+      "description": "16-byte AES-256-GCM authentication tag encoded as unpadded base64url.",
+      "pattern": "^[A-Za-z0-9_-]{22}$"
+    },
+    "contentType": {
+      "type": "string",
+      "enum": ["application/json", "image/jpeg", "image/webp", "text/plain"]
+    },
+    "createdAt": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -6,6 +6,7 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val firebaseProperties = Properties().apply {
@@ -20,12 +21,12 @@ fun firebaseValue(name: String, placeholder: String) = firebaseProperties.getPro
 
 android {
     namespace = "com.guardpulse.parentcontrol.parent"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.guardpulse.laptop.parent"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         versionCode = providers.gradleProperty("guardpulse.versionCode").orElse("2").get().toInt()
         versionName = providers.gradleProperty("guardpulse.versionName").orElse("0.2.0").get()
     }
@@ -33,7 +34,7 @@ android {
     signingConfigs {
         create("privateRelease") {
             if (signingProperties.isNotEmpty()) {
-                storeFile = file(signingProperties.getProperty("storeFile"))
+                storeFile = rootProject.file(signingProperties.getProperty("storeFile"))
                 storePassword = signingProperties.getProperty("storePassword")
                 keyAlias = signingProperties.getProperty("keyAlias")
                 keyPassword = signingProperties.getProperty("keyPassword")
@@ -50,6 +51,11 @@ android {
                 "String",
                 "FIREBASE_DATABASE_URL",
                 quoted(firebaseValue("firebase.databaseUrl", "https://your-firebase-project-id-default-rtdb.firebaseio.com"))
+            )
+            buildConfigField(
+                "String",
+                "FIREBASE_GCM_SENDER_ID",
+                quoted(firebaseValue("firebase.gcmSenderId", ""))
             )
         }
         getByName("release") {
@@ -77,6 +83,11 @@ android {
                 "FIREBASE_DATABASE_URL",
                 quoted(firebaseValue("firebase.databaseUrl", "https://example.invalid"))
             )
+            buildConfigField(
+                "String",
+                "FIREBASE_GCM_SENDER_ID",
+                quoted(firebaseValue("firebase.gcmSenderId", ""))
+            )
         }
     }
 
@@ -92,10 +103,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
     }
 }
 
@@ -131,13 +138,14 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
 
 dependencies {
     implementation(project(":shared"))
-    implementation(platform("com.google.firebase:firebase-bom:33.4.0"))
-    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.3")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.3")
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation(platform("com.google.firebase:firebase-bom:33.12.0"))
+    implementation(platform("androidx.compose:compose-bom:2025.04.00"))
+    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.fragment:fragment-ktx:1.8.6")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui")
@@ -145,6 +153,7 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-database")
+    implementation("com.google.firebase:firebase-messaging")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
 }

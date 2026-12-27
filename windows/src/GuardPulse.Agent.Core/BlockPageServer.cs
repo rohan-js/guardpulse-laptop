@@ -220,7 +220,7 @@ public sealed class BlockPageServer : IDisposable
         var encodedSite = WebUtility.HtmlEncode(displaySite);
         var encodedRule = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(rule) ? displaySite : rule);
         var encodedUrl = WebUtility.HtmlEncode(safeUrl);
-        var jsTargetUrl = JsonSerializer.Serialize(safeUrl);
+        var jsTargetUrl = JsonSerializer.Serialize(safeUrl, CoreJsonContext.Default.String);
 
         return $$"""
 <!DOCTYPE html>

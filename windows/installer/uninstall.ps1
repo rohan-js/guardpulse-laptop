@@ -10,7 +10,24 @@ param(
 $ErrorActionPreference = "Continue"
 
 $ServiceName = "GuardPulseDeviceService"
+$WatchdogServiceName = "GuardPulseWatchdogService"
 $RunKeyName = "DeviceServiceAgent"
+
+# Remove healer/sentinel scheduled tasks first so they cannot re-arm mid-uninstall.
+foreach ($taskName in @("GuardPulseHealer", "GuardPulseSentinel")) {
+    & schtasks.exe /delete /tn $taskName /f 2>$null | Out-Null
+}
+Remove-Item -Path (Join-Path $env:SystemRoot "System32\GuardPulse") -Recurse -Force -ErrorAction SilentlyContinue
+
+# Remove watchdog service if present.
+$WatchdogSvc = Get-Service -Name $WatchdogServiceName -ErrorAction SilentlyContinue
+if ($WatchdogSvc) {
+    Stop-Service -Name $WatchdogServiceName -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "GuardPulse.Watchdog" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    & sc.exe delete $WatchdogServiceName | Out-Null
+    Write-Host "Service $WatchdogServiceName deleted."
+}
+Get-Process -Name "GuardPulse.Healer" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 function Wait-ServiceGone {
     param([string]$Name, [int]$TimeoutSec = 15)

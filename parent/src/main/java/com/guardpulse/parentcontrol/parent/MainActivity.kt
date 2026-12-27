@@ -1,13 +1,19 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
-import android.graphics.Color as AndroidColor
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -24,9 +30,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.guardpulse.parentcontrol.parent.ensureChannel
-import com.guardpulse.parentcontrol.parent.maybeRequestPermission
 import com.guardpulse.parentcontrol.parent.notifyOffline
 import com.guardpulse.parentcontrol.parent.notifyTamper
 import com.guardpulse.parentcontrol.parent.notifyUnlockRequest
@@ -47,19 +53,31 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Warm the RTDB socket so the first control write pays no reconnect.
-        FirebaseDatabase.getInstance().goOnline()
+        if (syncViewModel.state.value.configured) {
+            runCatching { FirebaseDatabase.getInstance().goOnline() }
+        }
     }
 
     private val syncViewModel: ParentSyncViewModel by viewModels()
     private lateinit var qrScanLauncher: ActivityResultLauncher<ScanOptions>
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = AndroidColor.parseColor("#F5F7FB")
+        enableEdgeToEdge()
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         ensureChannel(this)
-        maybeRequestPermission(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
             val payload = result.contents
             if (!payload.isNullOrBlank()) {
@@ -271,6 +289,7 @@ private fun ParentDashboard(
     onToggleMonitorService: (Boolean) -> Unit
 ) {
     var tab by remember { mutableIntStateOf(0) }
+    BackHandler(enabled = tab != 0) { tab = 0 }
     var confirmAction by remember { mutableStateOf<ConfirmAction?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val selectedDevice = devices.firstOrNull { it.deviceId == selectedDeviceId }
@@ -337,7 +356,7 @@ private fun ParentDashboard(
         },
         bottomBar = { BottomNav(tab) { tab = it } }
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding).imePadding()) {
             when (tab) {
                 0 -> DevicesTab(
                     devices,

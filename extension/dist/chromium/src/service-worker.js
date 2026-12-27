@@ -1,0 +1,367 @@
+import { ext, getExtensionUrl } from "./compat.js";
+import {
+  buildDynamicDnrRules,
+  canonicalWwwHost,
+  getLocalDateKey,
+  matchUrl,
+  unwrapUrl,
+} from "./matcher.js";
+import { createEmptyPolicy, NativeClient } from "./native-client.js";
+
+const ALL_STATIC_RULESETS = ["adult", "gambling", "gaming", "social"];
+const DYNAMIC_RULE_ID_MIN = 10000;
+const DWELL_TICK_MS = 5_000;
+const DWELL_ALARM_NAME = "guardpulse-dwell-tick";
+
+let policy = createEmptyPolicy();
+let usageState = { dateKey: getLocalDateKey(), byHost: {} };
+let activeSession = null; // { tabId, host, url, startedAt }
+let lastSyncAt = 0;
+
+function normalizePolicy(raw) {
+  const base = createEmptyPolicy();
+  if (!raw || typeof raw !== "object") return base;
+  return {
+    exactDomains: Array.isArray(raw.exactDomains) ? raw.exactDomains.filter(Boolean) : [],
+    domains: Array.isArray(raw.domains) ? raw.domains.filter(Boolean) : [],
+    paths: Array.isArray(raw.paths) ? raw.paths.filter(Boolean) : [],
+    siteRules: raw.siteRules && typeof raw.siteRules === "object" ? raw.siteRules : {},
+    contentFilter: Array.isArray(raw.contentFilter)
+      ? raw.contentFilter.map((c) => String(c).toLowerCase()).filter((c) => ALL_STATIC_RULESETS.includes(c))
+      : [],
+    blockYoutubeShorts: Boolean(raw.blockYoutubeShorts),
+    blockedYoutubeChannels: Array.isArray(raw.blockedYoutubeChannels)
+      ? raw.blockedYoutubeChannels.filter(Boolean)
+      : [],
+    revisionId: raw.revisionId ?? null,
+    updatedAt: Number(raw.updatedAt ?? Date.now()),
+  };
+}
+
+function ensureCurrentDateUsage() {
+  const today = getLocalDateKey();
+  if (usageState.dateKey !== today) {
+    usageState = { dateKey: today, byHost: {} };
+  }
+}
+
+function buildBlockedUrl(originalUrl, result) {
+  const params = new URLSearchParams();
+  if (originalUrl) params.set("url", originalUrl);
+  if (result.reason) params.set("reason", result.reason);
+  if (result.rule) params.set("rule", result.rule);
+  if (result.category) params.set("category", result.category);
+  if (result.budget) {
+    params.set("usedMs", String(Math.round(result.budget.usedMs ?? 0)));
+    params.set("limitMs", String(Math.round(result.budget.limitMs ?? 0)));
+    params.set("dailyLimitMinutes", String(result.budget.dailyLimitMinutes ?? 0));
+  }
+  return getExtensionUrl(`src/blocked.html?${params.toString()}`);
+}
+
+const nativeClient = new NativeClient({
+  onMessage: (message) => {
+    handleNativeMessage(message).catch((err) => {
+      console.error("[guardpulse] native message error:", err);
+    });
+  },
+  onStateChange: (state) => {
+    if (!state.connected) {
+      // Fail-closed: retain cached policy and DNR rules while disconnected.
+      console.warn("[guardpulse] native host disconnected; retaining cached policy:", state.lastError);
+    }
+  },
+});
+
+async function applyDnrPolicy(nextPolicy) {
+  if (!ext?.declarativeNetRequest) return;
+
+  const existing = await ext.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = existing
+    .filter((r) => r.id >= DYNAMIC_RULE_ID_MIN)
+    .map((r) => r.id);
+  const addRules = buildDynamicDnrRules(nextPolicy, "/src/blocked.html", DYNAMIC_RULE_ID_MIN);
+
+  await ext.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds,
+    addRules,
+  });
+
+  if (ext.declarativeNetRequest.updateEnabledRulesets) {
+    const enableRulesetIds = ALL_STATIC_RULESETS.filter((id) => nextPolicy.contentFilter.includes(id));
+    const disableRulesetIds = ALL_STATIC_RULESETS.filter((id) => !nextPolicy.contentFilter.includes(id));
+    await ext.declarativeNetRequest.updateEnabledRulesets({
+      enableRulesetIds,
+      disableRulesetIds,
+    });
+  }
+
+  lastSyncAt = Date.now();
+}
+
+async function handleNativeMessage(message) {
+  if (!message || typeof message !== "object") return;
+  switch (message.type) {
+    case "policy": {
+      policy = normalizePolicy(message.policy ?? message);
+      await nativeClient.saveCachedPolicy(policy);
+      await applyDnrPolicy(policy);
+      await recheckActiveTab();
+      nativeClient.send({
+        type: "ack",
+        revisionId: policy.revisionId,
+        appliedAt: Date.now(),
+      });
+      break;
+    }
+    case "ping": {
+      nativeClient.send({
+        type: "pong",
+        ts: Date.now(),
+        revisionId: policy.revisionId,
+      });
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function recordActiveDwell(now = Date.now()) {
+  ensureCurrentDateUsage();
+  if (!activeSession || !activeSession.host) return;
+  const elapsedMs = Math.max(0, Math.min(60_000, now - activeSession.startedAt));
+  if (elapsedMs < 250) return;
+
+  activeSession.startedAt = now;
+  const prev = Number(usageState.byHost[activeSession.host] ?? 0);
+  usageState.byHost[activeSession.host] = prev + elapsedMs;
+
+  nativeClient.enqueueTelemetry({
+    host: activeSession.host,
+    url: activeSession.url,
+    dwellMs: elapsedMs,
+    dateKey: usageState.dateKey,
+    ts: now,
+  });
+}
+
+async function flushDwellAndEnforce() {
+  recordActiveDwell();
+  await nativeClient.saveCachedUsage(usageState);
+  nativeClient.flushTelemetry();
+
+  if (activeSession?.tabId && activeSession?.url) {
+    const result = matchUrl(activeSession.url, policy, usageState.byHost);
+    if (result.blocked) {
+      await redirectTabToBlocked(activeSession.tabId, activeSession.url, result);
+      activeSession = null;
+    }
+  }
+}
+
+async function redirectTabToBlocked(tabId, originalUrl, result) {
+  try {
+    const blockedUrl = buildBlockedUrl(originalUrl, result);
+    await ext.tabs.update(tabId, { url: blockedUrl });
+  } catch {
+    // Tab may have closed before redirect completed.
+  }
+}
+
+function isExtensionUrl(url) {
+  if (!url) return false;
+  const prefix = getExtensionUrl("");
+  return url.startsWith(prefix);
+}
+
+async function evaluateAndTrackTab(tabId, url, extraInfo = {}) {
+  if (!url || isExtensionUrl(url)) {
+    if (activeSession?.tabId === tabId) activeSession = null;
+    return { blocked: false, redirectUrl: null };
+  }
+
+  const parsed = unwrapUrl(url);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    if (activeSession?.tabId === tabId) activeSession = null;
+    return { blocked: false, redirectUrl: null };
+  }
+
+  ensureCurrentDateUsage();
+  const result = matchUrl(url, policy, usageState.byHost, extraInfo);
+  if (result.blocked) {
+    const redirectUrl = buildBlockedUrl(url, result);
+    if (activeSession?.tabId === tabId) activeSession = null;
+    return { blocked: true, result, redirectUrl };
+  }
+
+  const host = canonicalWwwHost(parsed.hostname);
+  if (activeSession && activeSession.tabId === tabId && activeSession.host === host) {
+    activeSession.url = url;
+  } else {
+    recordActiveDwell();
+    activeSession = { tabId, host, url, startedAt: Date.now() };
+  }
+  return { blocked: false, result, redirectUrl: null };
+}
+
+async function recheckActiveTab() {
+  try {
+    const [tab] = await ext.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab?.id || !tab?.url) return;
+    const check = await evaluateAndTrackTab(tab.id, tab.url);
+    if (check.blocked) {
+      await redirectTabToBlocked(tab.id, tab.url, check.result);
+    }
+  } catch {
+    // Ignore when no active window is present.
+  }
+}
+
+async function init() {
+  const cachedPolicy = await nativeClient.loadCachedPolicy();
+  policy = normalizePolicy(cachedPolicy);
+
+  const cachedUsage = await nativeClient.loadCachedUsage();
+  if (cachedUsage?.dateKey === getLocalDateKey() && cachedUsage?.byHost) {
+    usageState = cachedUsage;
+  }
+
+  try {
+    await applyDnrPolicy(policy);
+  } catch (err) {
+    console.error("[guardpulse] initial DNR apply failed:", err);
+  }
+
+  nativeClient.connect();
+  await recheckActiveTab();
+
+  if (ext.alarms) {
+    ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
+  }
+  setInterval(() => {
+    flushDwellAndEnforce().catch(() => {});
+  }, DWELL_TICK_MS);
+}
+
+ext.runtime.onInstalled.addListener(() => {
+  init().catch((err) => console.error("[guardpulse] init onInstalled failed:", err));
+});
+
+ext.runtime.onStartup.addListener(() => {
+  init().catch((err) => console.error("[guardpulse] init onStartup failed:", err));
+});
+
+if (ext.alarms) {
+  ext.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === DWELL_ALARM_NAME) {
+      flushDwellAndEnforce().catch(() => {});
+      nativeClient.connect();
+    }
+  });
+}
+
+if (ext.tabs) {
+  ext.tabs.onActivated.addListener(async ({ tabId }) => {
+    try {
+      const tab = await ext.tabs.get(tabId);
+      const check = await evaluateAndTrackTab(tabId, tab.url);
+      if (check.blocked) {
+        await redirectTabToBlocked(tabId, tab.url, check.result);
+      }
+    } catch {
+      // Ignore closed tabs.
+    }
+  });
+
+  ext.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+    if (changeInfo.url || changeInfo.status === "complete") {
+      const targetUrl = changeInfo.url ?? tab?.url;
+      if (!targetUrl || !tab?.active) return;
+      const check = await evaluateAndTrackTab(tabId, targetUrl);
+      if (check.blocked) {
+        await redirectTabToBlocked(tabId, targetUrl, check.result);
+      }
+    }
+  });
+
+  ext.tabs.onRemoved.addListener((tabId) => {
+    if (activeSession?.tabId === tabId) {
+      recordActiveDwell();
+      activeSession = null;
+    }
+  });
+}
+
+if (ext.webNavigation) {
+  const onNav = async (details) => {
+    if (details.frameId !== 0 || !details.url) return;
+    if (isExtensionUrl(details.url)) return;
+    const check = await evaluateAndTrackTab(details.tabId, details.url);
+    if (check.blocked) {
+      await redirectTabToBlocked(details.tabId, details.url, check.result);
+    }
+  };
+  ext.webNavigation.onBeforeNavigate.addListener(onNav);
+  ext.webNavigation.onHistoryStateUpdated.addListener(onNav);
+  ext.webNavigation.onReferenceFragmentUpdated.addListener(onNav);
+}
+
+ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== "object") return false;
+
+  if (message.type === "ping" || message.type === "health") {
+    sendResponse({
+      ok: true,
+      version: ext.runtime.getManifest?.().version ?? "0.0.0",
+      revisionId: policy.revisionId,
+      lastSyncAt,
+      native: nativeClient.getStatus(),
+      ruleCounts: {
+        exactDomains: policy.exactDomains.length,
+        domains: policy.domains.length,
+        paths: policy.paths.length,
+        siteRules: Object.keys(policy.siteRules).length,
+        contentFilter: policy.contentFilter.length,
+      },
+    });
+    return false;
+  }
+
+  if (message.type === "youtubeCheck") {
+    const tabId = sender?.tab?.id;
+    evaluateAndTrackTab(tabId, message.url, {
+      isYouTube: true,
+      isShorts: Boolean(message.isShorts),
+      channelHandle: message.channelHandle,
+      channelId: message.channelId,
+    })
+      .then((check) => {
+        sendResponse({
+          blocked: check.blocked,
+          redirectUrl: check.redirectUrl,
+          reason: check.result?.reason ?? null,
+          rule: check.result?.rule ?? null,
+        });
+      })
+      .catch(() => sendResponse({ blocked: false }));
+    return true;
+  }
+
+  if (message.type === "checkUnblocked") {
+    ensureCurrentDateUsage();
+    const url = message.url ?? "";
+    const result = matchUrl(url, policy, usageState.byHost);
+    sendResponse({
+      unblocked: !result.blocked,
+      reason: result.reason,
+      rule: result.rule,
+      budget: result.budget,
+    });
+    return false;
+  }
+
+  return false;
+});
+
+init().catch((err) => console.error("[guardpulse] bootstrap failed:", err));

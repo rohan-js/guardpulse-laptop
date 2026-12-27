@@ -13,32 +13,113 @@ jobs:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      version_code: ${{ steps.ver.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract version
+      - name: Extract version and version code
         id: ver
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
+          $core = ($v -split '-')[0]
+          $parts = $core -split '\.'
+          if ($parts.Length -ge 3) {
+            $code = ([int]$parts[0] * 10000) + ([int]$parts[1] * 100) + [int]$parts[2]
+          } elseif ($parts.Length -eq 2) {
+            $code = ([int]$parts[0] * 10000) + ([int]$parts[1] * 100)
+          } else {
+            throw "Tag version '$v' must be semver-like (e.g. v0.2.50)."
+          }
           "version=$v" >> $env:GITHUB_OUTPUT
+          "version_code=$code" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version=$v versionCode=$code"
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: |
+            10.0.x
+            8.0.x
 
       - name: Publish Service
-        run: dotnet publish windows/src/GuardPulse.Agent.Service/GuardPulse.Agent.Service.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/service
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          dotnet publish windows/src/GuardPulse.Agent.Service/GuardPulse.Agent.Service.csproj `
+            -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true `
+            -p:Version=$v `
+            -o windows/publish/service
 
       - name: Publish Session
         shell: pwsh
         env:
           WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
         run: |
+          $v = "${{ steps.ver.outputs.version }}"
           $uiAccess = if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64)) { "true" } else { "false" }
-          dotnet publish windows/src/GuardPulse.Agent.Session/GuardPulse.Agent.Session.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -p:UiAccess=$uiAccess -o windows/publish/session
+          dotnet publish windows/src/GuardPulse.Agent.Session/GuardPulse.Agent.Session.csproj `
+            -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true `
+            -p:Version=$v -p:UiAccess=$uiAccess `
+            -o windows/publish/session
 
+      - name: Publish optional companion binaries
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $companions = @(
+            @{ Name = "GuardPulse.Watchdog";   Out = "windows/publish/watchdog" },
+            @{ Name = "GuardPulse.Healer";     Out = "windows/publish/healer" },
+            @{ Name = "GuardPulse.NativeHost"; Out = "windows/publish/nativehost" }
+          )
+          foreach ($c in $companions) {
+            $csproj = "windows/src/$($c.Name)/$($c.Name).csproj"
+            if (Test-Path $csproj) {
+              Write-Host "Publishing $($c.Name)..."
+              dotnet publish $csproj `
+                -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true `
+                -p:Version=$v `
+                -o $c.Out
+            } else {
+              Write-Host "Optional project $csproj not present; skipping."
+            }
+          }
+
+      - name: Stage merged installer payload
+        shell: pwsh
+        run: |
+          $stage = "windows/installer/publish"
+          if (Test-Path $stage) {
+            Remove-Item -Path $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          foreach ($dir in @(
+            "windows/publish/service",
+            "windows/publish/session",
+            "windows/publish/watchdog",
+            "windows/publish/healer",
+            "windows/publish/nativehost"
+          )) {
+            if (Test-Path $dir) {
+              Write-Host "Merging $dir -> $stage"
+              Copy-Item -Path "$dir\*" -Destination $stage -Recurse -Force
+            }
+          }
+
+          $blocklistsSrc = "windows/content-blocklists"
+          if (Test-Path $blocklistsSrc) {
+            $blocklistsDst = Join-Path $stage "content-blocklists"
+            New-Item -ItemType Directory -Path $blocklistsDst -Force | Out-Null
+            Copy-Item -Path "$blocklistsSrc\*.txt" -Destination $blocklistsDst -Force
+            Write-Host "Copied content blocklists to $blocklistsDst"
+          }
+
+      # Windows Authenticode signing:
+      # - Current path: PFX signing when WINDOWS_PFX_BASE64 / WINDOWS_PFX_PASSWORD secrets are set.
+      # - $0 OSS alternative: SignPath Foundation (https://signpath.org/) — free code signing for
+      #   approved open-source projects via signpath/github-action-submit-signing-request@v1.
+      #   See docs/SIGNPATH_AND_STORES.md for the onboarding checklist and workflow replacement snippet.
       - name: Sign published binaries (optional)
         shell: pwsh
         env:
@@ -47,6 +128,7 @@ jobs:
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PFX_BASE64)) {
             Write-Host "WINDOWS_PFX_BASE64 not configured; skipping binary signing."
+            Write-Host "Tip: see docs/SIGNPATH_AND_STORES.md for free SignPath Foundation OSS signing."
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "guardpulse-signing.pfx"
@@ -58,9 +140,13 @@ jobs:
               [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
             )
             foreach ($bin in @(
-              "windows/publish/service/GuardPulse.Agent.Service.exe",
-              "windows/publish/session/GuardPulse.Agent.Session.exe"
+              "windows/installer/publish/GuardPulse.Agent.Service.exe",
+              "windows/installer/publish/GuardPulse.Agent.Session.exe",
+              "windows/installer/publish/GuardPulse.Watchdog.exe",
+              "windows/installer/publish/GuardPulse.Healer.exe",
+              "windows/installer/publish/GuardPulse.NativeHost.exe"
             )) {
+              if (-not (Test-Path $bin)) { continue }
               $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256 -TimestampServer "http://timestamp.digicert.com"
               if ($sig.Status -ne "Valid") {
                 throw "Authenticode signing failed for $bin ($($sig.Status): $($sig.StatusMessage))"
@@ -70,10 +156,25 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Materialize firebase-local.iss (optional)
+        shell: pwsh
+        env:
+          WINDOWS_FIREBASE_API_KEY: ${{ secrets.WINDOWS_FIREBASE_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_FIREBASE_API_KEY)) {
+            Write-Host "WINDOWS_FIREBASE_API_KEY not configured; installer.iss will use placeholder key."
+            exit 0
+          }
+          $escaped = $env:WINDOWS_FIREBASE_API_KEY.Trim().Replace('"', '""')
+          $content = "#define FirebaseApiKey `"$escaped`"`n"
+          [IO.File]::WriteAllText((Join-Path $PWD "windows/installer/firebase-local.iss"), $content, [Text.UTF8Encoding]::new($false))
+          Write-Host "Materialized windows/installer/firebase-local.iss"
+
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
+          $code = "${{ steps.ver.outputs.version_code }}"
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
@@ -85,7 +186,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             throw "ISCC.exe not found"
           }
-          & $iscc "/DAppVersion=$v" "windows/installer/installer.iss"
+          & $iscc "/DAppVersion=$v" "/DAppVersionCode=$code" "windows/installer/installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sign installer (optional)
@@ -116,6 +217,12 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Cleanup materialized firebase-local.iss
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Path "windows/installer/firebase-local.iss" -Force -ErrorAction SilentlyContinue
+
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -123,6 +230,7 @@ jobs:
           path: windows/installer/Output/DeviceServiceSetup-${{ steps.ver.outputs.version }}.exe
 
   build-android:
+    needs: [build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -135,11 +243,62 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Materialize firebase.local.properties (optional)
+        env:
+          ANDROID_FIREBASE_API_KEY: ${{ secrets.ANDROID_FIREBASE_API_KEY }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
+          ANDROID_PARENT_APP_ID: ${{ secrets.ANDROID_PARENT_APP_ID }}
+        run: |
+          if [ -n "$ANDROID_FIREBASE_API_KEY" ] && [ -n "$FIREBASE_PROJECT_ID" ] && [ -n "$FIREBASE_DATABASE_URL" ]; then
+            {
+              echo "firebase.apiKey=${ANDROID_FIREBASE_API_KEY}"
+              echo "firebase.projectId=${FIREBASE_PROJECT_ID}"
+              echo "firebase.databaseUrl=${FIREBASE_DATABASE_URL}"
+              if [ -n "$ANDROID_PARENT_APP_ID" ]; then
+                echo "parent.appId=${ANDROID_PARENT_APP_ID}"
+              fi
+            } > firebase.local.properties
+            echo "Materialized firebase.local.properties"
+          else
+            echo "Android Firebase secrets not configured; skipping firebase.local.properties."
+          fi
+
+      - name: Materialize keystore and signing.local.properties (optional)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_EXPECTED_SHA256: ${{ secrets.ANDROID_EXPECTED_SHA256 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+            {
+              echo "storeFile=release.keystore"
+              echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
+              echo "keyAlias=${ANDROID_KEY_ALIAS}"
+              echo "keyPassword=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+              if [ -n "$ANDROID_EXPECTED_SHA256" ]; then
+                echo "expectedSha256=${ANDROID_EXPECTED_SHA256}"
+              fi
+            } > signing.local.properties
+            echo "Materialized release.keystore and signing.local.properties"
+          else
+            echo "Android signing secrets not configured; building unsigned release APK."
+          fi
+
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
       - name: Build parent release APK
-        run: ./gradlew --no-daemon --console=plain :parent:assembleRelease
+        env:
+          VERSION_NAME: ${{ needs.build-windows.outputs.version }}
+          VERSION_CODE: ${{ needs.build-windows.outputs.version_code }}
+        run: |
+          ./gradlew --no-daemon --console=plain :parent:assembleRelease \
+            -Pguardpulse.versionName="$VERSION_NAME" \
+            -Pguardpulse.versionCode="$VERSION_CODE"
 
       - name: Stage parent-release.apk
         run: |
@@ -152,6 +311,11 @@ jobs:
             echo "Release APK not found" >&2
             exit 1
           fi
+
+      - name: Cleanup materialized Android secrets
+        if: always()
+        run: |
+          rm -f firebase.local.properties signing.local.properties release.keystore
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -184,7 +348,7 @@ jobs:
           EXE="release-assets/DeviceServiceSetup-${VERSION}.exe"
           SHA=$(sha256sum "$EXE" | awk '{print $1}')
           URL="https://github.com/${REPO}/releases/download/${TAG}/DeviceServiceSetup-${VERSION}.exe"
-          node -e '
+          SHA="$SHA" URL="$URL" node -e '
             const fs = require("fs");
             const manifest = {
               version: process.env.VERSION,
@@ -192,8 +356,30 @@ jobs:
               url: process.env.URL
             };
             fs.writeFileSync("release-assets/manifest.json", JSON.stringify(manifest, null, 2) + "\n");
-          ' SHA="$SHA" URL="$URL"
+          '
           cat release-assets/manifest.json
+
+      - name: Sign manifest.json with Ed25519 (optional)
+        env:
+          ED25519_PRIVATE_KEY_BASE64: ${{ secrets.ED25519_PRIVATE_KEY_BASE64 }}
+        run: |
+          if [ -z "$ED25519_PRIVATE_KEY_BASE64" ]; then
+            echo "ED25519_PRIVATE_KEY_BASE64 not configured; skipping manifest.json.sig."
+            exit 0
+          fi
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const raw = Buffer.from(process.env.ED25519_PRIVATE_KEY_BASE64.trim(), "base64");
+            const text = raw.toString("utf8");
+            const privateKey = text.includes("BEGIN PRIVATE KEY")
+              ? crypto.createPrivateKey(text)
+              : crypto.createPrivateKey({ key: raw, format: "der", type: "pkcs8" });
+            const manifest = fs.readFileSync("release-assets/manifest.json");
+            const sig = crypto.sign(null, manifest, privateKey);
+            fs.writeFileSync("release-assets/manifest.json.sig", sig.toString("base64") + "\n");
+          '
+          echo "Generated release-assets/manifest.json.sig"
 
       - name: Upload combined release artifacts
         uses: actions/upload-artifact@v4

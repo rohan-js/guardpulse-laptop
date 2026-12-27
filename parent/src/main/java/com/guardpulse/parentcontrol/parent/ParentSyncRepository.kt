@@ -325,11 +325,11 @@ class ParentSyncRepository(
                 packageName to child.parentState()
             }.toMap())
         }
-        observe(ParentBrowserPaths.deviceStateBrowser(deviceId), observer) { snapshot ->
+        observe(FirebasePaths.deviceBrowserStatePath(deviceId), observer) { snapshot ->
             val map = snapshot.value as? Map<Any?, Any?> ?: emptyMap()
             observer.onBrowser(BrowserState.fromMap(map))
         }
-        observe(deviceCustomSitesPath(deviceId), observer) { snapshot ->
+        observe(FirebasePaths.deviceCustomSitesPath(deviceId), observer) { snapshot ->
             val domains = snapshot.children.mapNotNull { it.getValue(String::class.java) }
             observer.onCustomSites(domains)
         }
@@ -378,12 +378,27 @@ class ParentSyncRepository(
                 val imageBase64 = snapshot.child("imageBase64").getValue(String::class.java).orEmpty()
                 val capturedAt = snapshot.child("capturedAt").getValue(Long::class.java) ?: 0L
                 val expiresAt = snapshot.child("expiresAt").getValue(Long::class.java) ?: 0L
+                val envNode = snapshot.child("envelope")
+                val envelope = if (envNode.exists()) {
+                    val epk = envNode.child("ephemeralPublicKey").getValue(String::class.java).orEmpty()
+                    val nonce = envNode.child("nonce").getValue(String::class.java).orEmpty()
+                    val ct = envNode.child("ciphertext").getValue(String::class.java).orEmpty()
+                    if (epk.isNotBlank() && nonce.isNotBlank() && ct.isNotBlank()) {
+                        SnapshotEnvelope(
+                            version = envNode.child("v").getValue(Long::class.java)?.toInt() ?: 1,
+                            ephemeralPublicKeyBase64 = epk,
+                            nonceBase64 = nonce,
+                            ciphertextBase64 = ct
+                        )
+                    } else null
+                } else null
                 observer.onSnapshot(
-                    if (imageBase64.isNotBlank()) {
+                    if (imageBase64.isNotBlank() || envelope != null) {
                         ScreenSnapshotState(
                             imageBase64 = imageBase64,
                             capturedAt = capturedAt,
-                            expiresAt = expiresAt
+                            expiresAt = expiresAt,
+                            encryptedEnvelope = envelope
                         )
                     } else {
                         null

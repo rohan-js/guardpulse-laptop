@@ -20,13 +20,8 @@ namespace GuardPulse.Agent.Service;
 internal sealed class AgentPipeHost : IDisposable
 {
     public const string PipeName = "guardpulse-laptop-agent";
-
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
+    public const string NativeHostPipeName = "guardpulse-laptop-nativehost";
+    public const string WatchdogPipeName = "guardpulse-watchdog";
 
     private readonly ILogger _logger;
     private readonly List<ClientConnection> _clients = [];
@@ -36,6 +31,9 @@ internal sealed class AgentPipeHost : IDisposable
     private Func<IReadOnlyCollection<int>>? _knownAgentPids;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
+    private Task? _nativeHostAcceptLoop;
+    private Task? _watchdogAcceptLoop;
+    private readonly long _startedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     public AgentPipeHost(ILogger logger)
     {
@@ -48,8 +46,8 @@ internal sealed class AgentPipeHost : IDisposable
         _knownAgentPids = provider;
     }
 
-    /// <summary>(appKey, exePath, windowTitle) from a foreground message.</summary>
-    public event Action<string, string?, string?>? ForegroundReceived;
+    /// <summary>(appKey, exePath, windowTitle, engaged) from a foreground message.</summary>
+    public event Action<string, string?, string?, bool?>? ForegroundReceived;
 
     /// <summary>Live browser tab snapshot from the agent's BrowserWatcher.</summary>
     public event Action<PipeBrowserState>? BrowserReceived;
@@ -107,7 +105,10 @@ internal sealed class AgentPipeHost : IDisposable
     {
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        _logger.LogInformation("Pipe host listening on {PipeName}", PipeName);
+        _nativeHostAcceptLoop = Task.Run(() => AcceptNativeHostLoopAsync(_cts.Token));
+        _watchdogAcceptLoop = Task.Run(() => AcceptWatchdogLoopAsync(_cts.Token));
+        _logger.LogInformation("Pipe host listening on {PipeName}, {NativeHostPipeName}, {WatchdogPipeName}",
+            PipeName, NativeHostPipeName, WatchdogPipeName);
     }
 
     public void Stop()
@@ -115,7 +116,11 @@ internal sealed class AgentPipeHost : IDisposable
         _cts?.Cancel();
         try
         {
-            _acceptLoop?.Wait(TimeSpan.FromSeconds(3));
+            Task.WaitAll(
+                new[] { _acceptLoop, _nativeHostAcceptLoop, _watchdogAcceptLoop }
+                    .Where(t => t is not null)
+                    .ToArray()!,
+                TimeSpan.FromSeconds(3));
         }
         catch (AggregateException)
         {
@@ -255,6 +260,227 @@ internal sealed class AgentPipeHost : IDisposable
         }
     }
 
+    private async Task AcceptNativeHostLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            NamedPipeServerStream server;
+            try
+            {
+                var security = new PipeSecurity();
+                security.AddAccessRule(new PipeAccessRule(
+                    WindowsIdentity.GetCurrent().User!,
+                    PipeAccessRights.FullControl,
+                    AccessControlType.Allow));
+                security.AddAccessRule(new PipeAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    PipeAccessRights.ReadWrite,
+                    AccessControlType.Allow));
+                server = NamedPipeServerStreamAcl.Create(
+                    NativeHostPipeName, PipeDirection.InOut, 16,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+                    inBufferSize: 0, outBufferSize: 0, pipeSecurity: security);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not create native-host pipe server; retrying in 5s");
+                await DelaySafe(TimeSpan.FromSeconds(5), ct);
+                continue;
+            }
+
+            try
+            {
+                await server.WaitForConnectionAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                server.Dispose();
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Native-host pipe accept failed");
+                server.Dispose();
+                await DelaySafe(TimeSpan.FromSeconds(1), ct);
+                continue;
+            }
+
+            if (!IsExpectedBinary(server.SafePipeHandle, ExpectedNativeHostExePath, requireSystem: false, out var clientPid, out var clientImage))
+            {
+                _logger.LogWarning(
+                    "Dropping unauthorized native-host pipe client {Pid} ({Image})", clientPid, clientImage);
+                try { server.Disconnect(); } catch { }
+                server.Dispose();
+                continue;
+            }
+
+            var client = new ClientConnection(server, unchecked((int)clientPid), _logger, isNativeHost: true);
+            client.IsAuthenticated = true;
+            _logger.LogInformation("NativeHost connected (pid {Pid})", clientPid);
+            _ = Task.Run(() => NativeHostClientLoopAsync(client, ct));
+        }
+    }
+
+    private async Task NativeHostClientLoopAsync(ClientConnection client, CancellationToken ct)
+    {
+        var reader = new StreamReader(client.Stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false,
+            bufferSize: 4096, leaveOpen: true);
+        try
+        {
+            while (!ct.IsCancellationRequested && client.IsConnected)
+            {
+                var line = await reader.ReadLineAsync(ct);
+                if (line is null) break;
+                if (line.Length == 0) continue;
+                HandleNativeHostLine(client, line);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "NativeHost pipe loop error");
+        }
+        finally
+        {
+            client.Dispose();
+        }
+    }
+
+    private void HandleNativeHostLine(ClientConnection client, string line)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+            if (!root.TryGetProperty("t", out var typeEl) || typeEl.ValueKind != JsonValueKind.String) return;
+
+            var msgType = typeEl.GetString();
+            // Scoped strictly to browser rule/tab/usage messages — NEVER pin, recoveryCode,
+            // focusOverride, askParent, deviceInfo, or adminState.
+            switch (msgType)
+            {
+                case "browser":
+                {
+                    var snapshot = ParseBrowserState(root);
+                    if (snapshot != null)
+                    {
+                        BrowserReceived?.Invoke(snapshot);
+                    }
+                    break;
+                }
+                case "tabClosed":
+                {
+                    var url = GetString(root, "url");
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        TabClosedReceived?.Invoke(url);
+                    }
+                    break;
+                }
+                case "tabRulesGet":
+                {
+                    var reqId = GetString(root, "req");
+                    var rulesJson = TabRulesRequest?.Invoke();
+                    if (string.IsNullOrEmpty(reqId) || string.IsNullOrEmpty(rulesJson)) break;
+                    using var rulesDoc = JsonDocument.Parse(rulesJson);
+                    var reply = new TabRulesReply("tabRules", reqId, rulesDoc.RootElement.Clone());
+                    client.Send(JsonSerializer.Serialize(reply, ServiceJsonContext.Relaxed.TabRulesReply));
+                    break;
+                }
+                default:
+                    _logger.LogWarning("Dropping disallowed native-host message '{Type}' from pid {Pid}", msgType, client.ClientPid);
+                    break;
+            }
+        }
+        catch (JsonException)
+        {
+            _logger.LogDebug("Invalid native-host pipe message ignored");
+        }
+    }
+
+    private async Task AcceptWatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            NamedPipeServerStream server;
+            try
+            {
+                var security = new PipeSecurity();
+                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                security.AddAccessRule(new PipeAccessRule(
+                    WindowsIdentity.GetCurrent().User!,
+                    PipeAccessRights.FullControl,
+                    AccessControlType.Allow));
+                security.AddAccessRule(new PipeAccessRule(
+                    systemSid,
+                    PipeAccessRights.ReadWrite,
+                    AccessControlType.Allow));
+                server = NamedPipeServerStreamAcl.Create(
+                    WatchdogPipeName, PipeDirection.InOut, 4,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+                    inBufferSize: 0, outBufferSize: 0, pipeSecurity: security);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not create watchdog pipe server; retrying in 5s");
+                await DelaySafe(TimeSpan.FromSeconds(5), ct);
+                continue;
+            }
+
+            try
+            {
+                await server.WaitForConnectionAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                server.Dispose();
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Watchdog pipe accept failed");
+                server.Dispose();
+                await DelaySafe(TimeSpan.FromSeconds(1), ct);
+                continue;
+            }
+
+            if (!IsExpectedBinary(server.SafePipeHandle, ExpectedWatchdogExePath, requireSystem: true, out var clientPid, out var clientImage))
+            {
+                _logger.LogWarning(
+                    "Dropping unauthorized watchdog pipe client {Pid} ({Image})", clientPid, clientImage);
+                try { server.Disconnect(); } catch { }
+                server.Dispose();
+                continue;
+            }
+
+            _ = Task.Run(() => HandleWatchdogConnectionAsync(server, ct));
+        }
+    }
+
+    private async Task HandleWatchdogConnectionAsync(NamedPipeServerStream server, CancellationToken ct)
+    {
+        using (server)
+        using (var reader = new StreamReader(server, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true))
+        using (var writer = new StreamWriter(server, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true })
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested && server.IsConnected)
+                {
+                    var line = await reader.ReadLineAsync(ct);
+                    if (line is null) break;
+                    var uptimeMs = Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _startedAtMs);
+                    var reply = new WatchdogPingReply("pong", true, Environment.ProcessId, uptimeMs);
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(reply, ServiceJsonContext.Relaxed.WatchdogPingReply));
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+        }
+    }
+
     private void HandleLine(ClientConnection client, string line)
     {
         try
@@ -314,10 +540,18 @@ internal sealed class AgentPipeHost : IDisposable
                     var appKey = GetString(root, "appKey");
                     var exePath = GetString(root, "exePath");
                     var windowTitle = GetString(root, "windowTitle");
+                    bool? engaged = root.TryGetProperty("engaged", out var engEl)
+                        ? engEl.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            _ => null,
+                        }
+                        : null;
                     if (!string.IsNullOrEmpty(appKey) || !string.IsNullOrEmpty(exePath))
                     {
                         ForegroundReceived?.Invoke(appKey ?? "", string.IsNullOrEmpty(exePath) ? null : exePath,
-                            string.IsNullOrEmpty(windowTitle) ? null : windowTitle);
+                            string.IsNullOrEmpty(windowTitle) ? null : windowTitle, engaged);
                     }
 
                     break;
@@ -429,14 +663,9 @@ internal sealed class AgentPipeHost : IDisposable
                         break; // no rules or no correlation id: agent retries on next connect
                     }
 
-                    client.Send(JsonSerializer.Serialize(
-                        new
-                        {
-                            t = "tabRules",
-                            req = reqId,
-                            payload = System.Text.Json.JsonDocument.Parse(rulesJson).RootElement.Clone(),
-                        },
-                        JsonOpts));
+                    using var rulesDoc = JsonDocument.Parse(rulesJson);
+                    var reply = new TabRulesReply("tabRules", reqId, rulesDoc.RootElement.Clone());
+                    client.Send(JsonSerializer.Serialize(reply, ServiceJsonContext.Relaxed.TabRulesReply));
                     break;
                 }
 
@@ -479,19 +708,31 @@ internal sealed class AgentPipeHost : IDisposable
     }
 
     private static string ErrorResponse(string req, string error, string t = "controlResult") =>
-        JsonSerializer.Serialize(new { t, req, ok = false, error }, JsonOpts);
+        JsonSerializer.Serialize(new ErrorReply(t, req, false, error), ServiceJsonContext.Relaxed.ErrorReply);
 
     // ------------------------------------------------------------ verification
     private static readonly string ExpectedAgentExePath =
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Session.exe"));
+    private static readonly string ExpectedNativeHostExePath =
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "GuardPulse.NativeHost.exe"));
+    private static readonly string ExpectedWatchdogExePath =
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "GuardPulse.Watchdog.exe"));
 
     private bool IsSessionAgent(SafePipeHandle pipe, out uint pid, out string image)
+        => IsExpectedBinary(pipe, ExpectedAgentExePath, requireSystem: false, out pid, out image);
+
+    private bool IsExpectedBinary(SafePipeHandle pipe, string expectedPath, bool requireSystem, out uint pid, out string image)
     {
         pid = 0;
         image = "";
         try
         {
             if (!GetNamedPipeClientProcessId(pipe, out pid))
+            {
+                return false;
+            }
+
+            if (requireSystem && !IsProcessLocalSystem(pid))
             {
                 return false;
             }
@@ -503,12 +744,47 @@ internal sealed class AgentPipeHost : IDisposable
             }
 
             var canonicalImage = Path.GetFullPath(image);
-            return string.Equals(canonicalImage, ExpectedAgentExePath, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(canonicalImage, expectedPath, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Pipe client verification failed for pid {Pid}", pid);
             return false;
+        }
+    }
+
+    private static bool IsProcessLocalSystem(uint pid)
+    {
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!NativeMethods.OpenProcessToken(handle, NativeMethods.TOKEN_QUERY, out var token))
+            {
+                return false;
+            }
+
+            try
+            {
+                using var identity = new WindowsIdentity(token);
+                return identity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            CloseHandle(handle);
         }
     }
 
@@ -549,22 +825,25 @@ internal sealed class AgentPipeHost : IDisposable
 
     // ------------------------------------------------------------- broadcasts
     public void BroadcastLock(string appKey, string appLabel, string reason) =>
-        Broadcast(new { t = "lock", appKey, appLabel, reason });
+        BroadcastJson(JsonSerializer.Serialize(new LockBroadcast("lock", appKey, appLabel, reason), ServiceJsonContext.Relaxed.LockBroadcast));
 
-    public void BroadcastUnlock() => Broadcast(new { t = "unlock" });
+    public void BroadcastUnlock() =>
+        BroadcastJson(JsonSerializer.Serialize(new SimpleTypeBroadcast("unlock"), ServiceJsonContext.Relaxed.SimpleTypeBroadcast));
 
     public void BroadcastPinState(bool configured, long blockedUntilMs) =>
-        Broadcast(new { t = "pinState", configured, blockedUntilMs });
+        BroadcastJson(JsonSerializer.Serialize(new PinStateBroadcast("pinState", configured, blockedUntilMs), ServiceJsonContext.Relaxed.PinStateBroadcast));
 
-    public void BroadcastOpenSetup() => Broadcast(new { t = "openSetup" });
+    public void BroadcastOpenSetup() =>
+        BroadcastJson(JsonSerializer.Serialize(new SimpleTypeBroadcast("openSetup"), ServiceJsonContext.Relaxed.SimpleTypeBroadcast));
 
-    public void BroadcastPairedState(bool paired) => Broadcast(new { t = "pairedState", paired });
+    public void BroadcastPairedState(bool paired) =>
+        BroadcastJson(JsonSerializer.Serialize(new PairedStateBroadcast("pairedState", paired), ServiceJsonContext.Relaxed.PairedStateBroadcast));
 
     public void BroadcastActivity(string appLabel, string overlayState, string? remainingSummary = null) =>
-        Broadcast(new { t = "activity", appLabel, overlayState, remainingSummary });
+        BroadcastJson(JsonSerializer.Serialize(new ActivityBroadcast("activity", appLabel, overlayState, remainingSummary), ServiceJsonContext.Relaxed.ActivityBroadcast));
 
     public void BroadcastWarningToast(string title, string message) =>
-        Broadcast(new { t = "warningToast", title, message });
+        BroadcastJson(JsonSerializer.Serialize(new WarningToastBroadcast("warningToast", title, message), ServiceJsonContext.Relaxed.WarningToastBroadcast));
 
     /// <summary>Pushes the per-tab blocked-site rules and loopback block-page port to the session agent.</summary>
     public void BroadcastTabRules(
@@ -572,15 +851,15 @@ internal sealed class AgentPipeHost : IDisposable
         IReadOnlyList<string> domains,
         IReadOnlyList<string> paths,
         int blockPagePort = 0) =>
-        Broadcast(new { t = "tabRules", domains, exactDomains, paths, blockPagePort });
+        BroadcastJson(JsonSerializer.Serialize(new TabRulesBroadcast("tabRules", domains, exactDomains, paths, blockPagePort), ServiceJsonContext.Relaxed.TabRulesBroadcast));
 
     public void BroadcastShowMessage(string text) =>
-        Broadcast(new { t = "showMessage", text });
+        BroadcastJson(JsonSerializer.Serialize(new ShowMessageBroadcast("showMessage", text), ServiceJsonContext.Relaxed.ShowMessageBroadcast));
 
     public void BroadcastFocusState(bool strictActive, long untilMs, bool challengeRequired) =>
-        Broadcast(new { t = "focusState", strictActive, untilMs, challengeRequired });
+        BroadcastJson(JsonSerializer.Serialize(new FocusStateBroadcast("focusState", strictActive, untilMs, challengeRequired), ServiceJsonContext.Relaxed.FocusStateBroadcast));
 
-    public async Task<string?> RequestScreenSnapshotAsync(TimeSpan timeout, CancellationToken ct)
+    public async Task<string?> RequestScreenSnapshotAsync(TimeSpan timeout, CancellationToken ct, bool showNotice = false)
     {
         if (ConnectedAgents == 0)
         {
@@ -593,7 +872,9 @@ internal sealed class AgentPipeHost : IDisposable
 
         try
         {
-            Broadcast(new { t = "captureSnapshot", req });
+            BroadcastJson(JsonSerializer.Serialize(
+                new CaptureSnapshotBroadcast("captureSnapshot", req, showNotice),
+                ServiceJsonContext.Relaxed.CaptureSnapshotBroadcast));
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(timeout);
             using var reg = timeoutCts.Token.Register(() => tcs.TrySetResult(null));
@@ -605,21 +886,8 @@ internal sealed class AgentPipeHost : IDisposable
         }
     }
 
-    /// <summary>Per-tab blocked-site action: the session agent navigates (or closes) the
-    /// offending tab. appKey guards that the keystrokes go to the right browser.</summary>
-    private void Broadcast(object message)
+    private void BroadcastJson(string json)
     {
-        string json;
-        try
-        {
-            json = JsonSerializer.Serialize(message, JsonOpts);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Pipe broadcast serialization failed");
-            return;
-        }
-
         List<ClientConnection> snapshot;
         lock (_gate)
         {
@@ -772,11 +1040,12 @@ internal sealed class AgentPipeHost : IDisposable
                     FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest,
                 });
 
-        public ClientConnection(NamedPipeServerStream stream, int clientPid, ILogger logger)
+        public ClientConnection(NamedPipeServerStream stream, int clientPid, ILogger logger, bool isNativeHost = false)
         {
             Stream = stream;
             ClientPid = clientPid;
             _logger = logger;
+            IsNativeHost = isNativeHost;
             _writer = new StreamWriter(stream, new UTF8Encoding(false));
             _ = WriterLoopAsync();
         }
@@ -784,6 +1053,7 @@ internal sealed class AgentPipeHost : IDisposable
         public NamedPipeServerStream Stream { get; }
         public int Id { get; } = Environment.TickCount;
         public int ClientPid { get; }
+        public bool IsNativeHost { get; }
         public bool IsAuthenticated { get; set; }
         public int Session { get; set; }
 

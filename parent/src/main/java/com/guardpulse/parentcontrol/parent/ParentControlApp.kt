@@ -13,7 +13,8 @@ class ParentControlApp : Application() {
                 appId = BuildConfig.FIREBASE_APP_ID,
                 apiKey = BuildConfig.FIREBASE_API_KEY,
                 projectId = BuildConfig.FIREBASE_PROJECT_ID,
-                databaseUrl = BuildConfig.FIREBASE_DATABASE_URL
+                databaseUrl = BuildConfig.FIREBASE_DATABASE_URL,
+                gcmSenderId = BuildConfig.FIREBASE_GCM_SENDER_ID.takeIf { it.isNotBlank() }
             )
         )
     }

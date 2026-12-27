@@ -4,6 +4,7 @@ object FirebaseContracts {
     const val FIELD_PACKAGE_NAME = "packageName"
     const val FIELD_MANUAL_BLOCKED = "manualBlocked"
     const val FIELD_DAILY_LIMIT_MINUTES = "dailyLimitMinutes"
+    const val FIELD_SESSION_LIMIT_MINUTES = "sessionLimitMinutes"
     const val FIELD_UPDATED_AT = "updatedAt"
     const val FIELD_UPDATED_BY = "updatedBy"
     const val FIELD_STATUS = "status"
@@ -24,7 +25,11 @@ object FirebaseContracts {
         PolicyConstants.COMMAND_RESCAN_APPS,
         PolicyConstants.COMMAND_RESET_TODAY,
         PolicyConstants.COMMAND_UNPAIR,
-        PolicyConstants.COMMAND_OPEN_SETUP
+        PolicyConstants.COMMAND_OPEN_SETUP,
+        PolicyConstants.COMMAND_FETCH_LOGS,
+        PolicyConstants.COMMAND_CAPTURE_SNAPSHOT,
+        PolicyConstants.COMMAND_GRANT_BONUS,
+        PolicyConstants.COMMAND_CHECK_UPDATE
     )
 
     val unlockStatuses = setOf(

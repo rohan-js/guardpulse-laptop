@@ -694,7 +694,7 @@ object ControlProtocol {
             val blockUsbExecution = snapshot.child("blockUsbExecution").getValue(Boolean::class.java) ?: false
             val dnsProxy = snapshot.child("dnsProxy").getValue(Boolean::class.java) ?: false
             val rawPomodoro = snapshot.child("pomodoroMinutes").getValue(Long::class.java) ?: 0L
-            val pomodoroMinutes = if (rawPomodoro in 0L..1440L) {
+            val pomodoroMinutes = if (rawPomodoro in 0L..240L) {
                 rawPomodoro.toInt()
             } else 0
             ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes)

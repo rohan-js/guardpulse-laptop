@@ -142,7 +142,8 @@ data class HardeningReportState(
 data class ScreenSnapshotState(
     val imageBase64: String,
     val capturedAt: Long,
-    val expiresAt: Long
+    val expiresAt: Long,
+    val encryptedEnvelope: SnapshotEnvelope? = null
 )
 
 data class DnsQueryLog(
@@ -274,6 +275,7 @@ data class ParentSyncUiState(
     val snapshot: ScreenSnapshotState? = null,
     val dnsQueries: List<DnsQueryLog> = emptyList(),
     val monitorServiceRunning: Boolean = false,
+    val pushReady: Boolean = false,
     val appVersion: String? = null,
     val latestLaptopVersion: String? = null,
     val message: String? = null

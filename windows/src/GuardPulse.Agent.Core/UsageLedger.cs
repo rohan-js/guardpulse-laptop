@@ -5,7 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 /// <summary>Per-app total within a <see cref="DailyUsageSummary"/>.</summary>
 public sealed record DailyUsageApp(string AppKey, long TotalMs);
@@ -41,11 +41,6 @@ public sealed class UsageLedger
     /// <summary>Per-day session cap: beyond this, oldest sessions collapse into exact per-app totals.</summary>
     private const int SessionCap = 2000;
     private const int SessionKeep = 1500;
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
 
     private readonly string stateDirectory;
     private readonly TimeProvider time;
@@ -455,7 +450,7 @@ public sealed class UsageLedger
         {
             var dayKey = Path.GetFileName(file)["usage-".Length..]
                 .Replace(".json", string.Empty, StringComparison.Ordinal);
-            var payload = ReadJson<DayFile>(file);
+            var payload = ReadJson(file, CoreIgnoreNullJsonContext.Default.DayFile);
             if (payload == null)
             {
                 continue;
@@ -482,7 +477,7 @@ public sealed class UsageLedger
         {
             var dayKey = Path.GetFileName(file)["offsets-".Length..]
                 .Replace(".json", string.Empty, StringComparison.Ordinal);
-            var map = ReadJson<Dictionary<string, long>>(file);
+            var map = ReadJson(file, CoreIgnoreNullJsonContext.Default.DictionaryStringInt64);
             if (map != null)
             {
                 this.offsets[dayKey] = new Dictionary<string, long>(map);
@@ -493,7 +488,7 @@ public sealed class UsageLedger
         {
             var dayKey = Path.GetFileName(file)["blocks-".Length..]
                 .Replace(".json", string.Empty, StringComparison.Ordinal);
-            var set = ReadJson<Dictionary<string, bool>>(file);
+            var set = ReadJson(file, CoreIgnoreNullJsonContext.Default.DictionaryStringBoolean);
             if (set != null)
             {
                 this.dailyBlocks[dayKey] = new HashSet<string>(set.Keys);
@@ -514,7 +509,7 @@ public sealed class UsageLedger
     private void RestoreOpenSession()
     {
         OpenCandidate? marker = null;
-        var markerRaw = ReadJson<OpenFile>(Path.Combine(stateDirectory, OpenFileName));
+        var markerRaw = ReadJson(Path.Combine(stateDirectory, OpenFileName), CoreIgnoreNullJsonContext.Default.OpenFile);
         if (markerRaw is { } m && !string.IsNullOrWhiteSpace(m.DayKey) && !string.IsNullOrWhiteSpace(m.K))
         {
             marker = new OpenCandidate(m.DayKey, m.K, m.S);
@@ -554,7 +549,7 @@ public sealed class UsageLedger
         {
             foreach (var state in this.days.Values)
             {
-                var dayFile = ReadJson<DayFile>(Path.Combine(stateDirectory, UsageFileName(state.DayKey)));
+                var dayFile = ReadJson(Path.Combine(stateDirectory, UsageFileName(state.DayKey)), CoreIgnoreNullJsonContext.Default.DayFile);
                 if (dayFile?.Open is { } persistedOpen)
                 {
                     var candidate = new OpenCandidate(state.DayKey, persistedOpen.K, persistedOpen.S);
@@ -645,7 +640,7 @@ public sealed class UsageLedger
             // switch); embedding it here would force a full-list rewrite per switch.
             Open = null,
         };
-        WriteJson(Path.Combine(stateDirectory, UsageFileName(dayKey)), payload);
+        WriteJson(Path.Combine(stateDirectory, UsageFileName(dayKey)), payload, CoreIgnoreNullJsonContext.Default.DayFile);
         PruneOldDays();
     }
 
@@ -678,7 +673,7 @@ public sealed class UsageLedger
                 .ToList();
         }
 
-        WriteJson(Path.Combine(stateDirectory, OpenFileName), payload);
+        WriteJson(Path.Combine(stateDirectory, OpenFileName), payload, CoreIgnoreNullJsonContext.Default.OpenFile);
     }
 
     /// <summary>Writes dirty day files (called from the service's periodic loops and on shutdown).</summary>
@@ -739,14 +734,14 @@ public sealed class UsageLedger
 
     private void PersistOffsets(string dayKey)
     {
-        WriteJson(Path.Combine(stateDirectory, OffsetsFileName(dayKey)), GetOffsets(dayKey));
+        WriteJson(Path.Combine(stateDirectory, OffsetsFileName(dayKey)), GetOffsets(dayKey), CoreIgnoreNullJsonContext.Default.DictionaryStringInt64);
     }
 
     private void PersistBlocks(string dayKey)
     {
         var set = GetBlocks(dayKey);
         var payload = set.ToDictionary(appKey => appKey, _ => true);
-        WriteJson(Path.Combine(stateDirectory, BlocksFileName(dayKey)), payload);
+        WriteJson(Path.Combine(stateDirectory, BlocksFileName(dayKey)), payload, CoreIgnoreNullJsonContext.Default.DictionaryStringBoolean);
     }
 
     private static string UsageFileName(string dayKey) => $"usage-{dayKey}.json";
@@ -769,7 +764,7 @@ public sealed class UsageLedger
         }
     }
 
-    private static T? ReadJson<T>(string path)
+    private static T? ReadJson<T>(string path, JsonTypeInfo<T> typeInfo)
         where T : class
     {
         try
@@ -779,7 +774,7 @@ public sealed class UsageLedger
                 return null;
             }
 
-            return JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonOptions);
+            return JsonSerializer.Deserialize(File.ReadAllText(path), typeInfo);
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
@@ -787,9 +782,9 @@ public sealed class UsageLedger
         }
     }
 
-    private static void WriteJson<T>(string path, T payload)
+    private static void WriteJson<T>(string path, T payload, JsonTypeInfo<T> typeInfo)
     {
-        var json = JsonSerializer.Serialize(payload, JsonOptions);
+        var json = JsonSerializer.Serialize(payload, typeInfo);
         AtomicFile.WriteAllText(path, json);
     }
 
@@ -812,7 +807,7 @@ public sealed class UsageLedger
         public Dictionary<string, long> Aggregated { get; } = new();
     }
 
-    private sealed class DayFile
+    internal sealed class DayFile
     {
         public List<SessionEntry> Sessions { get; set; } = new();
 
@@ -822,7 +817,7 @@ public sealed class UsageLedger
         public Dictionary<string, long>? Agg { get; set; }
     }
 
-    private sealed class OpenFile
+    internal sealed class OpenFile
     {
         public string DayKey { get; set; } = string.Empty;
 
@@ -840,7 +835,7 @@ public sealed class UsageLedger
         public List<PendingEntry>? Pending { get; set; }
     }
 
-    private sealed class PendingEntry
+    internal sealed class PendingEntry
     {
         public string D { get; set; } = string.Empty;
 
@@ -851,7 +846,7 @@ public sealed class UsageLedger
         public long E { get; set; }
     }
 
-    private sealed class SessionEntry
+    internal sealed class SessionEntry
     {
         public string K { get; set; } = string.Empty;
 

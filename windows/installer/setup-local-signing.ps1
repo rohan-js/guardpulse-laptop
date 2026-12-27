@@ -100,6 +100,14 @@ function Invoke-UiAccessBuild {
     New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
     Copy-Item -Path (Join-Path $serviceOut "*") -Destination $PublishDir -Recurse -Force
     Copy-Item -Path (Join-Path $sessionOut "*") -Destination $PublishDir -Recurse -Force
+
+    # Copy content-blocklists into publish dir so installer ships content filtering.
+    $blSrc = Join-Path $WinDir "content-blocklists"
+    $blDst = Join-Path $PublishDir "content-blocklists"
+    if (Test-Path $blSrc) {
+        New-Item -ItemType Directory -Force -Path $blDst | Out-Null
+        Copy-Item -Path "$blSrc\*" -Destination $blDst -Force
+    }
 }
 
 function Sign-TargetFile {

@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 /// <summary>
 /// Per-app CONTINUOUS-session tracker backing the session-limit enforcement (N minutes of
@@ -29,11 +28,6 @@ public sealed class SessionUsageTracker
 
     /// <summary>Accrual persists are debounced to at most one write per minute (resets and rollovers always flush).</summary>
     private const long PersistDebounceMs = 60_000L;
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
 
     private readonly string filePath;
     private readonly TimeProvider time;
@@ -361,7 +355,7 @@ public sealed class SessionUsageTracker
                 return;
             }
 
-            var payload = JsonSerializer.Deserialize<TrackerFile>(File.ReadAllText(this.filePath), JsonOptions);
+            var payload = JsonSerializer.Deserialize(File.ReadAllText(this.filePath), CoreIgnoreNullJsonContext.Default.TrackerFile);
             if (payload?.Apps == null)
             {
                 return;
@@ -438,15 +432,15 @@ public sealed class SessionUsageTracker
             };
         }
 
-        AtomicFile.WriteAllText(this.filePath, JsonSerializer.Serialize(payload, JsonOptions));
+        AtomicFile.WriteAllText(this.filePath, JsonSerializer.Serialize(payload, CoreIgnoreNullJsonContext.Default.TrackerFile));
     }
 
-    private sealed class TrackerFile
+    internal sealed class TrackerFile
     {
         public Dictionary<string, AppState> Apps { get; set; } = new(StringComparer.Ordinal);
     }
 
-    private sealed class AppState
+    internal sealed class AppState
     {
         public long MsToday { get; set; }
 

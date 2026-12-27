@@ -1088,7 +1088,7 @@ public static class ControlProtocol
         var blockUsbExecution = GetBool(element, "blockUsbExecution") ?? false;
         var dnsProxy = GetBool(element, "dnsProxy") ?? false;
         var rawPomodoro = GetLong(element, "pomodoroMinutes") ?? 0L;
-        var pomodoroMinutes = rawPomodoro >= 0 && rawPomodoro <= PolicyConstants.MAX_DAILY_LIMIT_MINUTES
+        var pomodoroMinutes = rawPomodoro >= 0 && rawPomodoro <= 240
             ? (int)rawPomodoro
             : 0;
         return new ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes);

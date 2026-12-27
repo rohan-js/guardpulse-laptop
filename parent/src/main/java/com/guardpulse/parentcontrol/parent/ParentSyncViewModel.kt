@@ -98,6 +98,7 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
             attachConnectionObserver()
             attachDeviceList()
             resumePairRequestObserver()
+            GuardPulseMessagingService.syncCurrentToken(getApplication())
         } else {
             clearSignedOutState()
         }
@@ -107,14 +108,17 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
         serverClock.start()
         auth.addAuthStateListener(authListener)
         attachConnectionObserver()
+        ParentAlertWorker.syncState(application)
+        setState { it.copy(pushReady = GuardPulseMessagingService.isPushAvailable(application)) }
         viewModelScope.launch {
-            ParentMonitorService.isRunningFlow.collect { running ->
+            ParentAlertWorker.isEnabledFlow.collect { running ->
                 setState { it.copy(monitorServiceRunning = running) }
             }
         }
         if (auth.currentUser != null) {
             attachDeviceList()
             resumePairRequestObserver()
+            GuardPulseMessagingService.syncCurrentToken(application)
         }
         fetchLatestLaptopVersion()
     }
@@ -393,11 +397,11 @@ class ParentSyncViewModel(application: Application) : AndroidViewModel(applicati
     fun toggleMonitorService(enabled: Boolean) {
         val app = getApplication<Application>()
         if (enabled) {
-            ParentMonitorService.start(app)
-            setMessage("Background monitor started")
+            ParentAlertWorker.start(app)
+            setMessage("Background alerts enabled (checks every 15 min)")
         } else {
-            ParentMonitorService.stop(app)
-            setMessage("Background monitor stopped")
+            ParentAlertWorker.stop(app)
+            setMessage("Background alerts turned off")
         }
     }
 

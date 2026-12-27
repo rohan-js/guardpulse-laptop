@@ -1,0 +1,12 @@
+{
+  "description": "Deterministic PBKDF2-HMAC-SHA256 600,000-iteration PIN hash vector matching PinHasher.cs / PinHasher.kt",
+  "version": 2,
+  "algorithm": "PBKDF2WithHmacSHA256",
+  "iterations": 600000,
+  "keyLengthBytes": 32,
+  "pin": "482917",
+  "saltHex": "00112233445566778899aabbccddeeff",
+  "salt": "ABEiM0RVZneImaq7zN3u_w",
+  "hashHex": "9a7cc9282bac57b54e4ee2e694afe547ae2d554960146db8e71e9f49fd93993b",
+  "hash": "mnzJKCusV7VOTuLmlK_lR64tVUlgFG245x6fSf2TmTs"
+}

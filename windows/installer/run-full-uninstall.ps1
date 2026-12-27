@@ -21,7 +21,7 @@ foreach ($k in $arpKeys) {
   if ($v) { $innoUninstaller = $v.Trim('"').Trim(); break }
 }
 if (-not $innoUninstaller -or -not (Test-Path $innoUninstaller)) {
-  $innoUninstaller = "C:\ProgramData\GuardPulse\Laptop\sys\devdiag.exe"
+  $innoUninstaller = "C:\Program Files\Device Service\unins000.exe"
 }
 if (-not (Test-Path $innoUninstaller)) {
   $innoUninstaller = "C:\Program Files (x86)\Device Service\unins000.exe"

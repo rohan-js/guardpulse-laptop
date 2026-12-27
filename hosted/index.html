@@ -665,7 +665,7 @@ function parseControl(raw){
       const version = num(root.pin.version) ?? 1;
       const algorithm = str(root.pin.algorithm);
       const iterations = num(root.pin.iterations);
-      if (salt && hash && (version === 1 || version === 2)
+      if (salt && hash && /^[-_A-Za-z0-9]{22}$/.test(salt) && /^[-_A-Za-z0-9]{43}$/.test(hash) && (version === 1 || version === 2)
         && (version !== 2 || (algorithm === "PBKDF2WithHmacSHA256" && iterations != null && iterations >= 210000 && iterations <= 1000000)))
         pin = { salt, hash, version, algorithm, iterations, updatedAt: num(root.pin.updatedAt) };
     }
@@ -729,10 +729,13 @@ function parseControl(raw){
       if (en != null) disableTaskManager = { enabled: en };
     }
     let customDomains = null;
-    if (Array.isArray(root.customBlockedDomains)){
+    const cdItems = Array.isArray(root.customBlockedDomains)
+      ? root.customBlockedDomains
+      : (root.customBlockedDomains && typeof root.customBlockedDomains === "object" ? Object.values(root.customBlockedDomains) : null);
+    if (cdItems){
       const seen = new Set();
       customDomains = [];
-      for (const d of root.customBlockedDomains){
+      for (const d of cdItems){
         if (typeof d !== "string") continue;
         const t = d.trim(); if (!t) continue;
         if (!seen.has(t.toLowerCase())){ seen.add(t.toLowerCase()); customDomains.push(t); }
@@ -930,8 +933,8 @@ function parseAppsState(stateApps, labelByPkg){
   if (!stateApps) return list;
   for (const [key, v] of Object.entries(stateApps)){
     if (!v || typeof v !== "object") continue;
-    let ms = num(v.usageMs);
-    if (ms == null) ms = (num(v.minutes) || 0) * 60000;
+    let ms = num(v.usageMsToday ?? v.usageMs);
+    if (ms == null) ms = (num(v.usageMinutesToday ?? v.minutes) || 0) * 60000;
     const pkg = str(v.packageName) || (() => { try { return decodeKey(key); } catch (e){ return key; } })();
     // Keep every entry the TV reported (even zero-usage): lockBlocked is the TV's
     // ACTUAL enforcement state, and the phone shows it instead of the desired rule.
@@ -1335,12 +1338,12 @@ async function respondUnlock(deviceId, requestId, action){
 async function derivePinHash(pin){
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const ikm = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 210000, hash: "SHA-256" }, ikm, 256);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 600000, hash: "SHA-256" }, ikm, 256);
   return { salt: b64urlBytes(salt), hash: b64urlBytes(new Uint8Array(bits)) };
 }
 async function setPin(deviceId, pin){
   const created = await derivePinHash(pin);
-  const pinNode = { salt: created.salt, hash: created.hash, version: 2, algorithm: "PBKDF2WithHmacSHA256", iterations: 210000, updatedAt: { ".sv": "timestamp" }, updatedBy: auth.uid };
+  const pinNode = { salt: created.salt, hash: created.hash, version: 2, algorithm: "PBKDF2WithHmacSHA256", iterations: 600000, updatedAt: { ".sv": "timestamp" }, updatedBy: auth.uid };
   const w = await writeControl(deviceId, { pin: pinNode }, "pin", "pin");
   if (!w.ok) return w;
   try { await dbPatch("devices/" + deviceId + "/security/pin", JSON.stringify(pinNode)); } catch (e){ /* non-fatal mirror */ }
@@ -1391,6 +1394,11 @@ window.GP = {
     toggleGuardFlag: (...a) => toggleGuardFlag(...a), savePomodoro: (...a) => savePomodoro(...a),
     startStrictFocus: (...a) => startStrictFocus(...a), stopStrictFocus: (...a) => stopStrictFocus(...a),
     captureSnapshot: (...a) => captureSnapshot(...a), clearSnapshot: (...a) => clearSnapshot(...a),
+    parseAppsState: (...a) => parseAppsState(...a),
+    compareVersions: (...a) => compareVersions(...a),
+    fetchLatestLaptopVersion: (...a) => fetchLatestLaptopVersion(...a),
+    goHome: (...a) => goHome(...a),
+    showDeviceList: (...a) => showDeviceList(...a),
     setScope: s => { SCOPE = s; }, setState: s => { STATE = s; },
   },
 };
@@ -1627,6 +1635,7 @@ function goHome(){
   show("landing"); setHeader("");
   $("btnBack").classList.add("hidden");
   $("btnDiag").classList.add("hidden");
+  $("btnWriteTest").classList.add("hidden");
 
   $("btnSignOut").classList.add("hidden");
 }
@@ -1831,6 +1840,7 @@ function showDeviceList(){
   setHeader("Parent console");
   $("btnBack").classList.add("hidden");
   $("btnDiag").classList.add("hidden");
+  $("btnWriteTest").classList.add("hidden");
   $("btnSignOut").classList.remove("hidden");
   show("deviceList");
   renderDeviceList();
@@ -2444,7 +2454,7 @@ const pairLaptop = withBusy("pairLaptop", async () => {
   if (!deviceId || !secret){ toast("Device ID and secret are required (scan payload fills both)."); return; }
   if (!/^[0-9]{6}$/.test(code)){ toast("Enter the 6-digit pairing code."); return; }
   const requestId = guid();
-  await dbPut("devices/" + deviceId + "/pairRequests/" + requestId, JSON.stringify({
+  await dbPut("pairRequests/" + deviceId + "/" + requestId, JSON.stringify({
     parentUid: auth.uid, secret, code,
     createdAt: { ".sv": "timestamp" },
     expiresAt: serverNow() + 600000,
@@ -2458,7 +2468,7 @@ const pairLaptop = withBusy("pairLaptop", async () => {
   for (let i = 0; i < 30; i++){
     await sleep(2000);
     try {
-      const raw = await dbGet("devices/" + deviceId + "/pairRequests/" + requestId);
+      const raw = await dbGet("pairRequests/" + deviceId + "/" + requestId);
       const req = (raw && raw.trim() !== "null") ? JSON.parse(raw) : null;
       const st = req && req.status ? String(req.status).toLowerCase() : "pending";
       if (st === "accepted" || st === "rejected" || st === "expired"){
@@ -3063,6 +3073,8 @@ function render(){
     + '<div class="row" style="margin-bottom:8px;gap:8px"><button' + dis + ' onclick="fetchLogs()">Fetch Logs</button><button' + dis + ' onclick="checkUpdate()">Check Update</button>'
     + (s.appVersion ? ' <span class="chip">Laptop v' + escapeHtml(s.appVersion) + '</span>' : '')
     + (window.__latestLaptopVersion ? ' <span class="chip">Latest v' + escapeHtml(window.__latestLaptopVersion) + '</span>' : '')
+    + (s.appVersion && window.__latestLaptopVersion && compareVersions(window.__latestLaptopVersion, s.appVersion) > 0
+        ? ' <button class="primary mini"' + dis + ' onclick="checkUpdate()">Update Available</button>' : '')
     + (dLogs && dLogs.updatedAt ? ' <span class="muted small">Updated ' + escapeHtml(fmtAge(dLogs.updatedAt)) + '</span>' : '')
     + '</div>'
     + (dLogs && dLogs.logs ? '<pre class="mono small" style="max-height:200px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px;margin:0;white-space:pre-wrap;word-break:break-word">' + escapeHtml(dLogs.logs) + '</pre>' : '<p class="muted small" style="margin:0">No remote logs fetched yet.</p>')
@@ -3228,11 +3240,38 @@ function render(){
   }
 }
 
+function compareVersions(a, b){
+  const pa = String(a || "").replace(/^v/i, "").split(".").map(x => parseInt(x, 10) || 0);
+  const pb = String(b || "").replace(/^v/i, "").split(".").map(x => parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++){
+    const da = pa[i] || 0, db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+async function fetchLatestLaptopVersion(){
+  try {
+    const res = await fetch("https://github.com/rohan-js/guardpulse-laptop/releases/latest/download/manifest.json");
+    if (!res || !res.ok) return null;
+    const data = await res.json();
+    const ver = data && data.version ? String(data.version).trim() : "";
+    if (ver){
+      window.__latestLaptopVersion = ver;
+      if (SCOPE && SCOPE.deviceId && STATE) render();
+      return ver;
+    }
+  } catch (e){ /* silent background check */ }
+  return null;
+}
+
 // ------------------------------------------------------------------ boot
 $("navDevIcon").innerHTML = icon("devices", 16);
 $("pairIcon").innerHTML = icon("plus", 18);
 $("navOutIcon").innerHTML = icon("logout", 16);
 goHome();
+fetchLatestLaptopVersion();
 tryRestoreSession().then(restored => {
   if (!restored){ show("landing"); }
 });

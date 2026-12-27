@@ -5,8 +5,6 @@ using System.Text.Json;
 /// <summary>Loads <c>agent-config.json</c>. Throws FileNotFoundException / InvalidDataException on failure.</summary>
 public static class AgentConfigLoader
 {
-    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web);
-
     public static AgentConfig Load(string path)
     {
         if (!File.Exists(path))
@@ -17,7 +15,7 @@ public static class AgentConfigLoader
         AgentConfig config;
         try
         {
-            config = JsonSerializer.Deserialize<AgentConfig>(File.ReadAllText(path), Options)
+            config = JsonSerializer.Deserialize(File.ReadAllText(path), CoreWebJsonContext.Default.AgentConfig)
                      ?? throw new InvalidDataException($"agent-config.json at {path} is empty.");
         }
         catch (JsonException ex)

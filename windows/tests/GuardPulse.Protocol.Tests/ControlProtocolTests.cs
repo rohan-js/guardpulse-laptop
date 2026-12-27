@@ -876,5 +876,26 @@ public class ControlProtocolTests
         Assert.Equal("devices/d1/control/v2/strictFocus", FirebasePaths.DeviceControlV2StrictFocus("d1"));
         Assert.Equal("devices/d1/control/v2/guardFlags", FirebasePaths.DeviceControlV2GuardFlags("d1"));
         Assert.Equal("devices/d1/control/v2/bonus", FirebasePaths.DeviceControlV2Bonus("d1"));
+        Assert.Equal("devices/d1/control/v2/schedule", FirebasePaths.DeviceControlV2Schedule("d1"));
+        Assert.Equal("devices/d1/control/v2/budget", FirebasePaths.DeviceControlV2Budget("d1"));
+        Assert.Equal("devices/d1/control/v2/contentFilter", FirebasePaths.DeviceControlV2ContentFilter("d1"));
+        Assert.Equal("devices/d1/control/v2/allowlist", FirebasePaths.DeviceControlV2Allowlist("d1"));
+        Assert.Equal("devices/d1/control/v2/customBlockedDomains", FirebasePaths.DeviceControlV2CustomBlockedDomains("d1"));
+        Assert.Equal("devices/d1/e2ee/keys", FirebasePaths.DeviceE2eeKeys("d1"));
+        Assert.Equal("users/u1/pushTokens", FirebasePaths.UserPushTokens("u1"));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(240, 240)]
+    [InlineData(241, 0)]
+    [InlineData(1440, 0)]
+    [InlineData(-5, 0)]
+    public void ParseGuardFlags_ClampsPomodoroMinutesTo240(int input, int expected)
+    {
+        var json = WithControlField($"\"guardFlags\": {{ \"pomodoroMinutes\": {input} }}");
+        var snapshot = ParseOk(json).Snapshot!;
+        Assert.NotNull(snapshot.GuardFlags);
+        Assert.Equal(expected, snapshot.GuardFlags!.PomodoroMinutes);
     }
 }

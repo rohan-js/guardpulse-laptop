@@ -1,0 +1,46 @@
+{
+  "description": "Unpadded RFC 4648 section 5 base64url encoding vectors for PackageKeys (Windows exe paths, virtual IDs, domains)",
+  "encoding": "RFC4648-base64url-unpadded",
+  "vectors": [
+    {
+      "kind": "windowsExe",
+      "raw": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "encoded": "QzpcUHJvZ3JhbSBGaWxlc1xHb29nbGVcQ2hyb21lXEFwcGxpY2F0aW9uXGNocm9tZS5leGU"
+    },
+    {
+      "kind": "windowsExe",
+      "raw": "C:\\Users\\Kid\\AppData\\Local\\Roblox\\Versions\\version-abc123\\RobloxPlayerBeta.exe",
+      "encoded": "QzpcVXNlcnNcS2lkXEFwcERhdGFcTG9jYWxcUm9ibG94XFZlcnNpb25zXHZlcnNpb24tYWJjMTIzXFJvYmxveFBsYXllckJldGEuZXhl"
+    },
+    {
+      "kind": "windowsExe",
+      "raw": "C:\\Windows\\System32\\Taskmgr.exe",
+      "encoded": "QzpcV2luZG93c1xTeXN0ZW0zMlxUYXNrbWdyLmV4ZQ"
+    },
+    {
+      "kind": "virtualPolicy",
+      "raw": "guardpulse.windows.taskmgr",
+      "encoded": "Z3VhcmRwdWxzZS53aW5kb3dzLnRhc2ttZ3I"
+    },
+    {
+      "kind": "virtualPolicy",
+      "raw": "com.guardpulse.policy.settings_apps",
+      "encoded": "Y29tLmd1YXJkcHVsc2UucG9saWN5LnNldHRpbmdzX2FwcHM"
+    },
+    {
+      "kind": "domain",
+      "raw": "youtube.com",
+      "encoded": "eW91dHViZS5jb20"
+    },
+    {
+      "kind": "domain",
+      "raw": "music.youtube.com",
+      "encoded": "bXVzaWMueW91dHViZS5jb20"
+    },
+    {
+      "kind": "domainPath",
+      "raw": "youtube.com/shorts",
+      "encoded": "eW91dHViZS5jb20vc2hvcnRz"
+    }
+  ]
+}

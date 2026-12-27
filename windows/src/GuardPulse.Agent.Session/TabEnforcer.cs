@@ -4,11 +4,10 @@ using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
 /// <summary>
-/// Closes the SELECTED tab of a browser window through UI Automation: find the tab
-/// strip's selected TabItem, locate its per-tab "Close tab" button child, invoke it.
-/// Falls back to WindowPattern.Close() for single-tab/PWA windows or focus-and-Ctrl+W
-/// for pinned tabs that have no per-tab close button.
+/// Legacy UI Automation tab closer/redirector. Retained as an optional fallback
+/// until <c>GuardPulse.NativeHost</c> replaces UIA-based tab enforcement.
 /// </summary>
+[Obsolete("Legacy UIA fallback; replaced by GuardPulse.NativeHost when installed.")]
 internal static class TabEnforcer
 {
     /// <summary>Attempts to redirect the active tab of a foreground browser window

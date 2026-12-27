@@ -5,7 +5,6 @@ using GuardPulse.Protocol;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 /// <summary>
 /// Uninstall gate: makes removing GuardPulse require the parent PIN. The service
@@ -26,11 +25,6 @@ public sealed class UninstallGate
     private static readonly TimeSpan AttemptWindow = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan BaseRejectionMs = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan MaxRejectionMs = TimeSpan.FromMinutes(15);
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
 
     private readonly string stateDirectory;
     private readonly TimeProvider time;
@@ -63,7 +57,7 @@ public sealed class UninstallGate
                     Version = version,
                     UpdatedAtMs = this.time.GetUtcNow().ToUnixTimeMilliseconds(),
                 },
-                JsonOptions));
+                CoreIgnoreNullJsonContext.Default.PinFile));
         }
     }
 
@@ -117,7 +111,7 @@ public sealed class UninstallGate
             PinFile? pin = null;
             try
             {
-                pin = JsonSerializer.Deserialize<PinFile>(File.ReadAllText(this.PinFilePath), JsonOptions);
+                pin = JsonSerializer.Deserialize(File.ReadAllText(this.PinFilePath), CoreIgnoreNullJsonContext.Default.PinFile);
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {
@@ -155,7 +149,7 @@ public sealed class UninstallGate
         {
             try
             {
-                var permit = JsonSerializer.Deserialize<PermitFile>(File.ReadAllText(this.PermitFilePath), JsonOptions);
+                var permit = JsonSerializer.Deserialize(File.ReadAllText(this.PermitFilePath), CoreIgnoreNullJsonContext.Default.PermitFile);
                 return permit is { } p
                     && this.time.GetUtcNow().ToUnixTimeMilliseconds() - p.IssuedAtMs <= (long)PermitTtl.TotalMilliseconds;
             }
@@ -183,7 +177,7 @@ public sealed class UninstallGate
                 IssuedAtMs = nowMs,
                 Nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
             },
-            JsonOptions));
+            CoreIgnoreNullJsonContext.Default.PermitFile));
     }
 
     private void ExtendRejection(AttemptsFile attempts, long nowMs)
@@ -199,7 +193,7 @@ public sealed class UninstallGate
     {
         try
         {
-            return JsonSerializer.Deserialize<AttemptsFile>(File.ReadAllText(this.AttemptsFilePath), JsonOptions) ?? new AttemptsFile();
+            return JsonSerializer.Deserialize(File.ReadAllText(this.AttemptsFilePath), CoreIgnoreNullJsonContext.Default.AttemptsFile) ?? new AttemptsFile();
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -209,7 +203,7 @@ public sealed class UninstallGate
 
     private void WriteAttempts(AttemptsFile attempts)
     {
-        AtomicFile.WriteAllText(this.AttemptsFilePath, JsonSerializer.Serialize(attempts, JsonOptions));
+        AtomicFile.WriteAllText(this.AttemptsFilePath, JsonSerializer.Serialize(attempts, CoreIgnoreNullJsonContext.Default.AttemptsFile));
     }
 
     private void TryDelete(string path)
@@ -226,7 +220,7 @@ public sealed class UninstallGate
         }
     }
 
-    private sealed class PinFile
+    internal sealed class PinFile
     {
         public string Salt { get; set; } = string.Empty;
 
@@ -239,14 +233,14 @@ public sealed class UninstallGate
         public long UpdatedAtMs { get; set; }
     }
 
-    private sealed class PermitFile
+    internal sealed class PermitFile
     {
         public long IssuedAtMs { get; set; }
 
         public string Nonce { get; set; } = string.Empty;
     }
 
-    private sealed class AttemptsFile
+    internal sealed class AttemptsFile
     {
         public List<long> Attempts { get; set; } = new();
 

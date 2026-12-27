@@ -63,14 +63,14 @@ public class DpapiSecretStoreTests
     }
 
     [Fact]
-    public void Mirror_IsWrittenOnFirstSave()
+    public void LocalMachineMirror_IsNotWrittenOnSave()
     {
         try
         {
             var store = Create();
             store.Set("pairing.deviceId", "device-a");
             Assert.True(File.Exists(PrimaryPath), "primary blob should exist");
-            Assert.True(File.Exists(MirrorPath), "mirror blob should exist");
+            Assert.False(File.Exists(MirrorPath), "insecure LocalMachine mirror blob must NOT be written");
         }
         finally
         {
@@ -82,7 +82,7 @@ public class DpapiSecretStoreTests
     }
 
     [Fact]
-    public void CorruptedPrimary_IsRestoredFromMirror()
+    public void CorruptedPrimary_StartsEmptyWithoutMirrorLeak()
     {
         try
         {
@@ -90,16 +90,11 @@ public class DpapiSecretStoreTests
             store.Set("pairing.deviceId", "device-a");
             store.Set("auth.refreshToken", "token-1");
 
-            // Simulate a dirty shutdown tearing the primary write: garbage bytes.
             File.WriteAllBytes(PrimaryPath, Encoding.UTF8.GetBytes("corrupted-not-a-dpapi-blob"));
 
             var recovered = Create();
-            Assert.Equal("device-a", recovered.Get("pairing.deviceId"));
-            Assert.Equal("token-1", recovered.Get("auth.refreshToken"));
-
-            // The primary must also have been rewritten so later loads are clean.
-            var again = Create();
-            Assert.Equal("device-a", again.Get("pairing.deviceId"));
+            Assert.Null(recovered.Get("pairing.deviceId"));
+            Assert.Null(recovered.Get("auth.refreshToken"));
         }
         finally
         {
@@ -111,7 +106,7 @@ public class DpapiSecretStoreTests
     }
 
     [Fact]
-    public void DeletedPrimary_IsRestoredFromMirror()
+    public void DeletedPrimary_StartsEmptyWithoutMirrorLeak()
     {
         try
         {
@@ -122,8 +117,8 @@ public class DpapiSecretStoreTests
             File.Delete(PrimaryPath);
 
             var recovered = Create();
-            Assert.Equal("device-b", recovered.Get("pairing.deviceId"));
-            Assert.Equal("123456", recovered.Get("pairing.code"));
+            Assert.Null(recovered.Get("pairing.deviceId"));
+            Assert.Null(recovered.Get("pairing.code"));
         }
         finally
         {

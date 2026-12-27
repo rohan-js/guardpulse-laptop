@@ -1,0 +1,505 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/v2/control-snapshot.schema.json",
+  "title": "GuardPulse ControlSnapshotV2",
+  "description": "Single-source-of-truth schema for devices/{deviceId}/control/v2 covering V2 core and additive V2.1 laptop fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "revisionId",
+    "safeMode"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 2
+    },
+    "revisionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "updatedAt": {
+      "type": ["integer", "null"]
+    },
+    "updatedBy": {
+      "type": ["string", "null"]
+    },
+    "apps": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/ControlAppRule"
+      }
+    },
+    "modes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ControlMode"
+      }
+    },
+    "activeMode": {
+      "oneOf": [
+        { "$ref": "#/$defs/ControlActiveMode" },
+        { "type": "null" }
+      ]
+    },
+    "safeMode": {
+      "$ref": "#/$defs/ControlSafeMode"
+    },
+    "pin": {
+      "oneOf": [
+        { "$ref": "#/$defs/ControlPin" },
+        { "type": "null" }
+      ]
+    },
+    "schedule": {
+      "$ref": "#/$defs/ControlSchedule"
+    },
+    "budget": {
+      "$ref": "#/$defs/ControlBudget"
+    },
+    "contentFilter": {
+      "$ref": "#/$defs/ControlContentFilter"
+    },
+    "allowlist": {
+      "$ref": "#/$defs/ControlAllowlist"
+    },
+    "customBlockedDomains": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 253,
+        "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}(/[A-Za-z0-9\\-_.?=&/]*)?$"
+      }
+    },
+    "exemptAdmins": {
+      "$ref": "#/$defs/ToggleFlag"
+    },
+    "disableTaskManager": {
+      "$ref": "#/$defs/ToggleFlag"
+    },
+    "autoModes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ControlAutoModeRule"
+      }
+    },
+    "siteRules": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/ControlSiteRule"
+      }
+    },
+    "strictFocus": {
+      "$ref": "#/$defs/ControlStrictFocus"
+    },
+    "guardFlags": {
+      "$ref": "#/$defs/ControlGuardFlags"
+    },
+    "bonus": {
+      "$ref": "#/$defs/ControlBonusGrants"
+    }
+  },
+  "$defs": {
+    "ToggleFlag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ControlAppRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packageKey", "packageName", "manualBlocked"],
+      "properties": {
+        "packageKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "packageName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "manualBlocked": {
+          "type": "boolean"
+        },
+        "dailyLimitMinutes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "sessionLimitMinutes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "updatedAt": {
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "ControlMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modeId", "name"],
+      "properties": {
+        "modeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "apps": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ControlAppRule"
+          }
+        },
+        "createdAt": {
+          "type": ["integer", "null"]
+        },
+        "updatedAt": {
+          "type": ["integer", "null"]
+        },
+        "updatedBy": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "ControlActiveMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modeId"],
+      "properties": {
+        "modeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modeName": {
+          "type": ["string", "null"]
+        },
+        "activatedAt": {
+          "type": ["integer", "null"]
+        },
+        "updatedBy": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "ControlSafeMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "until"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "until": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "startedAt": {
+          "type": ["integer", "null"]
+        },
+        "startedBy": {
+          "type": ["string", "null"]
+        },
+        "updatedAt": {
+          "type": ["integer", "null"]
+        },
+        "updatedBy": {
+          "type": ["string", "null"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": false } }
+          },
+          "then": {
+            "properties": { "until": { "const": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } }
+          },
+          "then": {
+            "required": ["startedAt"],
+            "properties": {
+              "until": { "minimum": 1 },
+              "startedAt": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "ControlPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["salt", "hash"],
+      "properties": {
+        "salt": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "version": {
+          "type": "integer",
+          "enum": [1, 2]
+        },
+        "algorithm": {
+          "type": ["string", "null"],
+          "enum": ["PBKDF2WithHmacSHA256", null]
+        },
+        "iterations": {
+          "type": ["integer", "null"],
+          "minimum": 210000,
+          "maximum": 1000000
+        },
+        "updatedAt": {
+          "type": ["integer", "null"]
+        },
+        "updatedBy": {
+          "type": ["string", "null"]
+        }
+      },
+      "if": {
+        "properties": { "version": { "const": 2 } },
+        "required": ["version"]
+      },
+      "then": {
+        "required": ["algorithm", "iterations"],
+        "properties": {
+          "algorithm": { "const": "PBKDF2WithHmacSHA256" },
+          "iterations": {
+            "type": "integer",
+            "minimum": 210000,
+            "maximum": 1000000
+          }
+        }
+      }
+    },
+    "ControlTimeWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startMinute", "endMinute"],
+      "properties": {
+        "startMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "endMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        }
+      }
+    },
+    "ControlSchedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "startMinute", "endMinute"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "startMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "endMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "weeklyWindows": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "mon": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "tue": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "wed": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "thu": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "fri": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "sat": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } },
+            "sun": { "type": "array", "items": { "$ref": "#/$defs/ControlTimeWindow" } }
+          }
+        }
+      }
+    },
+    "ControlBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dailyLimitMinutes"],
+      "properties": {
+        "dailyLimitMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        }
+      }
+    },
+    "ControlContentFilter": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "social": { "type": "boolean", "default": false },
+        "gambling": { "type": "boolean", "default": false },
+        "adult": { "type": "boolean", "default": false },
+        "gaming": { "type": "boolean", "default": false }
+      }
+    },
+    "ControlAllowlist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "ControlAutoModeRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modeId", "days", "startMinute", "endMinute"],
+      "properties": {
+        "modeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "days": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+          }
+        },
+        "startMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "endMinute": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1439
+        }
+      }
+    },
+    "ControlSiteRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain"],
+      "properties": {
+        "domain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "blocked": {
+          "type": "boolean",
+          "default": false
+        },
+        "dailyLimitMinutes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "startMinute": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "endMinute": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 1439
+        }
+      }
+    },
+    "ControlStrictFocus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "until"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "until": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "challengeRequired": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "ControlGuardFlags": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "safeSearch": { "type": "boolean", "default": false },
+        "blockPortableApps": { "type": "boolean", "default": false },
+        "blockUsbExecution": { "type": "boolean", "default": false },
+        "dnsProxy": { "type": "boolean", "default": false },
+        "pomodoroMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 240,
+          "default": 0
+        }
+      }
+    },
+    "ControlBonusGrants": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deviceBonusMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1440,
+          "default": 0
+        },
+        "appBonusMinutes": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          }
+        },
+        "dayKey": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}

@@ -55,6 +55,7 @@ object FirebasePaths {
     fun deviceStateApp(deviceId: String, packageName: String) =
         "devices/$deviceId/state/apps/${PackageKeys.encode(packageName)}"
     fun deviceStateBrowser(deviceId: String) = "devices/$deviceId/state/browser"
+    fun deviceBrowserStatePath(deviceId: String) = deviceStateBrowser(deviceId)
     fun deviceHeartbeat(deviceId: String) = "devices/$deviceId/heartbeat"
     fun deviceCommands(deviceId: String) = "devices/$deviceId/commands"
     fun deviceSecurity(deviceId: String) = "devices/$deviceId/security"
@@ -69,6 +70,7 @@ object FirebasePaths {
     fun deviceMessages(deviceId: String) = "devices/$deviceId/messages"
     fun deviceMessage(deviceId: String, messageId: String) = "devices/$deviceId/messages/$messageId"
     fun deviceCustomSites(deviceId: String) = "devices/$deviceId/customSites"
+    fun deviceCustomSitesPath(deviceId: String) = deviceCustomSites(deviceId)
     fun deviceActivity(deviceId: String) = "devices/$deviceId/activity"
     fun deviceActivityCurrent(deviceId: String) = "devices/$deviceId/activity/current"
     fun deviceActivityHistory(deviceId: String) = "devices/$deviceId/activity/history"
