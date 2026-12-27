@@ -246,7 +246,9 @@ internal sealed class EngagementSensor : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator
     {
+        [PreserveSig]
         int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out nint ppDevices);
+        [PreserveSig]
         int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
     }
 
@@ -255,6 +257,7 @@ internal sealed class EngagementSensor : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDevice
     {
+        [PreserveSig]
         int Activate(ref Guid iid, ClsCtx dwClsCtx, nint pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
     }
 
@@ -263,8 +266,11 @@ internal sealed class EngagementSensor : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioSessionManager2
     {
+        [PreserveSig]
         int GetAudioSessionControl(nint audioSessionGuid, uint streamFlags, out nint sessionControl);
+        [PreserveSig]
         int GetSimpleAudioVolume(nint audioSessionGuid, uint streamFlags, out nint audioVolume);
+        [PreserveSig]
         int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
     }
 
@@ -273,7 +279,9 @@ internal sealed class EngagementSensor : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioSessionEnumerator
     {
+        [PreserveSig]
         int GetCount(out int sessionCount);
+        [PreserveSig]
         int GetSession(int sessionCount, out IAudioSessionControl session);
     }
 
@@ -289,6 +297,7 @@ internal sealed class EngagementSensor : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioMeterInformation
     {
+        [PreserveSig]
         int GetPeakValue(out float pfPeak);
     }
 }

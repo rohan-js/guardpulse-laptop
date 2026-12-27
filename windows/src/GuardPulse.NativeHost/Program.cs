@@ -40,17 +40,13 @@ internal static class Program
         var stdinToPipe = PumpStdinToPipeAsync(stdin, pipeWriter, cts.Token);
         var pipeToStdout = PumpPipeToStdoutAsync(pipeReader, stdout, cts.Token);
 
-        await Task.WhenAny(stdinToPipe, pipeToStdout).ConfigureAwait(false);
+        var completed = await Task.WhenAny(stdinToPipe, pipeToStdout).ConfigureAwait(false);
         cts.Cancel();
 
-        try
-        {
-            await Task.WhenAll(stdinToPipe, pipeToStdout).ConfigureAwait(false);
-        }
-        catch
-        {
-            // clean shutdown
-        }
+        // Do not await Task.WhenAll here: Console.OpenStandardInput().ReadAsync on Windows
+        // blocks in synchronous ReadFile ignoring CancellationToken, so waiting for stdinToPipe
+        // after the named pipe closes hangs until the browser closes stdin.
+        _ = completed.Exception;
 
         return 0;
     }

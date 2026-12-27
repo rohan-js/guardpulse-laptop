@@ -191,49 +191,112 @@ end;
 function ProcessRunning(const Image: string): Boolean;
 var
   ResultCode: Integer;
+  ProcName: string;
 begin
-  Exec(ExpandConstant('{sys}\tasklist.exe'), '/FI "IMAGENAME eq ' + Image + '" /FO CSV /NH', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ProcName := Image;
+  if (Length(ProcName) > 4) and (LowerCase(Copy(ProcName, Length(ProcName) - 3, 4)) = '.exe') then
+    ProcName := Copy(ProcName, 1, Length(ProcName) - 4);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -Command "if (Get-Process -Name ''' + ProcName + ''' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := ResultCode = 0;
 end;
 
-procedure WaitForServiceGone;
+procedure WaitForServiceGone(const Name: string);
 var
   i: Integer;
 begin
   // Handle-exit polling: proceed as soon as the service record disappears (up to 15s).
   for i := 1 to 30 do
   begin
-    if not ServiceExists('{#ServiceName}') then Exit;
+    if not ServiceExists(Name) then Exit;
     Sleep(500);
   end;
 end;
 
 procedure WaitForProcessesGone;
 var
-  i: Integer;
+  i, ResultCode: Integer;
 begin
-  // Handle-exit polling: proceed once both agent processes exit (up to 15s).
+  // Handle-exit polling: proceed once all agent processes exit (up to 15s).
   for i := 1 to 30 do
   begin
-    if not (ProcessRunning('GuardPulse.Agent.Session.exe') or ProcessRunning('GuardPulse.Agent.Service.exe')) then Exit;
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -Command "if (Get-Process -Name ''GuardPulse.Agent.Session'',''GuardPulse.Agent.Service'',''GuardPulse.Watchdog'',''GuardPulse.Healer'',''GuardPulseHealer'',''GuardPulse.NativeHost'' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode <> 0 then Exit;
     Sleep(500);
   end;
+end;
+
+procedure RunAsSystemUnlockAndStop;
+var
+  CmdPath, DonePath, Script: string;
+  ResultCode, i: Integer;
+begin
+  // When upgrading from a locked-out 0.3.0 install, Administrators lack
+  // SERVICE_STOP/SERVICE_CHANGE_CONFIG/DELETE on the services. Run a one-shot
+  // SYSTEM scheduled task to remove healer/sentinel tasks first, reset SDDL to
+  // grant SYSTEM + Administrators full control, and stop/delete both services.
+  CmdPath := ExpandConstant('{win}\Temp\gp-upgrade-unlock.cmd');
+  DonePath := ExpandConstant('{win}\Temp\gp-upgrade-unlock.done');
+  DeleteFile(DonePath);
+
+  Script :=
+    '@echo off' + #13#10 +
+    'schtasks.exe /delete /tn GuardPulseHealer /f >nul 2>&1' + #13#10 +
+    'schtasks.exe /delete /tn GuardPulseSentinel /f >nul 2>&1' + #13#10 +
+    'sc.exe sdset {#ServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)" >nul 2>&1' + #13#10 +
+    'sc.exe sdset {#WatchdogServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)" >nul 2>&1' + #13#10 +
+    'sc.exe stop {#WatchdogServiceName} >nul 2>&1' + #13#10 +
+    'sc.exe delete {#WatchdogServiceName} >nul 2>&1' + #13#10 +
+    'sc.exe stop {#ServiceName} >nul 2>&1' + #13#10 +
+    'sc.exe delete {#ServiceName} >nul 2>&1' + #13#10 +
+    'echo ok> "' + DonePath + '"' + #13#10;
+  SaveStringToFile(CmdPath, Script, False);
+
+  Exec(ExpandConstant('{sys}\schtasks.exe'),
+    '/create /tn GuardPulseUpgradeHelper /tr "cmd.exe /c \"' + CmdPath + '\"" /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /f',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode = 0 then
+  begin
+    Exec(ExpandConstant('{sys}\schtasks.exe'),
+      '/run /tn GuardPulseUpgradeHelper',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for i := 1 to 20 do
+    begin
+      if FileExists(DonePath) then Break;
+      Sleep(500);
+    end;
+    Exec(ExpandConstant('{sys}\schtasks.exe'),
+      '/delete /tn GuardPulseUpgradeHelper /f',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  DeleteFile(CmdPath);
+  DeleteFile(DonePath);
 end;
 
 procedure StopExistingStack;
 var
   ResultCode: Integer;
 begin
+  RunAsSystemUnlockAndStop;
+  // Direct admin fallback in case schtasks was unavailable.
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseHealer /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseSentinel /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceGone('{#WatchdogServiceName}');
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone;
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone;
+  WaitForServiceGone('{#ServiceName}');
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Session.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Watchdog.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Healer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulseHealer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.NativeHost.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   WaitForProcessesGone;
 end;
 
@@ -530,10 +593,16 @@ begin
       ApplyStateDirectoryAcls;
       CleanupStaleDashboardArtifacts;
 
-      // Configure service via sc.exe
+      // Configure service via sc.exe (with Error 1073 ERROR_SERVICE_EXISTS fallback).
       Exec(ExpandConstant('{sys}\sc.exe'),
         Format('create {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ExpandConstant('{app}\GuardPulse.Agent.Service.exe'), '{#AppName}']),
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if ResultCode = 1073 then
+      begin
+        Exec(ExpandConstant('{sys}\sc.exe'),
+          Format('config {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ExpandConstant('{app}\GuardPulse.Agent.Service.exe'), '{#AppName}']),
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
       if ResultCode <> 0 then
       begin
         if not WizardSilent then
@@ -547,11 +616,11 @@ begin
       Exec(ExpandConstant('{sys}\sc.exe'),
         'failure {#ServiceName} reset= 86400 actions= restart/5000/restart/5000/restart/30000',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      // Hardened SDDL: SYSTEM full control, Authenticated Users query/read,
-      // removes SERVICE_STOP/SERVICE_CHANGE_CONFIG/DELETE from Administrators
-      // for Threat Model B self-control friction.
+      // SDDL: SYSTEM and Administrators full control (prevents Error 1073 /
+      // Access Denied lockouts on upgrades and PIN-gated uninstalls), while
+      // Authenticated Users keep read-only query access.
       Exec(ExpandConstant('{sys}\sc.exe'),
-        'sdset {#ServiceName} "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;AU)"',
+        'sdset {#ServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
       // Start the service. A first attempt can fail transiently (observed:
@@ -575,6 +644,12 @@ begin
         Exec(ExpandConstant('{sys}\sc.exe'),
           Format('create {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [ExpandConstant('{app}\GuardPulse.Watchdog.exe')]),
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        if ResultCode = 1073 then
+        begin
+          Exec(ExpandConstant('{sys}\sc.exe'),
+            Format('config {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [ExpandConstant('{app}\GuardPulse.Watchdog.exe')]),
+            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        end;
         Exec(ExpandConstant('{sys}\sc.exe'),
           'description {#WatchdogServiceName} "Device service mutual watchdog."',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -582,7 +657,7 @@ begin
           'failure {#WatchdogServiceName} reset= 86400 actions= restart/5000/restart/5000/restart/30000',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
         Exec(ExpandConstant('{sys}\sc.exe'),
-          'sdset {#WatchdogServiceName} "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;AU)"',
+          'sdset {#WatchdogServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
         Exec(ExpandConstant('{sys}\net.exe'), 'start {#WatchdogServiceName}',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -604,25 +679,26 @@ end;
 procedure StopAgentStack;
 var
   ResultCode: Integer;
-  i: Integer;
 begin
-  // Order matters: stopping the service disposes the watchdog, otherwise killing
-  // the session below would get it respawned within ~10s. Then kill the session
-  // (a standalone per-logon process that file-locks its own exe/dlls even after
-  // the service dies), then the service, then delete the service. Result codes
-  // are ignored so an already-stopped/already-gone process never aborts uninstall.
-  // Handle-exit polling (up to 15s per stage) replaces the old fixed Sleeps.
+  // Unlock and stop/delete as SYSTEM first (covers locked-out 0.3.0 machines),
+  // removing healer/sentinel tasks before touching services.
+  RunAsSystemUnlockAndStop;
+  // Direct admin fallback so an already-stopped/already-gone process never aborts uninstall.
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseHealer /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseSentinel /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceGone('{#WatchdogServiceName}');
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Session.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Watchdog.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Healer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulseHealer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.NativeHost.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   WaitForProcessesGone;
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone;
+  WaitForServiceGone('{#ServiceName}');
 end;
 
 // ---------------------------------------------------------------------------

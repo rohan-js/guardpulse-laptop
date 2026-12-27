@@ -19,15 +19,54 @@ foreach ($taskName in @("GuardPulseHealer", "GuardPulseSentinel")) {
 }
 Remove-Item -Path (Join-Path $env:SystemRoot "System32\GuardPulse") -Recurse -Force -ErrorAction SilentlyContinue
 
-# Remove watchdog service if present.
+# Remove watchdog service if present (ensure BA control if upgrading from locked-out 0.3.0).
+function Invoke-SystemUnlockAndDeleteServices {
+    $cmdPath = Join-Path $env:SystemRoot "Temp\gp-uninstall-unlock.cmd"
+    $donePath = Join-Path $env:SystemRoot "Temp\gp-uninstall-unlock.done"
+    Remove-Item -Path $donePath -Force -ErrorAction SilentlyContinue
+    $cmd = @(
+        "@echo off",
+        "schtasks.exe /delete /tn GuardPulseHealer /f >nul 2>&1",
+        "schtasks.exe /delete /tn GuardPulseSentinel /f >nul 2>&1",
+        "sc.exe sdset $ServiceName `"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)`" >nul 2>&1",
+        "sc.exe sdset $WatchdogServiceName `"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)`" >nul 2>&1",
+        "sc.exe stop $WatchdogServiceName >nul 2>&1",
+        "sc.exe delete $WatchdogServiceName >nul 2>&1",
+        "sc.exe stop $ServiceName >nul 2>&1",
+        "sc.exe delete $ServiceName >nul 2>&1",
+        "echo ok> `"$donePath`""
+    ) -join "`r`n"
+    Set-Content -Path $cmdPath -Value $cmd -Encoding ASCII -Force
+    & schtasks.exe /create /tn GuardPulseUpgradeHelper /tr "cmd.exe /c `"$cmdPath`"" /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /f 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        & schtasks.exe /run /tn GuardPulseUpgradeHelper 2>$null | Out-Null
+        for ($i = 0; $i -lt 20; $i++) {
+            if (Test-Path $donePath) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        & schtasks.exe /delete /tn GuardPulseUpgradeHelper /f 2>$null | Out-Null
+    }
+    Remove-Item -Path $cmdPath, $donePath -Force -ErrorAction SilentlyContinue
+}
+
+# Ensure Administrators have control over both services before direct stop/delete.
+& sc.exe sdset $WatchdogServiceName "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)" 2>$null | Out-Null
+& sc.exe sdset $ServiceName "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)" 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Invoke-SystemUnlockAndDeleteServices
+}
+
 $WatchdogSvc = Get-Service -Name $WatchdogServiceName -ErrorAction SilentlyContinue
 if ($WatchdogSvc) {
     Stop-Service -Name $WatchdogServiceName -Force -ErrorAction SilentlyContinue
     Get-Process -Name "GuardPulse.Watchdog" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     & sc.exe delete $WatchdogServiceName | Out-Null
+    if ($LASTEXITCODE -eq 5) {
+        Invoke-SystemUnlockAndDeleteServices
+    }
     Write-Host "Service $WatchdogServiceName deleted."
 }
-Get-Process -Name "GuardPulse.Healer" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "GuardPulse.Healer", "GuardPulseHealer", "GuardPulse.NativeHost" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 function Wait-ServiceGone {
     param([string]$Name, [int]$TimeoutSec = 15)
@@ -59,6 +98,10 @@ if ($Existing) {
         Stop-Process -Force -ErrorAction SilentlyContinue
     Wait-ProcessGone -Names @("GuardPulse.Agent.Session", "GuardPulse.Agent.Service") -TimeoutSec 15 | Out-Null
     & sc.exe delete $ServiceName | Out-Null
+    if ($LASTEXITCODE -eq 5) {
+        Invoke-SystemUnlockAndDeleteServices
+        & sc.exe delete $ServiceName 2>$null | Out-Null
+    }
     if ($LASTEXITCODE -eq 0) {
         Write-Host "Service $ServiceName deleted."
     } else {

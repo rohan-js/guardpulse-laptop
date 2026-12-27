@@ -301,7 +301,8 @@ public sealed class TpmStateSeal
         try
         {
             var provider = new CngProvider(TpmProviderName);
-            using var rsa = OpenOrCreateTpmRsaKey(provider);
+            using var key = OpenOrCreateTpmRsaKey(provider);
+            using var rsa = new RSACng(key);
             return rsa.Encrypt(plaintext, RSAEncryptionPadding.OaepSHA256);
         }
         catch (Exception ex)
@@ -334,11 +335,11 @@ public sealed class TpmStateSeal
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static RSACng OpenOrCreateTpmRsaKey(CngProvider provider)
+    private static CngKey OpenOrCreateTpmRsaKey(CngProvider provider)
     {
         if (CngKey.Exists(TpmKeyName, provider))
         {
-            return new RSACng(CngKey.Open(TpmKeyName, provider));
+            return CngKey.Open(TpmKeyName, provider);
         }
 
         var creation = new CngKeyCreationParameters
@@ -348,8 +349,7 @@ public sealed class TpmStateSeal
             KeyUsage = CngKeyUsages.Decryption,
         };
         creation.Parameters.Add(new CngProperty("Length", BitConverter.GetBytes(2048), CngPropertyOptions.None));
-        var key = CngKey.Create(CngAlgorithm.Rsa, TpmKeyName, creation);
-        return new RSACng(key);
+        return CngKey.Create(CngAlgorithm.Rsa, TpmKeyName, creation);
     }
 
     private static byte[] DpapiProtect(byte[] data)
@@ -382,7 +382,7 @@ public sealed class TpmStateSeal
         var input = ToBlob(data);
         try
         {
-            if (!CryptUnprotectData(ref input, out _, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var output))
+            if (!CryptUnprotectData(ref input, out var desc, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var output))
             {
                 throw new CryptographicException($"CryptUnprotectData failed with error {Marshal.GetLastWin32Error()}.");
             }
@@ -393,6 +393,11 @@ public sealed class TpmStateSeal
             }
             finally
             {
+                if (desc != IntPtr.Zero)
+                {
+                    LocalFree(desc);
+                }
+
                 LocalFree(output.Data);
             }
         }

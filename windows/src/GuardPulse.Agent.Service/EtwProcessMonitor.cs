@@ -197,12 +197,7 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
         finally
         {
             _etwActive = false;
-            if (_traceHandle != INVALID_PROCESSTRACE_HANDLE)
-            {
-                try { CloseTrace(_traceHandle); } catch { }
-                _traceHandle = INVALID_PROCESSTRACE_HANDLE;
-            }
-
+            CloseTraceHandle();
             FreeSelfHandle();
 
             if (!_disposed && _cts is { IsCancellationRequested: false })
@@ -230,25 +225,51 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
             return;
         }
 
-        var gch = GCHandle.FromIntPtr(record->UserContext);
-        if (gch.Target is not EtwProcessMonitor monitor || monitor._disposed)
-        {
-            return;
-        }
-
         try
         {
-            var data = record->UserData;
-            var len = record->UserDataLength;
-            // ProcessStart v0-v3 layout begins with: ProcessID (uint32), CreateTime (uint64), ParentProcessID (uint32), SessionID (uint32)
-            if (data == null || len < 20)
+            var gch = GCHandle.FromIntPtr(record->UserContext);
+            if (gch.Target is not EtwProcessMonitor monitor || monitor._disposed)
             {
                 return;
             }
 
-            var pid = unchecked((int)*(uint*)data);
-            var parentPid = unchecked((int)*(uint*)((byte*)data + 12));
-            var sessionId = unchecked((int)*(uint*)((byte*)data + 16));
+            var data = record->UserData;
+            var len = record->UserDataLength;
+            if (data == null)
+            {
+                return;
+            }
+
+            var version = record->EventHeader.EventDescriptor.Version;
+            int pid;
+            int parentPid;
+            int sessionId;
+            if (version == 0)
+            {
+                // ProcessStart v0: ProcessID (uint32, 0), CreateTime (uint64, 4), ParentProcessID (uint32, 12), SessionID (uint32, 16)
+                if (len < 20)
+                {
+                    return;
+                }
+
+                pid = unchecked((int)*(uint*)data);
+                parentPid = unchecked((int)*(uint*)((byte*)data + 12));
+                sessionId = unchecked((int)*(uint*)((byte*)data + 16));
+            }
+            else
+            {
+                // ProcessStart v1+: accounts for 8-byte ProcessSequenceNumber shift:
+                // ProcessID (uint32, 0), ParentProcessID (uint32, 20), SessionID (uint32, 32)
+                if (len < 36)
+                {
+                    return;
+                }
+
+                pid = unchecked((int)*(uint*)data);
+                parentPid = unchecked((int)*(uint*)((byte*)data + 20));
+                sessionId = unchecked((int)*(uint*)((byte*)data + 32));
+            }
+
             string? imageName = TryExtractImageName(data, len);
             monitor.RaiseProcessStarted(pid, parentPid, sessionId, imageName);
         }
@@ -368,6 +389,21 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
         }
     }
 
+    private void CloseTraceHandle()
+    {
+        ulong handle;
+        lock (_gate)
+        {
+            handle = _traceHandle;
+            _traceHandle = INVALID_PROCESSTRACE_HANDLE;
+        }
+
+        if (handle != INVALID_PROCESSTRACE_HANDLE)
+        {
+            try { CloseTrace(handle); } catch { }
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -382,12 +418,7 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
 
         try { _cts?.Cancel(); } catch { }
         StopSessionHandle();
-
-        if (_traceHandle != INVALID_PROCESSTRACE_HANDLE)
-        {
-            try { CloseTrace(_traceHandle); } catch { }
-            _traceHandle = INVALID_PROCESSTRACE_HANDLE;
-        }
+        CloseTraceHandle();
 
         try
         {
@@ -398,7 +429,8 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
             // best-effort shutdown
         }
 
-        FreeSelfHandle();
+        // _selfHandle is intentionally freed ONLY in ProcessTraceWorker's finally block
+        // so an in-flight [UnmanagedCallersOnly] callback can never observe a freed GCHandle.
         _cts?.Dispose();
         _cts = null;
     }
@@ -421,7 +453,7 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
         uint timeout,
         IntPtr enableParameters);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ulong OpenTraceW(ref EVENT_TRACE_LOGFILEW logfile);
 
     [DllImport("advapi32.dll")]
@@ -567,8 +599,8 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
         public uint ProcessTraceMode;
         public uint CurrentEvent_Header_Size;
         public uint CurrentEvent_Header_Other;
-        // Padding to match native EVENT_TRACE size (x64)
-        public fixed byte CurrentEventPad[112];
+        // Padding to match native EVENT_TRACE size (88 bytes total on x64; EventRecordCallback @ 424, Context @ 440, struct size 448)
+        public fixed byte CurrentEventPad[80];
         public TRACE_LOGFILE_HEADER LogfileHeader;
         public IntPtr BufferCallback;
         public uint BufferSize;

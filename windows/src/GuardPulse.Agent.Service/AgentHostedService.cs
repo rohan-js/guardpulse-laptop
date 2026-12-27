@@ -2388,15 +2388,6 @@ public sealed partial class AgentHostedService(
 
         var currentVersion = typeof(AgentHostedService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
         var now = NowMs();
-        UpdateChecker.WriteRollbackMetadata(_stateDir, new UpdateChecker.RollbackMetadata
-        {
-            PreviousVersion = currentVersion,
-            TargetVersion = currentVersion,
-            PreviousBinaryDir = AppContext.BaseDirectory,
-            InitiatedAtMs = now,
-            HealthCheckDeadlineMs = now + UpdateChecker.DefaultHealthCheckWindowSeconds * 1000L,
-            HealthCheckPassed = false,
-        });
 
         var checker = new UpdateChecker();
         var result = await checker.CheckAndApplyAsync(manifestUrl, currentVersion, _ct);
@@ -2413,7 +2404,7 @@ public sealed partial class AgentHostedService(
                 HealthCheckPassed = false,
             });
         }
-        else if (result.Status is UpdateCheckStatus.UpToDate or UpdateCheckStatus.NotConfigured)
+        else
         {
             UpdateChecker.ClearRollbackMetadata(_stateDir);
         }

@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 
 namespace GuardPulse.Agent.Service;
 
-internal sealed class ProcessSuspender
+internal sealed class ProcessSuspender : IDisposable
 {
     /// <summary>Process names that must never be suspended (would destabilize the OS/shell).</summary>
     private static readonly HashSet<string> NeverSuspendNames = new(StringComparer.OrdinalIgnoreCase)
@@ -204,7 +204,23 @@ internal sealed class ProcessSuspender
                     _logger.LogWarning(
                         "Externally resumed process detected: pid {Pid} ({AppKey}) has active non-suspended thread(s); re-suspending",
                         entry.Process.Id, entry.AppKey);
-                    _ = NativeMethods.NtSuspendProcess(entry.Handle.DangerousGetHandle());
+                    var added = false;
+                    try
+                    {
+                        entry.Handle.DangerousAddRef(ref added);
+                        _ = NativeMethods.NtSuspendProcess(entry.Handle.DangerousGetHandle());
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // handle already disposed concurrently
+                    }
+                    finally
+                    {
+                        if (added)
+                        {
+                            entry.Handle.DangerousRelease();
+                        }
+                    }
                 }
             }
             catch
@@ -640,9 +656,25 @@ internal sealed class ProcessSuspender
                 }
                 else
                 {
-                    var status = NativeMethods.NtResumeProcess(entry.Handle.DangerousGetHandle());
-                    if (status == 0) resumed = true;
-                    else _logger.LogWarning("NtResumeProcess failed for pid {Pid} (status 0x{Status:X8})", entry.Process.Id, status);
+                    var added = false;
+                    try
+                    {
+                        entry.Handle.DangerousAddRef(ref added);
+                        var status = NativeMethods.NtResumeProcess(entry.Handle.DangerousGetHandle());
+                        if (status == 0) resumed = true;
+                        else _logger.LogWarning("NtResumeProcess failed for pid {Pid} (status 0x{Status:X8})", entry.Process.Id, status);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // handle already disposed concurrently
+                    }
+                    finally
+                    {
+                        if (added)
+                        {
+                            entry.Handle.DangerousRelease();
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -821,6 +853,26 @@ internal sealed class ProcessSuspender
                     entry.Handle.Dispose();
                     entry.Process.Dispose();
                 }
+            }
+        }
+    }
+
+    public void Dispose() => DisposeJobHandles();
+
+    public void DisposeJobHandles()
+    {
+        List<IntPtr> handles;
+        lock (_gate)
+        {
+            handles = [.. _jobHandlesByApp.Values];
+            _jobHandlesByApp.Clear();
+        }
+
+        foreach (var handle in handles)
+        {
+            if (handle != IntPtr.Zero)
+            {
+                try { NativeMethods.CloseHandle(handle); } catch { }
             }
         }
     }

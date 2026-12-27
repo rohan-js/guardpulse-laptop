@@ -568,6 +568,7 @@ internal sealed unsafe class WfpController : IDisposable
         public uint numFilterConditions;
         public IntPtr filterCondition;
         public FWPM_ACTION0 action;
+        private uint _rawContextPad;
         public Guid rawContext;
         public IntPtr reserved;
         public ulong filterId;

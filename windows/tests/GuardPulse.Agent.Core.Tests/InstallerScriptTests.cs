@@ -47,7 +47,47 @@ public sealed class InstallerScriptTests
         Assert.DoesNotContain("StripUninstallerMetadata", text, StringComparison.Ordinal);
         Assert.DoesNotContain("RegWriteDWordValue(HKLM, UninstallKey, 'SystemComponent'", text, StringComparison.Ordinal);
         IndexOfOrThrow(text, "CleanupLegacyHiddenUninstaller");
-        IndexOfOrThrow(text, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;AU)");
+    }
+
+    [Fact]
+    public void ServiceSddlGrantsAdministratorsControl()
+    {
+        var text = ScriptText.Value;
+
+        const string syOnlySddl =
+            "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;AU)";
+        Assert.DoesNotContain(syOnlySddl, text, StringComparison.Ordinal);
+
+        var sdsetLines = text.Split('\n')
+            .Where(line => line.Contains("sdset ", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        Assert.NotEmpty(sdsetLines);
+        Assert.All(sdsetLines, line => Assert.Contains(";;;BA)", line, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void InstallerHandlesError1073WithScConfigFallbackAndUpgradeHelper()
+    {
+        var text = ScriptText.Value;
+
+        IndexOfOrThrow(text, "1073");
+        IndexOfOrThrow(text, "config {#ServiceName}");
+        IndexOfOrThrow(text, "GuardPulseUpgradeHelper");
+    }
+
+    [Fact]
+    public void StopExistingStackKillsNativeHostAndStopsScheduledTasks()
+    {
+        var text = ScriptText.Value;
+
+        var stopIdx = IndexOfOrThrow(text, "procedure StopExistingStack;");
+        var endIdx = IndexOfOrThrow(text, "procedure RemoveStaleInstall;", stopIdx);
+        var stopBody = text[stopIdx..endIdx];
+
+        Assert.Contains("GuardPulse.NativeHost.exe", stopBody, StringComparison.Ordinal);
+        Assert.Contains("schtasks.exe", stopBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("GuardPulseHealer", stopBody, StringComparison.Ordinal);
+        Assert.Contains("GuardPulseSentinel", stopBody, StringComparison.Ordinal);
     }
 
     [Fact]

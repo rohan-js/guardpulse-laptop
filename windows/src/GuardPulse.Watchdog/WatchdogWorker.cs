@@ -18,7 +18,7 @@ internal partial class WatchdogJsonContext : JsonSerializerContext
 }
 
 internal sealed record WatchdogPingMessage(string T);
-internal sealed record WatchdogPongMessage(string T, bool Ok, int Pid, long UptimeMs);
+internal sealed record WatchdogPongMessage(string T, bool Ok, int Pid, long UptimeMs, string? Version = null);
 internal sealed record WatchdogEventRecord(string Type, string Message, long TimestampMs);
 
 public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundService
@@ -43,13 +43,13 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         {
             try
             {
-                var pipeHealthy = await PingServicePipeAsync(stoppingToken).ConfigureAwait(false);
+                var (pipeHealthy, serviceVersion) = await PingServicePipeAsync(stoppingToken).ConfigureAwait(false);
                 var scmRunning = IsServiceRunning(TargetServiceName);
 
                 if (pipeHealthy && scmRunning)
                 {
                     _consecutiveUnhealthy = 0;
-                    HandleRollbackHealthPass();
+                    HandleRollbackHealthPass(serviceVersion);
                 }
                 else
                 {
@@ -86,7 +86,7 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         }
     }
 
-    private async Task<bool> PingServicePipeAsync(CancellationToken ct)
+    private async Task<(bool Healthy, string? Version)> PingServicePipeAsync(CancellationToken ct)
     {
         try
         {
@@ -104,19 +104,25 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             var replyLine = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(replyLine))
             {
-                return false;
+                return (false, null);
             }
 
             var pong = JsonSerializer.Deserialize(replyLine, WatchdogJsonContext.Default.WatchdogPongMessage);
-            return pong is { Ok: true };
+            if (pong is not { Ok: true })
+            {
+                return (false, null);
+            }
+
+            var version = !string.IsNullOrWhiteSpace(pong.Version) ? pong.Version : TryReadProcessVersion(pong.Pid);
+            return (true, version);
         }
         catch
         {
-            return false;
+            return (false, null);
         }
     }
 
-    private void HandleRollbackHealthPass()
+    private void HandleRollbackHealthPass(string? serviceVersion)
     {
         var meta = UpdateChecker.ReadRollbackMetadata(_stateDir);
         if (meta is null || meta.HealthCheckPassed)
@@ -124,10 +130,69 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             return;
         }
 
-        // Service answered healthy on the mutual watchdog pipe; clear rollback window.
+        if (!string.IsNullOrWhiteSpace(meta.TargetVersion) &&
+            !VersionMatchesTarget(serviceVersion, meta.TargetVersion))
+        {
+            logger.LogDebug(
+                "Skipping rollback clear: responding service version {ActualVersion} does not yet match target {TargetVersion}",
+                serviceVersion ?? "unknown", meta.TargetVersion);
+            return;
+        }
+
+        // Service answered healthy on the mutual watchdog pipe with target version; clear rollback window.
         UpdateChecker.ClearRollbackMetadata(_stateDir);
         logger.LogInformation("OTA health check passed for version {TargetVersion}; cleared rollback metadata",
             meta.TargetVersion);
+    }
+
+    private static string? TryReadProcessVersion(int pid)
+    {
+        if (pid <= 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            var exePath = proc.MainModule?.FileName;
+            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            {
+                return null;
+            }
+
+            var info = FileVersionInfo.GetVersionInfo(exePath);
+            return !string.IsNullOrWhiteSpace(info.FileVersion) ? info.FileVersion : info.ProductVersion;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool VersionMatchesTarget(string? actualVersion, string targetVersion)
+    {
+        if (string.IsNullOrWhiteSpace(actualVersion))
+        {
+            return false;
+        }
+
+        return string.Equals(NormalizeVersion(actualVersion), NormalizeVersion(targetVersion), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeVersion(string raw)
+    {
+        var trimmed = raw.Trim().TrimStart('v', 'V');
+        var plusIdx = trimmed.IndexOf('+');
+        if (plusIdx >= 0) trimmed = trimmed[..plusIdx];
+        var dashIdx = trimmed.IndexOf('-');
+        if (dashIdx >= 0) trimmed = trimmed[..dashIdx];
+        if (Version.TryParse(trimmed, out var parsed))
+        {
+            return $"{parsed.Major}.{parsed.Minor}.{(parsed.Build >= 0 ? parsed.Build : 0)}";
+        }
+
+        return trimmed;
     }
 
     private void HandleRollbackCheck()

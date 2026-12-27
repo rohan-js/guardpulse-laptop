@@ -6,7 +6,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <RootNamespace>GuardPulse.Healer</RootNamespace>
     <OutputType>Exe</OutputType>
-    <AssemblyName>GuardPulseHealer</AssemblyName>
+    <AssemblyName>GuardPulse.Healer</AssemblyName>
     <Product>GuardPulse Healer</Product>
     <Description>Native compiled scheduled-task healer replacing sentinel.ps1</Description>
   </PropertyGroup>
