@@ -9,6 +9,9 @@
 #ifndef AppVersionCode
 #define AppVersionCode "46"
 #endif
+#ifndef ChromiumExtensionOrigin
+#define ChromiumExtensionOrigin ""
+#endif
 #define AppName "Device Service"
 #define ServiceName "GuardPulseDeviceService"
 #define WatchdogServiceName "GuardPulseWatchdogService"
@@ -39,6 +42,7 @@ WizardStyle=modern
 SolidCompression=yes
 Compression=lzma2/max
 DisableProgramGroupPage=yes
+UsedUserAreasWarning=no
 UninstallDisplayIcon={app}\GuardPulse.Agent.Session.exe
 ; Neutral version metadata on the setup exe and uninstaller.
 VersionInfoDescription=System service
@@ -59,9 +63,9 @@ FinishedLabelNoIcons=Setup has finished installing Device Service.%n%nIMPORTANT:
 [Files]
 Source: "publish\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "agent-config.template.json"; DestDir: "{app}"; Flags: ignoreversion
-; Self-repair sentinel: deployed OUTSIDE {app} (System32\GuardPulse) so it
-; survives deletion of the app directory; registered as a hidden SYSTEM task.
-Source: "sentinel.ps1"; DestDir: "{sys}\GuardPulse"; Flags: ignoreversion
+; Legacy self-repair sentinel: deployed OUTSIDE {app} (System32\GuardPulse)
+; only when GuardPulse.Healer.exe is absent from the published payload.
+Source: "sentinel.ps1"; DestDir: "{sys}\GuardPulse"; Flags: ignoreversion; Check: ShouldInstallLegacySentinel
 
 [UninstallDelete]
 ; Removes runtime-created files (agent-config.json, local logs) on uninstall.
@@ -188,18 +192,9 @@ begin
   Result := ResultCode = 0;
 end;
 
-function ProcessRunning(const Image: string): Boolean;
-var
-  ResultCode: Integer;
-  ProcName: string;
+function ShouldInstallLegacySentinel: Boolean;
 begin
-  ProcName := Image;
-  if (Length(ProcName) > 4) and (LowerCase(Copy(ProcName, Length(ProcName) - 3, 4)) = '.exe') then
-    ProcName := Copy(ProcName, 1, Length(ProcName) - 4);
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -Command "if (Get-Process -Name ''' + ProcName + ''' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := ResultCode = 0;
+  Result := not FileExists(ExpandConstant('{app}\GuardPulse.Healer.exe'));
 end;
 
 procedure WaitForServiceGone(const Name: string);
@@ -490,7 +485,12 @@ begin
     '  "description": "GuardPulse Laptop Native Messaging Host",' + #10 +
     '  "path": "' + EscapedExe + '",' + #10 +
     '  "type": "stdio",' + #10 +
+#if ChromiumExtensionOrigin != ""
+    '  "allowed_origins": ["{#ChromiumExtensionOrigin}"]' + #10 +
+#else
+    // Pass /DChromiumExtensionOrigin="chrome-extension://<id>/" to ISCC to populate allowed_origins.
     '  "allowed_origins": []' + #10 +
+#endif
     '}' + #10, False);
 
   FirefoxManifest := ExpandConstant('{app}\com.guardpulse.laptop.host.firefox.json');
@@ -500,7 +500,7 @@ begin
     '  "description": "GuardPulse Laptop Native Messaging Host",' + #10 +
     '  "path": "' + EscapedExe + '",' + #10 +
     '  "type": "stdio",' + #10 +
-    '  "allowed_extensions": ["guardpulse-laptop@guardpulse.local"]' + #10 +
+    '  "allowed_extensions": ["guardpulse@guardpulse.app"]' + #10 +
     '}' + #10, False);
 
   RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
@@ -646,21 +646,38 @@ begin
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
         if ResultCode = 1073 then
         begin
+          Log('{#WatchdogServiceName} already exists (error 1073); updating configuration.');
           Exec(ExpandConstant('{sys}\sc.exe'),
             Format('config {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [ExpandConstant('{app}\GuardPulse.Watchdog.exe')]),
             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        end;
-        Exec(ExpandConstant('{sys}\sc.exe'),
-          'description {#WatchdogServiceName} "Device service mutual watchdog."',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Exec(ExpandConstant('{sys}\sc.exe'),
-          'failure {#WatchdogServiceName} reset= 86400 actions= restart/5000/restart/5000/restart/30000',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Exec(ExpandConstant('{sys}\sc.exe'),
-          'sdset {#WatchdogServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Exec(ExpandConstant('{sys}\net.exe'), 'start {#WatchdogServiceName}',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          if ResultCode <> 0 then
+            Log(Format('Failed to configure {#WatchdogServiceName} (error %d).', [ResultCode]));
+        end
+        else if ResultCode <> 0 then
+          Log(Format('Failed to create {#WatchdogServiceName} (error %d).', [ResultCode]));
+
+        if ResultCode = 0 then
+        begin
+          Exec(ExpandConstant('{sys}\sc.exe'),
+            'description {#WatchdogServiceName} "Device service mutual watchdog."',
+            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          Exec(ExpandConstant('{sys}\sc.exe'),
+            'failure {#WatchdogServiceName} reset= 86400 actions= restart/5000/restart/5000/restart/30000',
+            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          Exec(ExpandConstant('{sys}\sc.exe'),
+            'sdset {#WatchdogServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
+            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          Exec(ExpandConstant('{sys}\net.exe'), 'start {#WatchdogServiceName}',
+            '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+          if ResultCode <> 0 then
+          begin
+            Log(Format('Failed to start {#WatchdogServiceName} (error %d).', [ResultCode]));
+            if not WizardSilent then
+              MsgBox(Format('The {#WatchdogServiceName} service could not be started (error %d). It will start automatically at the next boot.', [ResultCode]), mbError, MB_OK);
+          end;
+        end
+        else if not WizardSilent then
+          MsgBox(Format('Failed to create or configure the {#WatchdogServiceName} service (error %d).', [ResultCode]), mbError, MB_OK);
       end;
 
       // Register GuardPulse.Healer (or fallback sentinel.ps1) as SYSTEM task.

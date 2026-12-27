@@ -56,6 +56,12 @@ jobs:
         run: dotnet publish windows/src/GuardPulse.Agent.Service/GuardPulse.Agent.Service.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/service
       - name: Publish Session
         run: dotnet publish windows/src/GuardPulse.Agent.Session/GuardPulse.Agent.Session.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/session
+      - name: Publish Watchdog
+        run: dotnet publish windows/src/GuardPulse.Watchdog/GuardPulse.Watchdog.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/watchdog
+      - name: Publish Healer
+        run: dotnet publish windows/src/GuardPulse.Healer/GuardPulse.Healer.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/healer
+      - name: Publish NativeHost
+        run: dotnet publish windows/src/GuardPulse.NativeHost/GuardPulse.NativeHost.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/nativehost
 
   hosted-console:
     runs-on: ubuntu-latest

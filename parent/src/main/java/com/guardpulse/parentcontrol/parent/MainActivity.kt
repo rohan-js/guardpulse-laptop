@@ -195,7 +195,8 @@ class MainActivity : FragmentActivity() {
                                     activity = this@MainActivity,
                                     title = "Remove Paired Laptop",
                                     subtitle = "Verify your identity before removing this laptop",
-                                    onAuthorized = { syncViewModel.removePairedDevice(deviceId) }
+                                    onAuthorized = { syncViewModel.removePairedDevice(deviceId) },
+                                    onDenied = { msg -> syncViewModel.reportError(msg) }
                                 )
                             },
                             onPair = syncViewModel::createPairRequest,
@@ -222,13 +223,18 @@ class MainActivity : FragmentActivity() {
                                     activity = this@MainActivity,
                                     title = "Start Safe Mode",
                                     subtitle = "Verify your identity before pausing all laptop locks",
-                                    onAuthorized = { syncViewModel.startSafeMode(minutes) }
+                                    onAuthorized = { syncViewModel.startSafeMode(minutes) },
+                                    onDenied = { msg -> syncViewModel.reportError(msg) }
                                 )
                             },
                             onStopSafeMode = syncViewModel::stopSafeMode,
                             onSetInstantLock = { enabled, durationMinutes ->
-                                val until = if (enabled && durationMinutes != null) {
-                                    state.serverNow + durationMinutes * 60_000L
+                                val until = if (enabled) {
+                                    if (durationMinutes != null) {
+                                        state.serverNow + durationMinutes * 60_000L
+                                    } else {
+                                        state.serverNow + 365L * 86_400_000L
+                                    }
                                 } else {
                                     0L
                                 }
@@ -244,6 +250,7 @@ class MainActivity : FragmentActivity() {
                             onSaveSchedule = syncViewModel::updateSchedule,
                             onSetBudget = syncViewModel::updateBudget,
                             onGrantBonus = syncViewModel::grantBonus,
+                            onResetBonus = syncViewModel::resetBonus,
                             onSaveAutoModes = syncViewModel::updateAutoModes,
                             onSaveStrictFocus = syncViewModel::updateStrictFocus,
                             onSaveGuardFlags = syncViewModel::updateGuardFlags,
@@ -501,6 +508,7 @@ private fun ParentDashboard(
     onSaveSchedule: (ControlSchedule?) -> Unit,
     onSetBudget: (Int?) -> Unit,
     onGrantBonus: (String?, Int) -> Unit,
+    onResetBonus: () -> Unit,
     onSaveAutoModes: (List<ControlAutoModeRule>?) -> Unit,
     onSaveStrictFocus: (ControlStrictFocus?) -> Unit,
     onSaveGuardFlags: (ControlGuardFlags?) -> Unit,
@@ -564,16 +572,30 @@ private fun ParentDashboard(
         if (!notifInitialized) {
             prevUnlockIds = syncState.unlockRequests.map { it.requestId }.toSet()
             prevTamperIds = syncState.tamperEvents.map { it.eventId }.toSet()
+            prevOfflineNotified = syncState.devices.filter { device ->
+                val byPin = device.stoppedBy == "parentPin"
+                val stale = !device.online && device.lastSeen != null &&
+                    syncState.serverNow - device.lastSeen > 24 * 60 * 60 * 1000L
+                val stopped = !device.online && device.lastSeen != null && byPin
+                val dark = !device.online && device.lastSeen != null && !byPin && stale
+                stopped || dark
+            }.map { it.deviceId }.toSet()
             notifInitialized = true
             return@LaunchedEffect
         }
+        val activeDeviceId = selectedDevice?.deviceId ?: selectedDeviceId
+        val activeDeviceLabel = selectedDevice?.label?.ifBlank { activeDeviceId }
         val newUnlocks = syncState.unlockRequests.filter {
             it.requestId !in prevUnlockIds && isPendingUnlock(it, syncState.serverNow)
         }
-        newUnlocks.forEach { notifyUnlockRequest(context, it) }
+        newUnlocks.forEach {
+            ParentNotifications.showUnlockNotification(context, activeDeviceId, activeDeviceLabel, it)
+        }
         prevUnlockIds = syncState.unlockRequests.map { it.requestId }.toSet()
         val newTamper = syncState.tamperEvents.filter { it.eventId !in prevTamperIds }
-        newTamper.forEach { notifyTamper(context, it) }
+        newTamper.forEach {
+            ParentNotifications.showTamperNotification(context, activeDeviceId, activeDeviceLabel, it)
+        }
         prevTamperIds = syncState.tamperEvents.map { it.eventId }.toSet()
         syncState.devices.forEach { device ->
             val byPin = device.stoppedBy == "parentPin"
@@ -583,11 +605,12 @@ private fun ParentDashboard(
             val dark = !device.online && device.lastSeen != null && !byPin && stale
             val shouldNotify = stopped || dark
             if (shouldNotify && device.deviceId !in prevOfflineNotified) {
-                notifyOffline(
-                    context,
-                    device.label.ifBlank { device.deviceId },
-                    if (byPin) OfflineSeverity.StoppedByPin else OfflineSeverity.StoppedRed,
-                    device.lastSeen
+                ParentNotifications.showOfflineNotification(
+                    context = context,
+                    deviceId = device.deviceId,
+                    deviceLabel = device.label.ifBlank { device.deviceId },
+                    severity = if (byPin) OfflineSeverity.StoppedByPin else OfflineSeverity.StoppedRed,
+                    lastSeen = device.lastSeen
                 )
                 prevOfflineNotified = prevOfflineNotified + device.deviceId
             } else if (device.online) {
@@ -837,7 +860,7 @@ private fun ParentDashboard(
                     onSaveSchedule = onSaveSchedule,
                     onSetBudget = onSetBudget,
                     onGrantDeviceBonus = { minutes -> onGrantBonus(null, minutes) },
-                    onResetBonus = { onGrantBonus(null, 0) },
+                    onResetBonus = onResetBonus,
                     onSaveAutoModes = onSaveAutoModes,
                     onSaveStrictFocus = onSaveStrictFocus,
                     exemptAdminsEnabled = effectiveExemptAdmins,

@@ -769,6 +769,13 @@ private fun ScreenSnapshotCard(
                         .padding(top = 8.dp)
                         .clip(RoundedCornerShape(10.dp))
                 )
+            } else if (snapshot.encryptedEnvelope != null) {
+                Text(
+                    text = "Encrypted snapshot received — decryption key is not available on this device.",
+                    color = scheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             } else {
                 Text(
                     text = "Unable to decode snapshot image.",

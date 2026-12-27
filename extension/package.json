@@ -1,6 +1,6 @@
 {
   "name": "guardpulse-extension",
-  "version": "0.2.46",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "Unified Manifest V3 browser extension for GuardPulse Laptop.",

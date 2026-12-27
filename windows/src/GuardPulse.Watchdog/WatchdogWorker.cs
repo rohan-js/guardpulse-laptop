@@ -32,8 +32,10 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "GuardPulse", "Laptop");
 
+    private const long MaxEventsBytes = 512 * 1024;
     private int _consecutiveUnhealthy;
     private long _lastRestartAttemptMs;
+    private long _lastRollbackAttemptMs;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -209,6 +211,12 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             return;
         }
 
+        if (nowMs - _lastRollbackAttemptMs < 60_000)
+        {
+            return;
+        }
+
+        _lastRollbackAttemptMs = nowMs;
         logger.LogError(
             "OTA health check expired for {TargetVersion} (deadline {DeadlineMs}); triggering rollback to {PreviousVersion}",
             meta.TargetVersion, meta.HealthCheckDeadlineMs, meta.PreviousVersion);
@@ -218,21 +226,37 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                using var proc = Process.Start(new ProcessStartInfo
                 {
                     FileName = meta.PreviousInstallerPath,
                     Arguments = UpdateChecker.SilentInstallerArgs,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 });
+                if (proc is not null && proc.WaitForExit(120_000) && proc.ExitCode == 0)
+                {
+                    UpdateChecker.ClearRollbackMetadata(_stateDir);
+                    logger.LogInformation("Rollback installer exited 0; cleared rollback metadata for {TargetVersion}",
+                        meta.TargetVersion);
+                }
+                else
+                {
+                    logger.LogError(
+                        "Rollback installer did not confirm success (exitCode={ExitCode}); retaining rollback metadata",
+                        proc is { HasExited: true } ? proc.ExitCode : -1);
+                }
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Rollback installer launch failed");
+                logger.LogError(ex, "Rollback installer launch failed; retaining rollback metadata");
             }
         }
-
-        UpdateChecker.ClearRollbackMetadata(_stateDir);
+        else
+        {
+            logger.LogError(
+                "Rollback installer path missing or not found ({Path}); retaining rollback metadata",
+                meta.PreviousInstallerPath ?? "<null>");
+        }
     }
 
     private static bool IsServiceRunning(string serviceName)
@@ -289,13 +313,57 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         try
         {
             Directory.CreateDirectory(_stateDir);
+            var eventsPath = Path.Combine(_stateDir, "sentinel-events.jsonl");
+            RotateEventsIfNeeded(eventsPath);
             var record = new WatchdogEventRecord(type, message, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             var line = JsonSerializer.Serialize(record, WatchdogJsonContext.Default.WatchdogEventRecord) + "\n";
-            File.AppendAllText(Path.Combine(_stateDir, "sentinel-events.jsonl"), line);
+            File.AppendAllText(eventsPath, line);
         }
         catch
         {
             // best-effort event logging
+        }
+    }
+
+    private static void RotateEventsIfNeeded(string eventsPath)
+    {
+        try
+        {
+            var info = new FileInfo(eventsPath);
+            if (!info.Exists || info.Length <= MaxEventsBytes)
+            {
+                return;
+            }
+
+            var keepBytes = (int)Math.Min(info.Length, MaxEventsBytes / 2);
+            using var fs = new FileStream(eventsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Seek(-keepBytes, SeekOrigin.End);
+            var buf = new byte[keepBytes];
+            var read = fs.Read(buf, 0, keepBytes);
+            fs.Close();
+
+            var start = 0;
+            for (var i = 0; i < read; i++)
+            {
+                if (buf[i] == (byte)'\n')
+                {
+                    start = i + 1;
+                    break;
+                }
+            }
+
+            if (start < read)
+            {
+                File.WriteAllBytes(eventsPath, buf[start..read]);
+            }
+            else
+            {
+                File.WriteAllText(eventsPath, string.Empty);
+            }
+        }
+        catch
+        {
+            // best-effort rotation
         }
     }
 }

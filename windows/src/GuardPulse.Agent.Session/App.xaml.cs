@@ -49,6 +49,7 @@ public partial class App : Application
     // handlers otherwise keep App alive via the pipe's event after teardown).
     private Action? _onPipeConnectedAdmin;
     private Action? _onPipeConnectedTabRules;
+    private Action? _pipeConnectedHandler;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -89,7 +90,8 @@ public partial class App : Application
         // current verdict (lock or unlock), so service-sourced state is rebuilt
         // from authority; clear any stale service-locked keys instead of keeping
         // them (a kept key would wall an app whose unlock message was missed).
-        _pipe.Connected += () => Dispatcher.Invoke(_serviceLockedApps.Clear);
+        _pipeConnectedHandler = () => Dispatcher.BeginInvoke(() => _serviceLockedApps.Clear());
+        _pipe.Connected += _pipeConnectedHandler;
         _pipe.Start();
 
         _hook = new ForegroundHook(_pipe);
@@ -539,7 +541,7 @@ public partial class App : Application
             if (_fallbackLockVisible)
             {
                 _fallbackLockVisible = false;
-                _lockWindow.HideLock();
+                _lockWindow?.HideLock();
             }
 
             return;
@@ -569,6 +571,7 @@ public partial class App : Application
             _pipe.MessageReceived -= OnPipeMessage;
             if (_onPipeConnectedAdmin is not null) _pipe.Connected -= _onPipeConnectedAdmin;
             if (_onPipeConnectedTabRules is not null) _pipe.Connected -= _onPipeConnectedTabRules;
+            if (_pipeConnectedHandler is not null) _pipe.Connected -= _pipeConnectedHandler;
         }
 
         _pipe?.SendSetupClosed();

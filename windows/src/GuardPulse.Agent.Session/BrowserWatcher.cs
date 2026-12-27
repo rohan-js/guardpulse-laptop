@@ -136,7 +136,7 @@ public sealed class BrowserWatcher : IDisposable
             var browserPids = new HashSet<int>();
             foreach (var name in BrowserExes)
             {
-                foreach (var proc in Process.GetProcessesByName(name))
+                foreach (var proc in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name)))
                 {
                     browserPids.Add(proc.Id);
                     proc.Dispose();

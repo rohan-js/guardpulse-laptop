@@ -36,10 +36,12 @@ $issKey = (Select-String -Path $FirebaseLocalIss -Pattern 'FirebaseApiKey\s+"([^
 if ([string]::IsNullOrWhiteSpace($issKey)) { throw "FirebaseApiKey not found in firebase-local.iss" }
 if ($issKey -match 'REPLACE_WITH|__') { throw "firebase-local.iss still holds a placeholder API key" }
 $propsKey = $null; $propsProject = $null; $propsUrl = $null
-foreach ($line in (Get-Content $FirebaseProps)) {
-    if ($line -match '^\s*firebase\.apiKey\s*=\s*(.+?)\s*$') { $propsKey = $Matches[1] }
-    if ($line -match '^\s*firebase\.projectId\s*=\s*(.+?)\s*$') { $propsProject = $Matches[1] }
-    if ($line -match '^\s*firebase\.databaseUrl\s*=\s*(.+?)\s*$') { $propsUrl = $Matches[1] }
+if (Test-Path $FirebaseProps) {
+    foreach ($line in (Get-Content $FirebaseProps)) {
+        if ($line -match '^\s*firebase\.apiKey\s*=\s*(.+?)\s*$') { $propsKey = $Matches[1] }
+        if ($line -match '^\s*firebase\.projectId\s*=\s*(.+?)\s*$') { $propsProject = $Matches[1] }
+        if ($line -match '^\s*firebase\.databaseUrl\s*=\s*(.+?)\s*$') { $propsUrl = $Matches[1] }
+    }
 }
 # Per-platform keys are EXPECTED to diverge now: the installer carries the
 # desktop key, the phone the Android-restricted key (see AGENTS.md key matrix).
@@ -129,12 +131,26 @@ if (-not (Test-Path (Join-Path $WinDir "publish\session\GuardPulse.Agent.Session
 
 Remove-Item -Path $PublishDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
+# Copy service and optional companions FIRST, then session LAST so WPF
+# Microsoft.WindowsDesktop.App DLLs (WindowsBase.dll, System.Drawing.dll,
+# Microsoft.VisualBasic.dll, System.Diagnostics.EventLog*.dll) overwrite the
+# Microsoft.NETCore.App stubs and never the reverse.
 Copy-Item -Path (Join-Path $WinDir "publish\service\*") -Destination $PublishDir -Recurse -Force
-Copy-Item -Path (Join-Path $WinDir "publish\session\*") -Destination $PublishDir -Recurse -Force
 foreach ($opt in $publishedOptional) {
     if (Test-Path (Join-Path $opt.OutDir $opt.Exe)) {
         Copy-Item -Path (Join-Path $opt.OutDir "*") -Destination $PublishDir -Recurse -Force
     }
+}
+Copy-Item -Path (Join-Path $WinDir "publish\session\*") -Destination $PublishDir -Recurse -Force
+
+# Post-merge assertion: full WPF WindowsBase.dll is >1 MB; stub is much smaller.
+$windowsBasePath = Join-Path $PublishDir "WindowsBase.dll"
+if (-not (Test-Path $windowsBasePath)) {
+    throw "Post-merge check failed: $windowsBasePath is missing (session WPF payload was not merged properly)."
+}
+$windowsBaseLen = (Get-Item $windowsBasePath).Length
+if ($windowsBaseLen -lt 1000000) {
+    throw "Post-merge check failed: $windowsBasePath is only $windowsBaseLen bytes (< 1 MB) — Microsoft.NETCore.App stub overwrote the WPF DLL!"
 }
 # PDBs ship source paths on disk for no benefit in a de-branded installer.
 Get-ChildItem $PublishDir -Filter "*.pdb" -Recurse | Remove-Item -Force

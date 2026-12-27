@@ -42,10 +42,10 @@ public sealed class EnforcementEngine
         return snapshot.SafeMode is { Enabled: true } && snapshot.SafeMode.Until > (serverNowMs ?? NowMs());
     }
 
-    /// <summary>Strict Focus lockdown is armed and its Until deadline is still in the future.</summary>
+    /// <summary>Strict Focus lockdown is armed indefinitely (Until == 0) or its Until deadline is still in the future.</summary>
     public bool IsStrictFocusActive(ControlSnapshotV2 snapshot, long? serverNowMs = null)
     {
-        return snapshot.StrictFocus is { Enabled: true } sf && sf.Until > (serverNowMs ?? NowMs());
+        return snapshot.StrictFocus is { Enabled: true } sf && (sf.Until == 0 || sf.Until > (serverNowMs ?? NowMs()));
     }
 
     /// <summary>

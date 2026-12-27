@@ -109,6 +109,10 @@
             }
           },
           "dnsQueries": {
+            ".indexOn": [
+              "timestamp",
+              "timestampMs"
+            ],
             ".read": "auth != null && (root.child('devices').child($deviceId).child('meta').child('ownerUid').val() == auth.uid || root.child('devices').child($deviceId).child('coOwners').child(auth.uid).val() == true)",
             ".write": "auth != null && root.child('devices').child($deviceId).child('meta').child('tvUid').val() == auth.uid",
             "$entryId": {

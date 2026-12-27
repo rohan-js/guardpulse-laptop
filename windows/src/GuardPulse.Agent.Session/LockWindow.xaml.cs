@@ -220,13 +220,36 @@ public partial class LockWindow : Window
         {
             try
             {
-                using var proc = System.Diagnostics.Process.GetProcessById(pid);
-                var hwnd = proc.MainWindowHandle;
-                if (hwnd != IntPtr.Zero)
+                try
                 {
-                    ShowWindow(hwnd, SwRestore);
-                    CloakWindow(hwnd, cloak: false);
+                    using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                    var hwnd = proc.MainWindowHandle;
+                    if (hwnd != IntPtr.Zero)
+                    {
+                        CloakWindow(hwnd, cloak: false);
+                        ShowWindow(hwnd, SwRestore);
+                    }
                 }
+                catch
+                {
+                    // pid gone: nothing to restore via MainWindowHandle
+                }
+
+                EnumWindows((hwnd, _) =>
+                {
+                    try
+                    {
+                        GetWindowThreadProcessId(hwnd, out var winPid);
+                        if (winPid == (uint)pid)
+                        {
+                            CloakWindow(hwnd, cloak: false);
+                            ShowWindow(hwnd, SwRestore);
+                        }
+                    }
+                    catch { }
+
+                    return true;
+                }, IntPtr.Zero);
             }
             catch
             {
@@ -712,79 +735,86 @@ public partial class LockWindow : Window
         // verify any process exit: treat as still-alive and keep the wall up.
         // Hiding here was a protection bypass (Alt+F4 during HoldDesktop).
         if (string.IsNullOrEmpty(appKey)) { Reassert(); return; }
-        try
+
+        _ = Task.Run(() =>
         {
-            var matchedPids = new List<int>();
-            foreach (var process in System.Diagnostics.Process.GetProcesses())
+            try
             {
-                bool isMatch = false;
-                int pid = -1;
-                try
+                var matchedPids = new List<int>();
+                foreach (var process in System.Diagnostics.Process.GetProcesses())
                 {
-                    pid = process.Id;
-                    isMatch = MatchesAppKey(process, appKey);
-                }
-                catch { }
-
-                process.Dispose();
-
-                if (!isMatch || pid < 0) continue;
-                matchedPids.Add(pid);
-                try
-                {
-                    using var target = System.Diagnostics.Process.GetProcessById(pid);
-                    if (target.HasExited) continue;
-                    if (target.CloseMainWindow())
+                    bool isMatch = false;
+                    int pid = -1;
+                    try
                     {
-                        if (target.WaitForExit(1000)) continue;
+                        pid = process.Id;
+                        isMatch = MatchesAppKey(process, appKey);
                     }
-                    target.Kill(entireProcessTree: true);
-                }
-                catch { }
-            }
+                    catch { }
 
-            // Alt+F4 / close hides the wall ONLY after verified process exit:
-            // if no process could be matched (e.g. elevated target), treat as
-            // still alive so the wall stays up; otherwise poll HasExited with
-            // a 2s timeout.
-            var deadline = Environment.TickCount64 + 2000;
-            var stillAlive = matchedPids.Count == 0;
-            foreach (var pid in matchedPids)
-            {
-                try
-                {
-                    using var proc = System.Diagnostics.Process.GetProcessById(pid);
-                    while (!proc.HasExited && Environment.TickCount64 < deadline)
+                    process.Dispose();
+
+                    if (!isMatch || pid < 0) continue;
+                    matchedPids.Add(pid);
+                    try
                     {
-                        Thread.Sleep(50);
+                        using var target = System.Diagnostics.Process.GetProcessById(pid);
+                        if (target.HasExited) continue;
+                        if (target.CloseMainWindow())
+                        {
+                            if (target.WaitForExit(1000)) continue;
+                        }
+                        target.Kill(entireProcessTree: true);
+                    }
+                    catch { }
+                }
+
+                // Alt+F4 / close hides the wall ONLY after verified process exit:
+                // if no process could be matched (e.g. elevated target), treat as
+                // still alive so the wall stays up; otherwise poll HasExited with
+                // a 2s timeout.
+                var deadline = Environment.TickCount64 + 2000;
+                var stillAlive = matchedPids.Count == 0;
+                foreach (var pid in matchedPids)
+                {
+                    try
+                    {
+                        using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        while (!proc.HasExited && Environment.TickCount64 < deadline)
+                        {
+                            Thread.Sleep(50);
+                        }
+
+                        if (!proc.HasExited) stillAlive = true;
+                    }
+                    catch (ArgumentException)
+                    {
+                        // pid gone: exited, as required
+                    }
+                    catch { }
+                }
+
+                Dispatcher.BeginInvoke(() =>
+                {
+                    PruneMinimized();
+                    if (stillAlive)
+                    {
+                        // The app survived the close attempt: keep the wall up.
+                        Reassert();
+                        return;
                     }
 
-                    if (!proc.HasExited) stillAlive = true;
-                }
-                catch (ArgumentException)
-                {
-                    // pid gone: exited, as required
-                }
-                catch { }
+                    ClearMinimized();
+                    HideLock();
+                });
             }
-
-            PruneMinimized();
-            if (stillAlive)
+            catch
             {
-                // The app survived the close attempt: keep the wall up.
-                Reassert();
-                return;
+                // Verification path itself failed: keep the wall up (fail closed) —
+                // hiding here was an Alt+F4 bypass when no process could be matched.
+                Dispatcher.BeginInvoke(Reassert);
             }
-
-            ClearMinimized();
-            HideLock();
-        }
-        catch
-        {
-            // Verification path itself failed: keep the wall up (fail closed) —
-            // hiding here was an Alt+F4 bypass when no process could be matched.
-            Reassert();
-        }
+        });
     }
 
     private void LoadAppIcon(string appKey)

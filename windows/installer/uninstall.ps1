@@ -205,7 +205,7 @@ if (Test-Path $HostsPath) {
         $end = $content.IndexOf($endMarker, $begin)
         if ($begin -ge 0 -and $end -ge 0) {
             $cleaned = $content.Remove($begin, ($end + $endMarker.Length) - $begin)
-            Set-Content -Path $HostsPath -Value $cleaned -Encoding ASCII -Force
+            [IO.File]::WriteAllText($HostsPath, $cleaned, [Text.UTF8Encoding]::new($false))
             & ipconfig.exe /flushdns | Out-Null
             Write-Host "Removed GuardPulse hosts block."
         }

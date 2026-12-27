@@ -48,34 +48,41 @@ internal static class Program
         // after the named pipe closes hangs until the browser closes stdin.
         _ = completed.Exception;
 
+        if (stdinToPipe.IsCompletedSuccessfully && stdinToPipe.Result)
+        {
+            return 2;
+        }
+
         return 0;
     }
 
-    private static async Task PumpStdinToPipeAsync(Stream stdin, StreamWriter pipeWriter, CancellationToken ct)
+    private static async Task<bool> PumpStdinToPipeAsync(Stream stdin, StreamWriter pipeWriter, CancellationToken ct)
     {
         var lenBuf = new byte[4];
         while (!ct.IsCancellationRequested)
         {
             if (!await ReadExactAsync(stdin, lenBuf, ct).ConfigureAwait(false))
             {
-                break;
+                return false;
             }
 
             var length = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
             if (length == 0 || length > MaxMessageBytes)
             {
-                break;
+                return true;
             }
 
             var payload = new byte[length];
             if (!await ReadExactAsync(stdin, payload, ct).ConfigureAwait(false))
             {
-                break;
+                return false;
             }
 
             var json = Encoding.UTF8.GetString(payload).ReplaceLineEndings(" ");
             await pipeWriter.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
         }
+
+        return false;
     }
 
     private static async Task PumpPipeToStdoutAsync(StreamReader pipeReader, Stream stdout, CancellationToken ct)

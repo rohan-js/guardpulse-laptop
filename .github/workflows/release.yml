@@ -94,17 +94,28 @@ jobs:
           }
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
+          # Copy service and optional companions FIRST, then session LAST so WPF
+          # Microsoft.WindowsDesktop.App DLLs overwrite Microsoft.NETCore.App stubs.
           foreach ($dir in @(
             "windows/publish/service",
-            "windows/publish/session",
             "windows/publish/watchdog",
             "windows/publish/healer",
-            "windows/publish/nativehost"
+            "windows/publish/nativehost",
+            "windows/publish/session"
           )) {
             if (Test-Path $dir) {
               Write-Host "Merging $dir -> $stage"
               Copy-Item -Path "$dir\*" -Destination $stage -Recurse -Force
             }
+          }
+
+          $windowsBasePath = Join-Path $stage "WindowsBase.dll"
+          if (-not (Test-Path $windowsBasePath)) {
+            throw "Post-merge check failed: $windowsBasePath is missing (session WPF payload was not merged properly)."
+          }
+          $windowsBaseLen = (Get-Item $windowsBasePath).Length
+          if ($windowsBaseLen -lt 1000000) {
+            throw "Post-merge check failed: $windowsBasePath is only $windowsBaseLen bytes (< 1 MB) — Microsoft.NETCore.App stub overwrote the WPF DLL!"
           }
 
           $blocklistsSrc = "windows/content-blocklists"

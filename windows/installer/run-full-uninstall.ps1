@@ -4,9 +4,12 @@ $log = "$env:TEMP\guardpulse_full_uninstall.log"
 function Log($m) { $m | Tee-Object -FilePath $log -Append | Write-Host }
 Log "User: $env:USERNAME  Elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
 
-# 1. Kill agents first (unblock UI)
-Log "[1] Killing agent processes..."
-Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service" -ErrorAction SilentlyContinue | ForEach-Object { Log "  Killing $($_.ProcessName) PID $($_.Id)"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+# 1. Remove scheduled tasks and kill agents first (unblock UI, stop self-repair)
+Log "[1] Removing scheduled tasks and killing agent processes..."
+foreach ($taskName in @("GuardPulseHealer", "GuardPulseSentinel")) {
+  & schtasks.exe /delete /tn $taskName /f 2>&1 | ForEach-Object { Log "  schtasks delete ${taskName}: $_" }
+}
+Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service","GuardPulse.Watchdog","GuardPulse.Healer","GuardPulseHealer","GuardPulse.NativeHost" -ErrorAction SilentlyContinue | ForEach-Object { Log "  Killing $($_.ProcessName) PID $($_.Id)"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 Start-Sleep 2
 
 # 2. Run Inno uninstaller. Since 0.2.6 it lives in a random per-install folder;
@@ -33,8 +36,11 @@ if (Test-Path $innoUninstaller) {
   Start-Sleep 3
 } else { Log "[2] Inno uninstaller not found" }
 
-# 3. Legacy SCM cleanup (C:\Program Files\Device Service)
-Log "[3] SCM cleanup GuardPulseDeviceService ..."
+# 3. SCM cleanup (watchdog + primary service)
+Log "[3] SCM cleanup GuardPulseWatchdogService & GuardPulseDeviceService ..."
+& sc.exe stop GuardPulseWatchdogService 2>&1 | ForEach-Object { Log "  sc stop watchdog: $_" }
+Start-Sleep 1
+& sc.exe delete GuardPulseWatchdogService 2>&1 | ForEach-Object { Log "  sc delete watchdog: $_" }
 & sc.exe stop GuardPulseDeviceService 2>&1 | ForEach-Object { Log "  sc stop: $_" }
 Start-Sleep 1
 & sc.exe delete GuardPulseDeviceService 2>&1 | ForEach-Object { Log "  sc delete: $_" }
@@ -43,8 +49,10 @@ Start-Sleep 1
 # 4. Run key
 Log "[4] Removing Run key DeviceServiceAgent ..."
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "DeviceServiceAgent" -ErrorAction SilentlyContinue
+$removedNative = $?
 Remove-ItemProperty -Path "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" -Name "DeviceServiceAgent" -ErrorAction SilentlyContinue
-if ($?) { Log "  Removed" } else { Log "  Not present or failed: $Error[0]" }
+$removedWow64 = $?
+if ($removedNative -or $removedWow64) { Log "  Removed" } else { Log "  Not present or failed: $($Error[0])" }
 
 # 5. SafeBoot keys (both hives)
 foreach ($hive in @("HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal","HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network")) {
@@ -57,7 +65,7 @@ if (Test-Path $innoReg) { Remove-Item -Path $innoReg -Recurse -Force -ErrorActio
 
 # 6. Filesystem
 Log "[5] Removing install dirs..."
-foreach ($dir in @("C:\Program Files\Device Service","C:\Program Files (x86)\Device Service")) {
+foreach ($dir in @("C:\Program Files\Device Service","C:\Program Files (x86)\Device Service","C:\Windows\System32\GuardPulse")) {
   if (Test-Path $dir) {
     try { Remove-Item -Path $dir -Recurse -Force -ErrorAction Stop; Log "  Deleted $dir" } catch { Log "  FAILED $dir : $_" }
   } else { Log "  $dir already gone" }
@@ -113,13 +121,16 @@ Log "[8] Verification..."
 & sc.exe query GuardPulseDeviceService 2>&1 | ForEach-Object { Log "  sc query: $_" }
 Get-Service -Name GuardPulseDeviceService -ErrorAction SilentlyContinue | ForEach-Object { Log "  Get-Service: $($_.Name) $($_.Status)" }
 if (-not (Get-Service -Name GuardPulseDeviceService -ErrorAction SilentlyContinue)) { Log "  Service GONE (expected)" }
+Get-Service -Name GuardPulseWatchdogService -ErrorAction SilentlyContinue | ForEach-Object { Log "  Get-Service: $($_.Name) $($_.Status)" }
+if (-not (Get-Service -Name GuardPulseWatchdogService -ErrorAction SilentlyContinue)) { Log "  Watchdog service GONE (expected)" }
 Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "DeviceServiceAgent" -ErrorAction SilentlyContinue | ForEach-Object { Log "  Run key still present: $_" }
 if (-not (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "DeviceServiceAgent" -ErrorAction SilentlyContinue)) { Log "  Run key GONE" }
 Test-Path "C:\Program Files\Device Service" | ForEach-Object { Log "  C:\Program Files\Device Service exists: $_" }
 Test-Path "C:\Program Files (x86)\Device Service" | ForEach-Object { Log "  C:\Program Files (x86)\Device Service exists: $_" }
+Test-Path "C:\Windows\System32\GuardPulse" | ForEach-Object { Log "  C:\Windows\System32\GuardPulse exists: $_" }
 Test-Path "C:\ProgramData\GuardPulse" | ForEach-Object { Log "  C:\ProgramData\GuardPulse exists: $_" }
-Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service" -ErrorAction SilentlyContinue | ForEach-Object { Log "  Still running: $($_.ProcessName) $($_.Id)" }
-if (-not (Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service" -ErrorAction SilentlyContinue)) { Log "  No GuardPulse processes running" }
+Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service","GuardPulse.Watchdog","GuardPulse.Healer","GuardPulseHealer","GuardPulse.NativeHost" -ErrorAction SilentlyContinue | ForEach-Object { Log "  Still running: $($_.ProcessName) $($_.Id)" }
+if (-not (Get-Process -Name "GuardPulse.Agent.Session","GuardPulse.Agent.Service","GuardPulse.Watchdog","GuardPulse.Healer","GuardPulseHealer","GuardPulse.NativeHost" -ErrorAction SilentlyContinue)) { Log "  No GuardPulse processes running" }
 
 Log "=== Done $(Get-Date -Format o) ==="
 Get-Content $log -Raw | Write-Host

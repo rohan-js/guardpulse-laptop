@@ -53,6 +53,7 @@ private sealed interface ControlOperation {
     data class UpdateStrictFocus(val strictFocus: ControlStrictFocus?) : ControlOperation
     data class UpdateGuardFlags(val guardFlags: ControlGuardFlags?) : ControlOperation
     data class GrantBonus(val appKey: String?, val minutes: Int) : ControlOperation
+    data object ResetBonus : ControlOperation
     data class UpdateContentFilter(val filter: ControlContentFilter?) : ControlOperation
     data class UpdateCustomBlockedDomains(val domains: List<String>, val registry: List<String>) : ControlOperation
 }
@@ -275,7 +276,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         val deviceId = parsed.deviceId ?: manualDeviceId
         val secret = parsed.secret
         if (deviceId.isBlank()) {
-            setMessage("Enter a TV device ID or paste the QR payload.")
+            setMessage("Enter a laptop device ID or paste the QR payload.")
             return
         }
         if (secret.isNullOrBlank() && manualCode.isBlank()) {
@@ -294,7 +295,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     .putString("pendingPairRequestId", requestId)
                     .apply()
                 observePairRequest(deviceId, requestId)
-                setMessage("Pair request sent; waiting for TV")
+                setMessage("Pair request sent; waiting for laptop")
             },
             onError = ::setMessage
         )
@@ -302,7 +303,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
 
     fun updatePolicy(packageName: String, policy: ParentPolicy) {
         val current = state.value
-        current.selectedDeviceId ?: return setMessage("Select a TV first")
+        current.selectedDeviceId ?: return setMessage("Select a laptop first")
         val app = current.apps[packageName]
         policyValidationMessage(app, policy)?.let { return setMessage(it) }
         // Optimistic switch: the toggle responds on tap; it is confirmed (cleared)
@@ -330,7 +331,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         biometricVerified: Boolean = false
     ) {
         val current = state.value
-        current.selectedDeviceId ?: return setMessage("Select a TV before setting a PIN")
+        current.selectedDeviceId ?: return setMessage("Select a laptop before setting a PIN")
         pinValidationMessage(pin)?.let { return setMessage(it) }
         if (current.security.pinConfigured && !biometricVerified) {
             val existingPin = current.desiredControl?.pin ?: legacyPin ?: current.confirmedControl?.pin
@@ -347,7 +348,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     return setMessage("Current PIN is incorrect")
                 }
             } else if (currentPin.isNullOrBlank()) {
-                return setMessage("Verify your current PIN or use biometrics before changing the PIN")
+                return setMessage("Current PIN data is still loading — wait a moment or use biometrics before changing the PIN")
             }
         }
         submitControlOperation(ControlOperation.SetPin(pin))
@@ -359,7 +360,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         approvalType: String? = null,
         approvalDurationMs: Long? = null
     ) {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         if (status == PolicyConstants.UNLOCK_APPROVED &&
             request.expiresAt != null &&
             serverClock.now() > request.expiresAt
@@ -383,8 +384,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 setMessage(
                     when {
                         status == PolicyConstants.UNLOCK_APPROVED && approvalType == PolicyConstants.UNLOCK_APPROVAL_TIMED ->
-                            "Unlock sent for ${(approvalDurationMs ?: 0L) / 60_000L} minutes; waiting for TV"
-                        status == PolicyConstants.UNLOCK_APPROVED -> "One-visit unlock sent; waiting for TV"
+                            "Unlock sent for ${(approvalDurationMs ?: 0L) / 60_000L} minutes; waiting for laptop"
+                        status == PolicyConstants.UNLOCK_APPROVED -> "One-visit unlock sent; waiting for laptop"
                         else -> "Unlock denied"
                     }
                 )
@@ -394,7 +395,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun createMode(name: String) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         val trimmed = name.trim()
         modeNameValidationMessage(trimmed)?.let { return setMessage(it) }
         submitControlOperation(ControlOperation.CreateMode(trimmed))
@@ -415,29 +416,29 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
 
     fun updateModePolicy(modeId: String, packageName: String, policy: ParentPolicy) {
         val current = state.value
-        current.selectedDeviceId ?: return setMessage("Select a TV first")
+        current.selectedDeviceId ?: return setMessage("Select a laptop first")
         policyValidationMessage(current.apps[packageName], policy)?.let { return setMessage(it) }
         submitControlOperation(ControlOperation.UpdateModePolicy(modeId, packageName, policy))
     }
 
     fun setActiveMode(mode: ParentMode?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.SetActiveMode(mode))
     }
 
     fun startSafeMode(durationMinutes: Int) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         safeModeValidationMessage(durationMinutes)?.let { return setMessage(it) }
         submitControlOperation(ControlOperation.StartSafeMode(durationMinutes))
     }
 
     fun stopSafeMode() {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.StopSafeMode)
     }
 
     fun updateBudget(dailyLimitMinutes: Int?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         if (dailyLimitMinutes != null && dailyLimitMinutes !in 1..1440) {
             return setMessage("Daily budget must be 1..1440 minutes")
         }
@@ -445,22 +446,22 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun updateAllowlist(enabled: Boolean) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateAllowlist(enabled))
     }
 
     fun updateExemptAdmins(enabled: Boolean) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateExemptAdmins(enabled))
     }
 
     fun updateDisableTaskManager(enabled: Boolean) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateDisableTaskManager(enabled))
     }
 
     fun updateSchedule(schedule: ControlSchedule?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         if (schedule != null && (schedule.startMinute !in 0..1439 || schedule.endMinute !in 0..1439)) {
             return setMessage("Schedule minutes must be 0..1439")
         }
@@ -474,35 +475,40 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun updateAutoModes(rules: List<ControlAutoModeRule>?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateAutoModes(rules))
     }
 
     fun updateSiteRules(rules: Map<String, ControlSiteRule>?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateSiteRules(rules))
     }
 
     fun updateStrictFocus(strictFocus: ControlStrictFocus?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateStrictFocus(strictFocus))
     }
 
     fun updateGuardFlags(guardFlags: ControlGuardFlags?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateGuardFlags(guardFlags))
     }
 
     fun grantBonus(appKey: String?, minutes: Int) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         if (minutes !in 1..1440) {
             return setMessage("Bonus minutes must be 1..1440")
         }
         submitControlOperation(ControlOperation.GrantBonus(appKey, minutes))
     }
 
+    fun resetBonus() {
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
+        submitControlOperation(ControlOperation.ResetBonus)
+    }
+
     fun captureSnapshot() {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.captureSnapshot(
             deviceId,
             onSuccess = { setMessage("Screen snapshot requested") },
@@ -511,7 +517,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun clearSnapshot() {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.clearSnapshot(
             deviceId,
             onSuccess = { setMessage("Screen snapshot cleared") },
@@ -531,13 +537,13 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun updateContentFilter(filter: ControlContentFilter?) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateContentFilter(filter))
     }
 
     fun addCoOwner(coOwnerUid: String) {
         val current = state.value
-        val deviceId = current.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = current.selectedDeviceId ?: return setMessage("Select a laptop first")
         val trimmed = coOwnerUid.trim()
         if (trimmed.isEmpty() || trimmed.length > 128) {
             return setMessage("Enter a valid parent UID")
@@ -553,7 +559,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun removeCoOwner(coOwnerUid: String) {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.removeCoOwner(
             deviceId,
             coOwnerUid,
@@ -563,7 +569,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun fetchDiagnosticsLogs() {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.requestDiagnosticsLogs(
             deviceId,
             onSuccess = { setMessage("Log fetch requested; waiting for laptop") },
@@ -572,7 +578,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun checkUpdate() {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.checkUpdate(
             deviceId,
             onSuccess = { setMessage("Update check requested; laptop will install if newer") },
@@ -582,19 +588,19 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
 
     /** Blocked domains ride the revision pipeline; [registry] (every site ever added) lands in the same atomic write. */
     fun updateCustomBlockedDomains(domains: List<String>, registry: List<String> = emptyList()) {
-        state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         if (domains.size > 100) return setMessage("Too many domains (max 100)")
         if (registry.size > 100) return setMessage("Too many sites tracked (max 100)")
         submitControlOperation(ControlOperation.UpdateCustomBlockedDomains(domains, registry.distinct()))
     }
 
     fun sendCommand(type: String, packageName: String? = null) {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.sendCommand(
             deviceId,
             type,
             packageName,
-            onSuccess = { setMessage("Command sent; waiting for TV") },
+            onSuccess = { setMessage("Command sent; waiting for laptop") },
             onError = ::setMessage
         )
     }
@@ -691,9 +697,9 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         if (!legacyPoliciesLoaded || !legacyModesLoaded || !legacyActiveModeLoaded ||
             !legacySafeModeLoaded || !legacyPinLoaded
         ) {
-            return setMessage("Legacy TV controls are still loading; reconnect and try again")
+            return setMessage("Legacy laptop controls are still loading; reconnect and try again")
         }
-        val deviceId = current.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = current.selectedDeviceId ?: return setMessage("Select a laptop first")
         writer?.seedControlV2(
             deviceId,
             legacyPolicies,
@@ -701,7 +707,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
             legacyActiveMode,
             legacySafeMode,
             legacyPin,
-            onSuccess = { setMessage("Repair sent; waiting for TV validation") },
+            onSuccess = { setMessage("Repair sent; waiting for laptop validation") },
             onError = ::setMessage
         )
     }
@@ -908,7 +914,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     }
                     ControlAvailability.MISSING -> maybeSeedControlV2()
                     ControlAvailability.INVALID -> setMessage(
-                        "TV control is invalid. Mutations are disabled until it is repaired."
+                        "Laptop control is invalid. Mutations are disabled until it is repaired."
                     )
                     ControlAvailability.UNKNOWN -> Unit
                 }
@@ -933,7 +939,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
             legacyActiveMode,
             legacySafeMode,
             legacyPin,
-            onSuccess = { setMessage("TV controls upgraded; waiting for TV acknowledgement") },
+            onSuccess = { setMessage("Laptop controls upgraded; waiting for laptop acknowledgement") },
             onError = {
                 migrationRequested = false
                 setMessage(it)
@@ -1131,12 +1137,12 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 when (request?.status) {
                     PolicyConstants.PAIR_ACCEPTED -> {
                         clearPersistedPairRequest()
-                        setMessage("TV pairing confirmed")
+                        setMessage("Laptop pairing confirmed")
                         attachDeviceList()
                     }
                     PolicyConstants.PAIR_REJECTED -> {
                         clearPersistedPairRequest()
-                        setMessage(request.error ?: "TV rejected the pairing request")
+                        setMessage(request.error ?: "Laptop rejected the pairing request")
                     }
                     PolicyConstants.PAIR_EXPIRED -> {
                         clearPersistedPairRequest()
@@ -1144,7 +1150,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     }
                     PolicyConstants.PAIR_FAILED -> {
                         clearPersistedPairRequest()
-                        setMessage(request.error ?: "TV pairing failed")
+                        setMessage(request.error ?: "Laptop pairing failed")
                     }
                 }
             },
@@ -1162,7 +1168,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         syncRepository?.clearPairRequestObserver()
     }
 
-    private fun controlSent() = setMessage("Sent to TV; waiting for acknowledgement")
+    private fun controlSent() = setMessage("Sent to laptop; waiting for acknowledgement")
 
     private fun promoteConfirmedControl() {
         val current = state.value
@@ -1206,7 +1212,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
             ControlAvailability.MISSING,
             ControlAvailability.UNKNOWN -> {
                 pendingControlOperations.addLast(operation)
-                setMessage("Preparing synchronized TV controls; your change is queued")
+                setMessage("Preparing synchronized laptop controls; your change is queued")
                 maybeSeedControlV2()
             }
         }
@@ -1219,7 +1225,7 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     private fun executeControlOperation(operation: ControlOperation) {
-        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a TV first")
+        val deviceId = state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         val repository = writer ?: return setMessage("Firebase is unavailable")
         when (operation) {
             is ControlOperation.UpdatePolicy -> {
@@ -1301,6 +1307,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 val currentBonus = state.value.desiredControl?.bonus ?: state.value.confirmedControl?.bonus
                 repository.grantBonus(deviceId, currentBonus, operation.appKey, operation.minutes, ::controlSent, ::setMessage)
             }
+            ControlOperation.ResetBonus ->
+                repository.resetBonus(deviceId, ::controlSent, ::setMessage)
             is ControlOperation.UpdateContentFilter ->
                 repository.updateContentFilter(deviceId, operation.filter, ::controlSent, ::setMessage)
             is ControlOperation.UpdateCustomBlockedDomains ->
@@ -1315,6 +1323,10 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun clearMessage() = setMessage(null)
+
+    fun reportError(msg: String) = setMessage(msg)
+
+    fun reportMessage(msg: String) = setMessage(msg)
 
     private fun scheduleOptimisticPolicyCleanup(packageName: String, writtenAt: Long) {
         optimisticPolicyCleanupJobs.remove(packageName)?.cancel()

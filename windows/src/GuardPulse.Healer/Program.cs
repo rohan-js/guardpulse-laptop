@@ -33,6 +33,7 @@ internal static class Program
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "GuardPulse", "Laptop");
 
+    private const long MaxEventsBytes = 512 * 1024;
     private static readonly string EventsPath = Path.Combine(StateDir, "sentinel-events.jsonl");
 
     public static int Main(string[] args)
@@ -144,9 +145,14 @@ internal static class Program
             @"SYSTEM\CurrentControlSet\Control\SafeBoot\Network",
         ];
 
-        foreach (var root in safeBootRoots)
+        foreach (var serviceName in Services)
         {
-            foreach (var serviceName in Services)
+            if (RunSystemTool("sc.exe", $"query \"{serviceName}\"").ExitCode != 0)
+            {
+                continue;
+            }
+
+            foreach (var root in safeBootRoots)
             {
                 try
                 {
@@ -181,7 +187,7 @@ internal static class Program
             return 1;
         }
 
-        var args = $"/create /tn GuardPulseSentinel /tr \"\\\"{selfPath}\\\"\" /sc minute /mo 2 /ru SYSTEM /rl HIGHEST /f";
+        var args = $"/create /tn GuardPulseHealer /tr \"\\\"{selfPath}\\\"\" /sc minute /mo 2 /ru SYSTEM /rl HIGHEST /f";
         var result = RunSystemTool("schtasks.exe", args);
         return result.ExitCode;
     }
@@ -225,6 +231,7 @@ internal static class Program
         try
         {
             Directory.CreateDirectory(StateDir);
+            RotateEventsIfNeeded();
             var ev = new SentinelEvent(type, message, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             var line = JsonSerializer.Serialize(ev, HealerJsonContext.Default.SentinelEvent) + "\n";
             File.AppendAllText(EventsPath, line);
@@ -232,6 +239,48 @@ internal static class Program
         catch
         {
             // logging must never fail the healer
+        }
+    }
+
+    private static void RotateEventsIfNeeded()
+    {
+        try
+        {
+            var info = new FileInfo(EventsPath);
+            if (!info.Exists || info.Length <= MaxEventsBytes)
+            {
+                return;
+            }
+
+            var keepBytes = (int)Math.Min(info.Length, MaxEventsBytes / 2);
+            using var fs = new FileStream(EventsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Seek(-keepBytes, SeekOrigin.End);
+            var buf = new byte[keepBytes];
+            var read = fs.Read(buf, 0, keepBytes);
+            fs.Close();
+
+            var start = 0;
+            for (var i = 0; i < read; i++)
+            {
+                if (buf[i] == (byte)'\n')
+                {
+                    start = i + 1;
+                    break;
+                }
+            }
+
+            if (start < read)
+            {
+                File.WriteAllBytes(EventsPath, buf[start..read]);
+            }
+            else
+            {
+                File.WriteAllText(EventsPath, string.Empty);
+            }
+        }
+        catch
+        {
+            // best-effort rotation
         }
     }
 }

@@ -53,7 +53,7 @@ public sealed partial class AgentHostedService(
     private const int ActivityLabelMax = 160;
     private const int ActivityUrlMax = 2048;
     private const int AppKeyMax = 300;
-    private const int BrowserNameMax = 100;
+    private const int BrowserNameMax = 512;
     private const int BrowserTabMax = 300;
     private const int BrowserUrlMax = 2048;
 
@@ -133,6 +133,7 @@ public sealed partial class AgentHostedService(
     private bool _aclApplied;
     private bool _lockdownActive;
     private long _lastAgentSeenMs;
+    private long _lastSentinelReregisterMs;
     private string? _adminTamperDayKey;
     private bool _policyCacheAclApplied;
     private readonly ConcurrentDictionary<int, bool> _sessionIsAdmin = new();
@@ -429,7 +430,11 @@ public sealed partial class AgentHostedService(
                 // DPAPI — decryptable by ANY local account. It must be locked
                 // exactly as hard as the primary store.
                 Path.Combine(_stateDir, "secrets.bin.mirror"),
-                Path.Combine(_stateDir, "enforcement-state.json")
+                Path.Combine(_stateDir, "enforcement-state.json"),
+                Path.Combine(_stateDir, "pin-retry.json"),
+                Path.Combine(_stateDir, "audit.jsonl"),
+                Path.Combine(_stateDir, "state-seal.key"),
+                Path.Combine(_stateDir, "session-usage.json")
             };
             foreach (var pattern in new[] { "usage-*.json", "offsets-*.json", "blocks-*.json" })
             {
@@ -1078,8 +1083,12 @@ public sealed partial class AgentHostedService(
             }
 
             BrowserPolicyManager.ApplyUrlBlocklist(effectiveCustomUrls);
-            BrowserPolicyManager.ApplyNetworkDoTBlock(categories.Count > 0 || effectiveCustomUrls.Count > 0);
-            _wfp.SetEncryptedDnsBlocked(snapshot.GuardFlags?.DnsProxy == true);
+            var wantEncryptedDnsBlock = snapshot.GuardFlags?.DnsProxy == true;
+            var wfpBlockedDot = _wfp.SetEncryptedDnsBlocked(wantEncryptedDnsBlock) && wantEncryptedDnsBlock;
+            if (!wfpBlockedDot)
+            {
+                BrowserPolicyManager.ApplyNetworkDoTBlock(categories.Count > 0 || effectiveCustomUrls.Count > 0);
+            }
 
             // Real-time layer: push per-tab rules to the session agent (UIA tab close).
             // Parent-typed domains are exact (+www canonical); curated category lists
@@ -1687,11 +1696,23 @@ public sealed partial class AgentHostedService(
             return;
         }
 
-        var pin = snapshot?.Pin;
+        if (VerifyPinOrRecordAttempt(digits))
+        {
+            GrantLockScreenUnlock("PIN");
+        }
+        else
+        {
+            _logger.LogInformation("PIN rejected");
+        }
+    }
+
+    private bool VerifyPinOrRecordAttempt(string candidate)
+    {
+        var pin = _syncEngine.LastValidSnapshot?.Pin;
         if (_pinRetry.IsBlocked())
         {
             _pipeHost.BroadcastPinState(pin is not null, _pinRetry.BlockedUntilMs());
-            return;
+            return false;
         }
 
         var ok = false;
@@ -1699,7 +1720,7 @@ public sealed partial class AgentHostedService(
         {
             try
             {
-                ok = PinHasher.Verify(digits, pin.Salt, pin.Hash, pin.Version, pin.Algorithm, pin.Iterations);
+                ok = PinHasher.Verify(candidate, pin.Salt, pin.Hash, pin.Version, pin.Algorithm, pin.Iterations);
             }
             catch (Exception ex)
             {
@@ -1707,16 +1728,13 @@ public sealed partial class AgentHostedService(
             }
         }
 
-        if (ok)
-        {
-            GrantLockScreenUnlock("PIN");
-        }
-        else
+        if (!ok)
         {
             _pinRetry.RecordFailure();
             _pipeHost.BroadcastPinState(pin is not null, _pinRetry.BlockedUntilMs());
-            _logger.LogInformation("PIN rejected");
         }
+
+        return ok;
     }
 
     private void OnRecoveryCodeReceived(string code)
@@ -1735,9 +1753,15 @@ public sealed partial class AgentHostedService(
 
     private void OnFocusOverrideReceived(string phrase)
     {
-        if (string.IsNullOrWhiteSpace(phrase) || phrase.Trim().Length < 6)
+        if (string.IsNullOrWhiteSpace(phrase))
         {
-            _logger.LogInformation("Focus override phrase rejected");
+            _logger.LogInformation("Focus override rejected: empty input");
+            return;
+        }
+
+        if (!VerifyPinOrRecordAttempt(phrase.Trim()))
+        {
+            _logger.LogInformation("Focus override rejected: PIN verification failed");
             return;
         }
 
@@ -2266,6 +2290,13 @@ public sealed partial class AgentHostedService(
 
             case PolicyConstants.COMMAND_CHECK_UPDATE:
                 await CheckForUpdatesAsync();
+                return;
+
+            case PolicyConstants.COMMAND_GRANT_BONUS:
+                // Bonus grants ride control/v2/bonus; re-evaluate immediately and acknowledge cleanly.
+                EvaluateCurrentForeground();
+                await UploadStatesAsync(true);
+                _logger.LogInformation("grantBonus command acknowledged (app={App})", packageName ?? "<device>");
                 return;
 
             default:
@@ -3467,35 +3498,61 @@ public sealed partial class AgentHostedService(
         {
             try
             {
-                using var result = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                var schtasksPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
+                var healerExists = false;
+                using (var healerQuery = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"),
-                    Arguments = "/query /tn GuardPulseSentinel",
+                    FileName = schtasksPath,
+                    Arguments = "/query /tn GuardPulseHealer",
                     CreateNoWindow = true,
                     UseShellExecute = false,
-                    RedirectStandardOutput = true
-                });
-                var exited = result != null && result.WaitForExit(5_000);
-                if (result != null && !exited)
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                }))
                 {
-                    try { result.Kill(entireProcessTree: true); } catch { }
-                    _logger.LogWarning("schtasks /query timed out after 5s");
-                }
-                else if (result is null || result.ExitCode != 0)
-                {
-                    // Recreate by running the script in self-registration mode.
-                    using var regProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    if (healerQuery != null && healerQuery.WaitForExit(5_000))
                     {
-                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
-                        Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\" -Register",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    });
-                    if (regProc != null && !regProc.WaitForExit(5_000))
-                    {
-                        try { regProc.Kill(entireProcessTree: true); } catch { }
+                        healerExists = healerQuery.ExitCode == 0;
                     }
-                    _logger.LogWarning("GuardPulseSentinel task was missing; re-registered it");
+                    else if (healerQuery != null)
+                    {
+                        try { healerQuery.Kill(entireProcessTree: true); } catch { }
+                    }
+                }
+
+                if (!healerExists && NowMs() - _lastSentinelReregisterMs >= 5 * 60_000L)
+                {
+                    using var result = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = schtasksPath,
+                        Arguments = "/query /tn GuardPulseSentinel",
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true
+                    });
+                    var exited = result != null && result.WaitForExit(5_000);
+                    if (result != null && !exited)
+                    {
+                        try { result.Kill(entireProcessTree: true); } catch { }
+                        _logger.LogWarning("schtasks /query timed out after 5s");
+                    }
+                    else if (result is null || result.ExitCode != 0)
+                    {
+                        _lastSentinelReregisterMs = NowMs();
+                        // Recreate by running the script in self-registration mode.
+                        using var regProc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+                            Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + "\" -Register",
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        });
+                        if (regProc != null && !regProc.WaitForExit(5_000))
+                        {
+                            try { regProc.Kill(entireProcessTree: true); } catch { }
+                        }
+                        _logger.LogWarning("GuardPulseSentinel task was missing; re-registered it");
+                    }
                 }
             }
             catch (Exception ex)
@@ -3512,19 +3569,37 @@ public sealed partial class AgentHostedService(
                 return;
             }
 
-            var lines = File.ReadAllLines(eventsPath);
-            var position = 0L;
+            var fileBytes = File.ReadAllBytes(eventsPath);
             var stored = _secrets.Get("sentinel.events.position");
-            if (long.TryParse(stored, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            var parsed = 0L;
+            if (long.TryParse(stored, System.Globalization.CultureInfo.InvariantCulture, out var p) && p >= 0)
             {
-                position = parsed;
+                parsed = p;
             }
 
+            // Reset if log was truncated/rotated.
+            var startOffset = parsed > fileBytes.Length ? 0 : (int)parsed;
+            var newOffset = startOffset;
+
             var reported = 0;
-            for (var i = 0; i < lines.Length; i++)
+            while (newOffset < fileBytes.Length)
             {
-                position += lines[i].Length + 2; // CRLF-agnostic high-water mark
-                if (position <= parsed || string.IsNullOrWhiteSpace(lines[i]))
+                var nlIndex = Array.IndexOf(fileBytes, (byte)'\n', newOffset);
+                if (nlIndex < 0)
+                {
+                    break; // incomplete trailing line; wait until flushed with newline
+                }
+
+                var lineLength = nlIndex - newOffset;
+                if (lineLength > 0 && fileBytes[newOffset + lineLength - 1] == (byte)'\r')
+                {
+                    lineLength--;
+                }
+
+                var line = System.Text.Encoding.UTF8.GetString(fileBytes, newOffset, lineLength);
+                newOffset = nlIndex + 1;
+
+                if (string.IsNullOrWhiteSpace(line))
                 {
                     continue;
                 }
@@ -3533,7 +3608,7 @@ public sealed partial class AgentHostedService(
                 string? message = null;
                 try
                 {
-                    using var doc = JsonDocument.Parse(lines[i]);
+                    using var doc = JsonDocument.Parse(line);
                     type = GetString(doc.RootElement, "type");
                     message = GetString(doc.RootElement, "message");
                 }
@@ -3550,7 +3625,7 @@ public sealed partial class AgentHostedService(
                 await PushTamperEventAsync(type, message ?? "The protection self-repair sentinel intervened.");
             }
 
-            _secrets.Set("sentinel.events.position", position.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            _secrets.Set("sentinel.events.position", newOffset.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         catch (Exception ex)
         {
@@ -3624,8 +3699,9 @@ public sealed partial class AgentHostedService(
     private const int RtdbPruneBatchSize = 100;
 
     /// <summary>
-    /// Retention sweep for append-only RTDB nodes the agent otherwise grows forever:
-    /// tamperEvents older than 30 days and activity/history records older than 7 days.
+    /// Retention sweep for append-only RTDB nodes the device is permitted to prune:
+    /// activity/history records older than 7 days and messages older than 1 day.
+    /// tamperEvents deletion is owner-only under Firebase Rules V2.1 and is skipped here.
     /// Child keys are listed via GET, stale ids collected, then deleted with one
     /// multi-path null PATCH per batch. Best effort: any failure is logged at Warning
     /// and retried on the next sweep (startup + every 24h).
@@ -3640,7 +3716,6 @@ public sealed partial class AgentHostedService(
             // veto the whole batch and permanently kill the retention sweep.
             foreach (var (label, rootPath, retention, fields) in new (string, string, TimeSpan, string[])[]
                      {
-                         ("tamperEvents", FirebasePaths.DeviceTamperEvents(_deviceId), TamperEventRetention, ["createdAt"]),
                          ("activityHistory", FirebasePaths.DeviceActivityHistory(_deviceId), ActivityHistoryRetention, ["endedAt", "startedAt"]),
                          ("messages", FirebasePaths.DeviceMessages(_deviceId), MessageRetention, ["createdAt"]),
                      })
@@ -4203,26 +4278,124 @@ public sealed partial class AgentHostedService(
 
     private async Task CaptureAndUploadSnapshotAsync()
     {
+        const int maxSnapshotBase64Chars = 262_144;
+        const int maxEncryptedSnapshotChars = 350_000;
+
         var imageBase64 = await _pipeHost.RequestScreenSnapshotAsync(TimeSpan.FromSeconds(15), _ct);
         if (string.IsNullOrEmpty(imageBase64))
         {
             throw new InvalidOperationException("Screen snapshot timed out or returned empty");
         }
 
+        if (imageBase64.Length > maxSnapshotBase64Chars)
+        {
+            throw new InvalidOperationException(
+                $"Screen snapshot exceeds RTDB size limit ({imageBase64.Length} > {maxSnapshotBase64Chars} chars base64)");
+        }
+
         var now = _syncEngine.ServerNowMs();
         var expiresAt = now + 5 * 60_000L;
-        var payload = new JsonObject
+
+        // If a parent X25519 public key exists at devices/{id}/e2eeKeys, encrypt using
+        // E2eeCrypto (HKDF info "GuardPulse-E2EE-v1") in flat RTDB rules format.
+        string? selectedKid = null;
+        byte[]? selectedPubKey = null;
+        try
         {
-            ["imageBase64"] = imageBase64,
-            ["capturedAt"] = now,
-            ["expiresAt"] = expiresAt,
-        };
+            var keysJson = await _firebase.GetAsync($"devices/{_deviceId}/e2eeKeys", _ct);
+            if (!string.IsNullOrWhiteSpace(keysJson) && keysJson.Trim() != "null")
+            {
+                using var doc = JsonDocument.Parse(keysJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    var latestUpdatedAt = long.MinValue;
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object)
+                        {
+                            continue;
+                        }
+
+                        var pubKeyB64 = GetString(prop.Value, "pubKey");
+                        if (string.IsNullOrWhiteSpace(pubKeyB64))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var pubKeyBytes = Convert.FromBase64String(pubKeyB64);
+                            if (pubKeyBytes.Length != E2eeCrypto.KeySizeBytes)
+                            {
+                                continue;
+                            }
+
+                            var updatedAt = GetLong(prop.Value, "updatedAt");
+                            if (updatedAt >= latestUpdatedAt)
+                            {
+                                latestUpdatedAt = updatedAt;
+                                selectedKid = prop.Name;
+                                selectedPubKey = pubKeyBytes;
+                            }
+                        }
+                        catch (FormatException)
+                        {
+                            // skip malformed key entry
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not read e2eeKeys; falling back to plaintext snapshot");
+        }
+
+        JsonObject payload;
+        if (selectedKid is not null && selectedPubKey is not null)
+        {
+            var envelope = E2eeCrypto.Encrypt(imageBase64, selectedPubKey);
+            var ctBytes = Convert.FromBase64String(envelope.Ciphertext);
+            var tagBytes = Convert.FromBase64String(envelope.Tag);
+            var combined = new byte[ctBytes.Length + tagBytes.Length];
+            Buffer.BlockCopy(ctBytes, 0, combined, 0, ctBytes.Length);
+            Buffer.BlockCopy(tagBytes, 0, combined, ctBytes.Length, tagBytes.Length);
+            var encBase64 = Convert.ToBase64String(combined);
+            if (encBase64.Length > maxEncryptedSnapshotChars)
+            {
+                throw new InvalidOperationException(
+                    $"Encrypted screen snapshot exceeds RTDB size limit ({encBase64.Length} > {maxEncryptedSnapshotChars} chars base64)");
+            }
+
+            payload = new JsonObject
+            {
+                ["enc"] = encBase64,
+                ["iv"] = envelope.Nonce,
+                ["epk"] = envelope.SenderPublicKey,
+                ["kid"] = selectedKid,
+                ["alg"] = envelope.Algorithm,
+                ["v"] = envelope.Version,
+                ["capturedAt"] = now,
+                ["expiresAt"] = expiresAt,
+            };
+        }
+        else
+        {
+            payload = new JsonObject
+            {
+                ["imageBase64"] = imageBase64,
+                ["capturedAt"] = now,
+                ["expiresAt"] = expiresAt,
+            };
+        }
 
         await _firebase.PutAsync(
             FirebasePaths.DeviceDiagnosticsSnapshot(_deviceId),
             payload.ToJsonString(JsonOpts),
             _ct);
-        _logger.LogInformation("Uploaded screen snapshot ({Bytes} chars base64)", imageBase64.Length);
+        _logger.LogInformation("Uploaded screen snapshot ({Mode}, {Bytes} chars base64)",
+            selectedKid is not null ? $"e2ee:{selectedKid}" : "plaintext",
+            imageBase64.Length);
     }
 
     private async Task PruneExpiredSnapshotAsync(long nowMs)

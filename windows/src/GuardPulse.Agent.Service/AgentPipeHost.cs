@@ -472,8 +472,19 @@ internal sealed class AgentPipeHost : IDisposable
                     var line = await reader.ReadLineAsync(ct);
                     if (line is null) break;
                     var uptimeMs = Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _startedAtMs);
-                    var reply = new WatchdogPingReply("pong", true, Environment.ProcessId, uptimeMs);
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(reply, ServiceJsonContext.Relaxed.WatchdogPingReply));
+                    var version = typeof(AgentPipeHost).Assembly.GetName().Version?.ToString(3);
+                    var reply = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["t"] = "pong",
+                        ["ok"] = true,
+                        ["pid"] = Environment.ProcessId,
+                        ["uptimeMs"] = uptimeMs,
+                    };
+                    if (!string.IsNullOrEmpty(version))
+                    {
+                        reply["version"] = version;
+                    }
+                    await writer.WriteLineAsync(reply.ToJsonString(ServiceJsonContext.RelaxedOptions));
                 }
             }
             catch (OperationCanceledException) { }
@@ -519,6 +530,7 @@ internal sealed class AgentPipeHost : IDisposable
                     if (_knownAgentPids != null && !_knownAgentPids().Contains(pid))
                     {
                         _logger.LogWarning("Rejecting pipe client with unknown pid {Pid}", pid);
+                        client.Rejected = true;
                         client.Dispose();
                         break;
                     }
@@ -909,7 +921,10 @@ internal sealed class AgentPipeHost : IDisposable
 
         _logger.LogInformation("Session agent disconnected (endpoint {Id}, {Count} connected)",
             client.Id, ConnectedAgents);
-        AgentDisconnected?.Invoke();
+        if (!client.Rejected)
+        {
+            AgentDisconnected?.Invoke();
+        }
         client.Dispose();
     }
 
@@ -1055,6 +1070,7 @@ internal sealed class AgentPipeHost : IDisposable
         public int ClientPid { get; }
         public bool IsNativeHost { get; }
         public bool IsAuthenticated { get; set; }
+        public bool Rejected { get; set; }
         public int Session { get; set; }
 
         public bool IsConnected

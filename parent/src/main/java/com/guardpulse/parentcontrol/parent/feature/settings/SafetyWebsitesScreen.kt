@@ -92,8 +92,11 @@ fun SafetyWebsitesScreen(
     }
     var pomodoroSavedHint by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
 
+    val blockedDomainSet = remember(customBlockedDomains) {
+        customBlockedDomains.map { it.lowercase() }.toSet()
+    }
     val knownSites = remember(customSites, customBlockedDomains) {
-        (customSites + customBlockedDomains).distinct().sorted()
+        (customSites + customBlockedDomains).map { it.lowercase() }.distinct().sorted()
     }
     var customInput by remember(selectedDeviceId) { mutableStateOf("") }
     var customError by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
@@ -401,7 +404,7 @@ fun SafetyWebsitesScreen(
                         color = scheme.outlineVariant.copy(alpha = 0.4f)
                     )
                     knownSites.forEach { domain ->
-                        val isBlocked = domain in customBlockedDomains
+                        val isBlocked = domain.lowercase() in blockedDomainSet
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -432,7 +435,7 @@ fun SafetyWebsitesScreen(
                                         destructive = true
                                     ) {
                                         onSaveCustomSites(
-                                            customBlockedDomains - domain,
+                                            customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) },
                                             knownSites - domain
                                         )
                                     }
@@ -449,9 +452,9 @@ fun SafetyWebsitesScreen(
                                 enabled = controlsEnabled,
                                 onCheckedChange = { allowed ->
                                     val nextBlocked = if (allowed) {
-                                        customBlockedDomains - domain
+                                        customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) }
                                     } else {
-                                        (customBlockedDomains + domain).distinct()
+                                        (customBlockedDomains + domain).map { it.lowercase() }.distinct()
                                     }
                                     onSaveCustomSites(nextBlocked, knownSites)
                                 }

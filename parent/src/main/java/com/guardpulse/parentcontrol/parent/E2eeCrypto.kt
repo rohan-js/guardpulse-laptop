@@ -16,7 +16,9 @@ data class SnapshotEnvelope(
     val version: Int = 1,
     val ephemeralPublicKeyBase64: String,
     val nonceBase64: String,
-    val ciphertextBase64: String
+    val ciphertextBase64: String,
+    val keyId: String? = null,
+    val algorithm: String? = null
 )
 
 /**
@@ -30,7 +32,7 @@ object E2eeCrypto {
     private const val KEY_LENGTH_BYTES = 32
     private const val NONCE_LENGTH_BYTES = 12
     private const val GCM_TAG_BITS = 128
-    private val HKDF_INFO = "GuardPulse-Snapshot-v1".toByteArray(Charsets.UTF_8)
+    private val HKDF_INFO = "GuardPulse-E2EE-v1".toByteArray(Charsets.UTF_8)
 
     private val P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
     private val A24: BigInteger = BigInteger.valueOf(121665)

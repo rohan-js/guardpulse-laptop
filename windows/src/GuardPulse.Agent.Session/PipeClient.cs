@@ -110,6 +110,7 @@ public sealed class PipeClient : IDisposable
                 return;
             }
 
+            var writeFailed = false;
             lock (_sendLock)
             {
                 try
@@ -120,16 +121,31 @@ public sealed class PipeClient : IDisposable
                     if (_writer is null)
                     {
                         _outbound.Writer.TryWrite(queued);
-                        continue;
+                        writeFailed = true;
                     }
-
-                    _writer.WriteLine(queued.Json);
+                    else
+                    {
+                        _writer.WriteLine(queued.Json);
+                    }
                 }
                 catch (Exception)
                 {
                     // write failed (pipe down mid-send): requeue; the reconnect
                     // filter in RunAsync retains/drops this backlog
                     _outbound.Writer.TryWrite(queued);
+                    writeFailed = true;
+                }
+            }
+
+            if (writeFailed)
+            {
+                try
+                {
+                    await Task.Delay(100, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
                 }
             }
         }

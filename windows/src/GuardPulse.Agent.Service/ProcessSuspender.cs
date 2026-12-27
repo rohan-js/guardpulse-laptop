@@ -603,12 +603,16 @@ internal sealed class ProcessSuspender : IDisposable
     public void ResumeProcessesForApp(string appKey)
     {
         if (string.IsNullOrEmpty(appKey)) return;
-        List<SuspendedProcess> snapshot;
+        List<SuspendedProcess> all;
         lock (_gate)
         {
-            snapshot = [.. _suspendedByPid.Values.Where(e =>
-                string.Equals(e.AppKey, appKey, StringComparison.OrdinalIgnoreCase) || MatchesApp(e.Process, appKey))];
+            all = [.. _suspendedByPid.Values];
         }
+
+        // Evaluate MatchesApp outside _gate so disk/PE/SHA-256 identity work
+        // does not stall concurrent suspend/resume operations.
+        var snapshot = all.Where(e =>
+            string.Equals(e.AppKey, appKey, StringComparison.OrdinalIgnoreCase) || MatchesApp(e.Process, appKey)).ToList();
 
         var (ok, failed) = ResumeEntriesWithResult(snapshot);
         lock (_gate)

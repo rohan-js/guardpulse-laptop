@@ -12,23 +12,24 @@ const RETENTION_DAYS = 30;
 const MS_PER_DAY = 86_400_000;
 
 interface UnlockRequestPayload {
-  appName?: string;
-  exePath?: string;
+  requestId?: string;
+  packageName?: string;
   reason?: string;
-  requestedAt?: number;
-  minutesRequested?: number;
+  status?: string;
+  createdAt?: number;
+  note?: string;
 }
 
 interface TamperEventPayload {
+  eventId?: string;
   type?: string;
-  detail?: string;
-  severity?: string;
-  timestamp?: number;
+  message?: string;
+  createdAt?: number;
 }
 
 async function getOwnerFcmTokens(deviceId: string): Promise<string[]> {
   const db = getDatabase();
-  const deviceSnap = await db.ref(`devices/${deviceId}/ownerUid`).get();
+  const deviceSnap = await db.ref(`devices/${deviceId}/meta/ownerUid`).get();
   const ownerUid = deviceSnap.val() as string | null;
   if (!ownerUid) {
     return [];
@@ -41,11 +42,14 @@ async function getOwnerFcmTokens(deviceId: string): Promise<string[]> {
   const tokenSet = new Set<string>();
   await Promise.all(
     Array.from(uids).map(async (uid) => {
-      const snap = await db.ref(`users/${uid}/fcmTokens`).get();
+      const snap = await db.ref(`users/${uid}/pushTokens`).get();
       const map = (snap.val() as Record<string, unknown> | null) ?? {};
-      for (const [token, active] of Object.entries(map)) {
-        if (active && token.length > 10) {
-          tokenSet.add(token);
+      for (const entry of Object.values(map)) {
+        if (entry && typeof entry === "object" && "token" in entry) {
+          const token = (entry as { token?: unknown }).token;
+          if (typeof token === "string" && token.length > 10) {
+            tokenSet.add(token);
+          }
         }
       }
     }),
@@ -90,17 +94,18 @@ export const onUnlockRequestCreated = onValueCreated(
   async (event) => {
     const { deviceId, requestId } = event.params;
     const payload = (event.data.val() as UnlockRequestPayload | null) ?? {};
-    const target = payload.appName || payload.exePath || "an app";
-    const minutes = payload.minutesRequested ? ` (${payload.minutesRequested}m)` : "";
+    const target = payload.packageName || "an app";
+    const reason = payload.reason ? ` (${payload.reason})` : "";
 
     await sendMulticastAlert(
       deviceId,
       "Unlock Request",
-      `Request to unlock ${target}${minutes}`,
+      `Request to unlock ${target}${reason}`,
       {
         kind: "unlockRequest",
         requestId,
         target,
+        status: payload.status || "pending",
       },
     );
   },
@@ -115,7 +120,7 @@ export const onTamperEventCreated = onValueCreated(
     const { deviceId, eventId } = event.params;
     const payload = (event.data.val() as TamperEventPayload | null) ?? {};
     const eventType = payload.type || "unknown";
-    const detail = payload.detail ? `: ${payload.detail}` : "";
+    const detail = payload.message ? `: ${payload.message}` : "";
 
     await sendMulticastAlert(
       deviceId,
@@ -125,7 +130,6 @@ export const onTamperEventCreated = onValueCreated(
         kind: "tamperEvent",
         eventId,
         eventType,
-        severity: payload.severity || "high",
       },
     );
   },
@@ -153,7 +157,7 @@ export const nightlyRetentionAndRollup = onSchedule(
       const tamperSnap = await db.ref(`devices/${deviceId}/tamperEvents`).get();
       const tamperMap = (tamperSnap.val() as Record<string, TamperEventPayload> | null) ?? {};
       for (const [id, ev] of Object.entries(tamperMap)) {
-        if (typeof ev.timestamp === "number" && ev.timestamp < cutoffMs) {
+        if (typeof ev.createdAt === "number" && ev.createdAt < cutoffMs) {
           updates[`devices/${deviceId}/tamperEvents/${id}`] = null;
           prunedEvents++;
         }
@@ -163,7 +167,7 @@ export const nightlyRetentionAndRollup = onSchedule(
       const unlockSnap = await db.ref(`devices/${deviceId}/unlockRequests`).get();
       const unlockMap = (unlockSnap.val() as Record<string, UnlockRequestPayload> | null) ?? {};
       for (const [id, req] of Object.entries(unlockMap)) {
-        if (typeof req.requestedAt === "number" && req.requestedAt < cutoffMs) {
+        if (typeof req.createdAt === "number" && req.createdAt < cutoffMs) {
           updates[`devices/${deviceId}/unlockRequests/${id}`] = null;
           prunedEvents++;
         }

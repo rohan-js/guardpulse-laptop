@@ -13,7 +13,7 @@ const RETENTION_DAYS = 30;
 const MS_PER_DAY = 86_400_000;
 async function getOwnerFcmTokens(deviceId) {
     const db = (0, database_1.getDatabase)();
-    const deviceSnap = await db.ref(`devices/${deviceId}/ownerUid`).get();
+    const deviceSnap = await db.ref(`devices/${deviceId}/meta/ownerUid`).get();
     const ownerUid = deviceSnap.val();
     if (!ownerUid) {
         return [];
@@ -23,11 +23,14 @@ async function getOwnerFcmTokens(deviceId) {
     const uids = new Set([ownerUid, ...Object.keys(coOwners).filter((k) => coOwners[k])]);
     const tokenSet = new Set();
     await Promise.all(Array.from(uids).map(async (uid) => {
-        const snap = await db.ref(`users/${uid}/fcmTokens`).get();
+        const snap = await db.ref(`users/${uid}/pushTokens`).get();
         const map = snap.val() ?? {};
-        for (const [token, active] of Object.entries(map)) {
-            if (active && token.length > 10) {
-                tokenSet.add(token);
+        for (const entry of Object.values(map)) {
+            if (entry && typeof entry === "object" && "token" in entry) {
+                const token = entry.token;
+                if (typeof token === "string" && token.length > 10) {
+                    tokenSet.add(token);
+                }
             }
         }
     }));
@@ -59,12 +62,13 @@ exports.onUnlockRequestCreated = (0, database_2.onValueCreated)({
 }, async (event) => {
     const { deviceId, requestId } = event.params;
     const payload = event.data.val() ?? {};
-    const target = payload.appName || payload.exePath || "an app";
-    const minutes = payload.minutesRequested ? ` (${payload.minutesRequested}m)` : "";
-    await sendMulticastAlert(deviceId, "Unlock Request", `Request to unlock ${target}${minutes}`, {
+    const target = payload.packageName || "an app";
+    const reason = payload.reason ? ` (${payload.reason})` : "";
+    await sendMulticastAlert(deviceId, "Unlock Request", `Request to unlock ${target}${reason}`, {
         kind: "unlockRequest",
         requestId,
         target,
+        status: payload.status || "pending",
     });
 });
 exports.onTamperEventCreated = (0, database_2.onValueCreated)({
@@ -74,12 +78,11 @@ exports.onTamperEventCreated = (0, database_2.onValueCreated)({
     const { deviceId, eventId } = event.params;
     const payload = event.data.val() ?? {};
     const eventType = payload.type || "unknown";
-    const detail = payload.detail ? `: ${payload.detail}` : "";
+    const detail = payload.message ? `: ${payload.message}` : "";
     await sendMulticastAlert(deviceId, "GuardPulse Tamper Alert", `Tamper event (${eventType})${detail}`, {
         kind: "tamperEvent",
         eventId,
         eventType,
-        severity: payload.severity || "high",
     });
 });
 exports.nightlyRetentionAndRollup = (0, scheduler_1.onSchedule)({
@@ -99,7 +102,7 @@ exports.nightlyRetentionAndRollup = (0, scheduler_1.onSchedule)({
         const tamperSnap = await db.ref(`devices/${deviceId}/tamperEvents`).get();
         const tamperMap = tamperSnap.val() ?? {};
         for (const [id, ev] of Object.entries(tamperMap)) {
-            if (typeof ev.timestamp === "number" && ev.timestamp < cutoffMs) {
+            if (typeof ev.createdAt === "number" && ev.createdAt < cutoffMs) {
                 updates[`devices/${deviceId}/tamperEvents/${id}`] = null;
                 prunedEvents++;
             }
@@ -108,7 +111,7 @@ exports.nightlyRetentionAndRollup = (0, scheduler_1.onSchedule)({
         const unlockSnap = await db.ref(`devices/${deviceId}/unlockRequests`).get();
         const unlockMap = unlockSnap.val() ?? {};
         for (const [id, req] of Object.entries(unlockMap)) {
-            if (typeof req.requestedAt === "number" && req.requestedAt < cutoffMs) {
+            if (typeof req.createdAt === "number" && req.createdAt < cutoffMs) {
                 updates[`devices/${deviceId}/unlockRequests/${id}`] = null;
                 prunedEvents++;
             }

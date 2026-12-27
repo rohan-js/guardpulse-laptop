@@ -16,6 +16,9 @@ internal sealed class EngagementSensor : IDisposable
     public const int AudioActiveRequiredSeconds = 2;
     public const long MaxPassiveAudioMs = 2_700_000; // 45 minutes
 
+    private const long AudioRetryCooldownMs = 30_000;
+    private const long AudioMaxRetryCooldownMs = 300_000;
+
     private readonly object _gate = new();
     private readonly bool[] _audioSamples = new bool[AudioHistoryWindowSeconds];
     private readonly Timer _sampleTimer;
@@ -23,7 +26,8 @@ internal sealed class EngagementSensor : IDisposable
     private int _sampleCount;
     private long _passiveAudioStartTick;
     private volatile bool _isEngaged = true;
-    private volatile bool _audioFailed;
+    private long _audioRetryAfterTick;
+    private int _audioFailureCount;
     private bool _disposed;
 
     public EngagementSensor()
@@ -68,9 +72,8 @@ internal sealed class EngagementSensor : IDisposable
                 else
                 {
                     _passiveAudioStartTick = 0;
-                    // On headless/VM systems where COM audio APIs fail, fall back to true
-                    // so we never falsely stop counting or crash the session agent.
-                    _isEngaged = _audioFailed;
+                    // Fall back to input-only idle detection when audio is silent or unavailable.
+                    _isEngaged = false;
                 }
             }
         }
@@ -99,7 +102,8 @@ internal sealed class EngagementSensor : IDisposable
 
     private bool CheckAudioPeakActive()
     {
-        if (_audioFailed)
+        var now = Environment.TickCount64;
+        if (now < Volatile.Read(ref _audioRetryAfterTick))
         {
             return false;
         }
@@ -108,10 +112,14 @@ internal sealed class EngagementSensor : IDisposable
         try
         {
             peak = ReadCurrentAudioPeak();
+            Volatile.Write(ref _audioFailureCount, 0);
+            Volatile.Write(ref _audioRetryAfterTick, 0);
         }
         catch
         {
-            _audioFailed = true;
+            var failures = Interlocked.Increment(ref _audioFailureCount);
+            var backoffMs = Math.Min(AudioMaxRetryCooldownMs, AudioRetryCooldownMs * (1L << Math.Min(failures - 1, 4)));
+            Volatile.Write(ref _audioRetryAfterTick, now + backoffMs);
             return false;
         }
 

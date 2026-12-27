@@ -150,7 +150,6 @@ private fun currentDayKeyAndMinute(nowMs: Long): Pair<String, Int> {
 
 private fun bonusDayKeyUtc(epochMs: Long): String {
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    fmt.timeZone = TimeZone.getTimeZone("UTC")
     return fmt.format(Date(epochMs))
 }
 
@@ -916,6 +915,7 @@ internal fun ScheduleCard(
     var weeklyDay by remember(schedule.weeklyWindows) { mutableStateOf("mon") }
     var weeklyStart by remember { mutableIntStateOf(8 * 60) }
     var weeklyEnd by remember { mutableIntStateOf(21 * 60) }
+    var draftOverrideHint by remember { mutableStateOf<String?>(null) }
     var pickerRequest by remember { mutableStateOf<TimePickerRequest?>(null) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -1045,7 +1045,7 @@ internal fun ScheduleCard(
             color = scheme.onSurface
         )
         Text(
-            text = "Tap any day row to pick a custom window.",
+            text = "Tap a day row to prefill its draft override below, then tap Add to save.",
             style = MaterialTheme.typography.labelSmall,
             color = scheme.onSurfaceVariant
         )
@@ -1085,11 +1085,14 @@ internal fun ScheduleCard(
                             weeklyDay = key
                             val first = weeklyWindows[key]?.firstOrNull()
                             val startMin = first?.startMinute ?: draftStart
+                            val endMin = first?.endMinute ?: weeklyEnd
+                            weeklyEnd = endMin
                             pickerRequest = TimePickerRequest(
-                                title = "$label start time",
+                                title = "$label draft override start",
                                 initialMinute = startMin,
                                 onPick = { picked ->
                                     weeklyStart = picked
+                                    draftOverrideHint = "Draft override selected for $label (${formatMinuteOfDay(picked)}–${formatMinuteOfDay(weeklyEnd)}) — tap Add below to save."
                                 }
                             )
                         }
@@ -1216,11 +1219,20 @@ internal fun ScheduleCard(
                     if (currentList.none { it.startMinute == weeklyStart && it.endMinute == weeklyEnd }) {
                         updated[weeklyDay] = currentList + ControlTimeWindow(weeklyStart, weeklyEnd)
                         onSaveSchedule(schedule.copy(weeklyWindows = updated))
+                        draftOverrideHint = null
                     }
                 }
             ) {
                 Text("Add")
             }
+        }
+        draftOverrideHint?.let { hint ->
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.primary,
+                modifier = Modifier.padding(top = 6.dp)
+            )
         }
 
         val entries = WEEK_DAYS.mapNotNull { (key, label) ->

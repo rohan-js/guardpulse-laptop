@@ -476,6 +476,23 @@ class ParentRepository(
         }
     }
 
+    /** Clears all bonus minutes for the device and apps. */
+    fun resetBonus(
+        deviceId: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(
+            deviceId,
+            PolicyConstants.REVISION_BONUS,
+            "reset",
+            onSuccess,
+            onError
+        ) { updates ->
+            updates[FirebasePaths.deviceControlV2Bonus(deviceId)] = null
+        }
+    }
+
     /** Content filter categories (social, gambling, adult, gaming); null clears it. */
     fun updateContentFilter(
         deviceId: String,
@@ -934,7 +951,7 @@ class ParentRepository(
 
     private fun requireUid(onError: (String) -> Unit): String? {
         return auth.currentUser?.uid ?: run {
-            onError("Sign in before changing TV controls")
+            onError("Sign in before changing laptop controls")
             null
         }
     }

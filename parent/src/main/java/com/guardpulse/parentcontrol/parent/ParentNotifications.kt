@@ -308,20 +308,29 @@ object ParentNotifications {
 
 fun ensureChannel(context: Context) = ParentNotifications.ensureChannels(context)
 
-fun notifyUnlockRequest(context: Context, request: UnlockRequest) =
-    ParentNotifications.showUnlockNotification(context, deviceId = null, deviceLabel = null, request = request)
+fun notifyUnlockRequest(
+    context: Context,
+    request: UnlockRequest,
+    deviceId: String? = null,
+    deviceLabel: String? = null
+) = ParentNotifications.showUnlockNotification(context, deviceId = deviceId, deviceLabel = deviceLabel, request = request)
 
-fun notifyTamper(context: Context, event: TamperEvent) =
-    ParentNotifications.showTamperNotification(context, deviceId = null, deviceLabel = null, event = event)
+fun notifyTamper(
+    context: Context,
+    event: TamperEvent,
+    deviceId: String? = null,
+    deviceLabel: String? = null
+) = ParentNotifications.showTamperNotification(context, deviceId = deviceId, deviceLabel = deviceLabel, event = event)
 
 fun notifyOffline(
     context: Context,
     deviceLabel: String,
     severity: OfflineSeverity = OfflineSeverity.StoppedRed,
-    lastSeen: Long? = null
+    lastSeen: Long? = null,
+    deviceId: String? = null
 ) = ParentNotifications.showOfflineNotification(
     context = context,
-    deviceId = null,
+    deviceId = deviceId,
     deviceLabel = deviceLabel,
     severity = severity,
     lastSeen = lastSeen

@@ -69,8 +69,8 @@ class ParentAlertWorker(
                 val stoppedBy = deviceNode.child("stoppedBy").getValue(String::class.java)
 
                 checkOfflineAlert(prefs, deviceId, label, online, lastSeen, stoppedBy, now)
-                checkUnlockRequests(db, prefs, deviceId, now)
-                checkTamperEvents(db, prefs, deviceId)
+                checkUnlockRequests(db, prefs, deviceId, label.ifBlank { deviceId }, now)
+                checkTamperEvents(db, prefs, deviceId, label.ifBlank { deviceId })
             }
 
             // Clean up notified offline markers for removed devices.
@@ -104,7 +104,13 @@ class ParentAlertWorker(
 
         if ((stopped || dark) && deviceId !in notified) {
             val severity = if (byPin) OfflineSeverity.StoppedByPin else OfflineSeverity.StoppedRed
-            notifyOffline(applicationContext, label.ifBlank { deviceId }, severity, lastSeen)
+            notifyOffline(
+                context = applicationContext,
+                deviceLabel = label.ifBlank { deviceId },
+                severity = severity,
+                lastSeen = lastSeen,
+                deviceId = deviceId
+            )
             notified += deviceId
             prefs.edit().putStringSet(KEY_NOTIFIED_OFFLINE, notified).apply()
         } else if (online && deviceId in notified) {
@@ -117,6 +123,7 @@ class ParentAlertWorker(
         db: com.google.firebase.database.DatabaseReference,
         prefs: SharedPreferences,
         deviceId: String,
+        deviceLabel: String,
         now: Long
     ) {
         val snapshot = runCatching {
@@ -161,7 +168,7 @@ class ParentAlertWorker(
                     (it.expiresAt ?: Long.MAX_VALUE) > now &&
                     it.requestId !in seen
             }.forEach { request ->
-                notifyUnlockRequest(applicationContext, request)
+                notifyUnlockRequest(applicationContext, request, deviceId = deviceId, deviceLabel = deviceLabel)
             }
         }
 
@@ -175,7 +182,8 @@ class ParentAlertWorker(
     private fun checkTamperEvents(
         db: com.google.firebase.database.DatabaseReference,
         prefs: SharedPreferences,
-        deviceId: String
+        deviceId: String,
+        deviceLabel: String
     ) {
         val snapshot = runCatching {
             Tasks.await(
@@ -204,7 +212,7 @@ class ParentAlertWorker(
 
         if (initialized) {
             events.filter { it.eventId !in seen }.forEach { event ->
-                notifyTamper(applicationContext, event)
+                notifyTamper(applicationContext, event, deviceId = deviceId, deviceLabel = deviceLabel)
             }
         }
 

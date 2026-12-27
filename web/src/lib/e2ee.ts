@@ -1,11 +1,16 @@
 import { base64UrlToBytes, bytesToBase64Url, type SnapshotDiag } from './protocol';
 
-const HKDF_INFO = new TextEncoder().encode('GuardPulse-Snapshot-E2EE-v1');
+const HKDF_INFO = new TextEncoder().encode('GuardPulse-E2EE-v1');
+export const E2EE_ALGORITHM = 'X25519-HKDF-SHA256-AES-256-GCM';
+export const E2EE_VERSION = 1;
 
 export interface EncryptedSnapshotPayload {
-  ephemeralPublicKeyBase64: string;
-  ivBase64: string;
-  ciphertextBase64: string;
+  enc: string;
+  iv: string;
+  epk: string;
+  kid?: string;
+  alg?: string;
+  v?: number;
 }
 
 /**
@@ -52,7 +57,8 @@ async function deriveAesKey(
 /** Encrypts plaintext bytes using X25519 ephemeral key + HKDF-SHA256 + AES-256-GCM. */
 export async function encryptSnapshotBytes(
   plaintext: Uint8Array,
-  recipientPublicKeyBase64: string
+  recipientPublicKeyBase64: string,
+  kid?: string
 ): Promise<EncryptedSnapshotPayload> {
   const recipientPubBytes = base64UrlToBytes(recipientPublicKeyBase64);
   const recipientPub = await crypto.subtle.importKey(
@@ -78,9 +84,12 @@ export async function encryptSnapshotBytes(
   );
   const ephPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey));
   return {
-    ephemeralPublicKeyBase64: bytesToBase64Url(ephPubRaw),
-    ivBase64: bytesToBase64Url(iv),
-    ciphertextBase64: bytesToBase64Url(ciphertext),
+    enc: bytesToBase64Url(ciphertext),
+    iv: bytesToBase64Url(iv),
+    epk: bytesToBase64Url(ephPubRaw),
+    ...(kid ? { kid } : {}),
+    alg: E2EE_ALGORITHM,
+    v: E2EE_VERSION,
   };
 }
 
@@ -89,9 +98,9 @@ export async function decryptSnapshotBytes(
   payload: EncryptedSnapshotPayload,
   recipientPrivateKey: CryptoKey
 ): Promise<Uint8Array> {
-  const ephPubBytes = base64UrlToBytes(payload.ephemeralPublicKeyBase64);
-  const ivBytes = base64UrlToBytes(payload.ivBase64);
-  const cipherBytes = base64UrlToBytes(payload.ciphertextBase64);
+  const ephPubBytes = base64UrlToBytes(payload.epk);
+  const ivBytes = base64UrlToBytes(payload.iv);
+  const cipherBytes = base64UrlToBytes(payload.enc);
 
   const ephPub = await crypto.subtle.importKey(
     'raw',
@@ -124,7 +133,7 @@ export async function resolveSnapshotImageBase64(
     return { imageBase64: snap.imageBase64, encrypted: false, error: null };
   }
 
-  if (snap.ciphertextBase64 && snap.ivBase64 && snap.ephemeralPublicKeyBase64) {
+  if (snap.enc && snap.iv && snap.epk) {
     if (!recipientPrivateKey) {
       return {
         imageBase64: null,
@@ -135,9 +144,12 @@ export async function resolveSnapshotImageBase64(
     try {
       const bytes = await decryptSnapshotBytes(
         {
-          ciphertextBase64: snap.ciphertextBase64,
-          ivBase64: snap.ivBase64,
-          ephemeralPublicKeyBase64: snap.ephemeralPublicKeyBase64,
+          enc: snap.enc,
+          iv: snap.iv,
+          epk: snap.epk,
+          kid: snap.kid,
+          alg: snap.alg,
+          v: snap.v,
         },
         recipientPrivateKey
       );

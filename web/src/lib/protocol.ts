@@ -474,9 +474,12 @@ export interface HardeningReport {
 
 export interface SnapshotDiag {
   imageBase64?: string;
-  ciphertextBase64?: string;
-  ivBase64?: string;
-  ephemeralPublicKeyBase64?: string;
+  enc?: string;
+  iv?: string;
+  epk?: string;
+  kid?: string;
+  alg?: string;
+  v?: number;
   capturedAt: number | null;
   expiresAt: number | null;
 }
@@ -1246,14 +1249,16 @@ export function parseHardening(raw: Record<string, unknown> | null | undefined):
 export function parseSnapshotDiag(raw: Record<string, unknown> | null | undefined): SnapshotDiag | null {
   if (!raw || typeof raw !== 'object') return null;
   const hasPlain = typeof raw.imageBase64 === 'string' && raw.imageBase64.length > 0;
-  const hasEnc = typeof raw.ciphertextBase64 === 'string' && raw.ciphertextBase64.length > 0;
+  const hasEnc = typeof raw.enc === 'string' && raw.enc.length > 0;
   if (!hasPlain && !hasEnc) return null;
   return {
     imageBase64: hasPlain ? (raw.imageBase64 as string) : undefined,
-    ciphertextBase64: hasEnc ? (raw.ciphertextBase64 as string) : undefined,
-    ivBase64: typeof raw.ivBase64 === 'string' ? raw.ivBase64 : undefined,
-    ephemeralPublicKeyBase64:
-      typeof raw.ephemeralPublicKeyBase64 === 'string' ? raw.ephemeralPublicKeyBase64 : undefined,
+    enc: hasEnc ? (raw.enc as string) : undefined,
+    iv: typeof raw.iv === 'string' ? raw.iv : undefined,
+    epk: typeof raw.epk === 'string' ? raw.epk : undefined,
+    kid: typeof raw.kid === 'string' ? raw.kid : undefined,
+    alg: typeof raw.alg === 'string' ? raw.alg : undefined,
+    v: num(raw.v) ?? undefined,
     capturedAt: num(raw.capturedAt),
     expiresAt: num(raw.expiresAt),
   };

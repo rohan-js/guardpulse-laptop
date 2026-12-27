@@ -473,20 +473,39 @@ class ParentSyncRepository(
                 val imageBase64 = snapshot.child("imageBase64").getValue(String::class.java).orEmpty()
                 val capturedAt = snapshot.child("capturedAt").getValue(Long::class.java) ?: 0L
                 val expiresAt = snapshot.child("expiresAt").getValue(Long::class.java) ?: 0L
+                val flatEnc = snapshot.child("enc").getValue(String::class.java).orEmpty()
+                val flatIv = snapshot.child("iv").getValue(String::class.java).orEmpty()
+                val flatEpk = snapshot.child("epk").getValue(String::class.java).orEmpty()
+                val flatKid = snapshot.child("kid").getValue(String::class.java)
+                val flatAlg = snapshot.child("alg").getValue(String::class.java)
+                val flatV = snapshot.child("v").getValue(Long::class.java)?.toInt() ?: 1
                 val envNode = snapshot.child("envelope")
-                val envelope = if (envNode.exists()) {
-                    val epk = envNode.child("ephemeralPublicKey").getValue(String::class.java).orEmpty()
-                    val nonce = envNode.child("nonce").getValue(String::class.java).orEmpty()
-                    val ct = envNode.child("ciphertext").getValue(String::class.java).orEmpty()
-                    if (epk.isNotBlank() && nonce.isNotBlank() && ct.isNotBlank()) {
+                val envelope = when {
+                    flatEnc.isNotBlank() && flatIv.isNotBlank() && flatEpk.isNotBlank() -> {
                         SnapshotEnvelope(
-                            version = envNode.child("v").getValue(Long::class.java)?.toInt() ?: 1,
-                            ephemeralPublicKeyBase64 = epk,
-                            nonceBase64 = nonce,
-                            ciphertextBase64 = ct
+                            version = flatV,
+                            ephemeralPublicKeyBase64 = flatEpk,
+                            nonceBase64 = flatIv,
+                            ciphertextBase64 = flatEnc,
+                            keyId = flatKid,
+                            algorithm = flatAlg
                         )
-                    } else null
-                } else null
+                    }
+                    envNode.exists() -> {
+                        val epk = envNode.child("ephemeralPublicKey").getValue(String::class.java).orEmpty()
+                        val nonce = envNode.child("nonce").getValue(String::class.java).orEmpty()
+                        val ct = envNode.child("ciphertext").getValue(String::class.java).orEmpty()
+                        if (epk.isNotBlank() && nonce.isNotBlank() && ct.isNotBlank()) {
+                            SnapshotEnvelope(
+                                version = envNode.child("v").getValue(Long::class.java)?.toInt() ?: 1,
+                                ephemeralPublicKeyBase64 = epk,
+                                nonceBase64 = nonce,
+                                ciphertextBase64 = ct
+                            )
+                        } else null
+                    }
+                    else -> null
+                }
                 observer.onSnapshot(
                     if (imageBase64.isNotBlank() || envelope != null) {
                         ScreenSnapshotState(

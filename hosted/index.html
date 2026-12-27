@@ -1899,7 +1899,7 @@ const loadDevice = withBusy("loadDevice", async (id) => {
   setHeader("Loading device…");
   $("btnBack").classList.remove("hidden");
   $("btnDiag").classList.remove("hidden");
-  $("btnWriteTest").classList.remove("hidden");
+  $("btnWriteTest").classList.add("hidden");
   show("loading"); $("loadMsg").textContent = "Loading device…";
   startDeviceStreams(id);
   try {

@@ -2,74 +2,60 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://guardpulse.local/schema/v2/e2ee-envelope.schema.json",
   "title": "GuardPulse E2EE Envelope",
-  "description": "Versioned X25519 + HKDF-SHA256 + AES-256-GCM authenticated envelope for sensitive snapshots and diagnostics.",
+  "description": "Canonical flat X25519 + HKDF-SHA256 + AES-256-GCM authenticated envelope for sensitive snapshots and diagnostics (HKDF info: GuardPulse-E2EE-v1).",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "version",
-    "suite",
-    "keyId",
-    "ephemeralPublicKey",
-    "salt",
-    "nonce",
-    "ciphertext",
-    "tag",
-    "contentType",
-    "createdAt"
+    "enc",
+    "iv",
+    "capturedAt",
+    "expiresAt"
   ],
   "properties": {
-    "version": {
+    "v": {
       "type": "integer",
-      "const": 1
+      "minimum": 1,
+      "maximum": 10,
+      "default": 1
     },
-    "suite": {
+    "alg": {
       "type": "string",
-      "const": "X25519-HKDF-SHA256-AES-256-GCM"
+      "maxLength": 64,
+      "default": "X25519-HKDF-SHA256-AES-256-GCM"
     },
-    "keyId": {
+    "kid": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128
     },
-    "ephemeralPublicKey": {
+    "epk": {
       "type": "string",
       "description": "Raw 32-byte X25519 ephemeral public key encoded as unpadded base64url.",
-      "pattern": "^[A-Za-z0-9_-]{43}$"
-    },
-    "salt": {
-      "type": "string",
-      "description": "32-byte HKDF-SHA256 salt encoded as unpadded base64url.",
+      "maxLength": 512,
       "pattern": "^[A-Za-z0-9_-]{43}$"
     },
     "info": {
       "type": "string",
-      "description": "Optional domain-separation context string for HKDF-SHA256.",
-      "default": "guardpulse-e2ee-v1"
+      "description": "Domain-separation context string for HKDF-SHA256.",
+      "default": "GuardPulse-E2EE-v1"
     },
-    "nonce": {
+    "iv": {
       "type": "string",
       "description": "12-byte AES-256-GCM IV encoded as unpadded base64url.",
+      "maxLength": 128,
       "pattern": "^[A-Za-z0-9_-]{16}$"
     },
-    "aad": {
-      "type": ["string", "null"],
-      "description": "Optional additional authenticated data encoded as UTF-8 string."
-    },
-    "ciphertext": {
+    "enc": {
       "type": "string",
-      "description": "AES-256-GCM ciphertext encoded as unpadded base64url.",
+      "description": "AES-256-GCM ciphertext (including 16-byte auth tag) encoded as unpadded base64url.",
+      "maxLength": 350000,
       "pattern": "^[A-Za-z0-9_-]*$"
     },
-    "tag": {
-      "type": "string",
-      "description": "16-byte AES-256-GCM authentication tag encoded as unpadded base64url.",
-      "pattern": "^[A-Za-z0-9_-]{22}$"
+    "capturedAt": {
+      "type": "integer",
+      "minimum": 0
     },
-    "contentType": {
-      "type": "string",
-      "enum": ["application/json", "image/jpeg", "image/webp", "text/plain"]
-    },
-    "createdAt": {
+    "expiresAt": {
       "type": "integer",
       "minimum": 0
     }

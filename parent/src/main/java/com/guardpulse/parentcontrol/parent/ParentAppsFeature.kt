@@ -137,7 +137,6 @@ private fun formatMinutesChip(minutes: Int): String = when {
 
 private fun appsDayKeyUtc(epochMs: Long): String {
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    fmt.timeZone = TimeZone.getTimeZone("UTC")
     return fmt.format(Date(epochMs))
 }
 

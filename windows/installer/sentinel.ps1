@@ -43,9 +43,9 @@ $TaskName = "GuardPulseSentinel"
 function Write-Event {
     param([string]$Type, [string]$Message)
     $entry = @{
-        type    = $Type
-        message = $Message
-        atMs    = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        type        = $Type
+        message     = $Message
+        timestampMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     } | ConvertTo-Json -Compress
     try {
         Add-Content -Path $EventsFile -Value $entry -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -66,7 +66,8 @@ if (-not $svc) {
     }
 } else {
     # Disabled or not auto?
-    $startType = (& sc.exe qc $ServiceName | Select-String "START_TYPE").ToString()
+    $startTypeMatch = & sc.exe qc $ServiceName | Select-String "START_TYPE"
+    $startType = if ($startTypeMatch) { $startTypeMatch.ToString() } else { "" }
     if ($startType -match "DISABLED") {
         & sc.exe config $ServiceName start= auto | Out-Null
         Write-Event "serviceWasDisabled" "The GuardPulse service had been disabled; the sentinel re-enabled it."

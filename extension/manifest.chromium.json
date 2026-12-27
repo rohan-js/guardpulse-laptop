@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GuardPulse Browser Guard",
-  "version": "0.2.46",
+  "version": "0.3.3",
   "description": "Unified Manifest V3 browser enforcement and per-site budget guard for GuardPulse Laptop.",
   "minimum_chrome_version": "114",
   "permissions": [

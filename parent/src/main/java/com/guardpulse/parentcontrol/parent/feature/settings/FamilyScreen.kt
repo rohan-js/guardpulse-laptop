@@ -60,7 +60,6 @@ fun FamilyScreen(
     var baselineMessageIds by remember(selectedDeviceId) { mutableStateOf<Set<String>>(emptySet()) }
 
     var uidInput by remember(selectedDeviceId) { mutableStateOf("") }
-    var labelInput by remember(selectedDeviceId) { mutableStateOf("") }
     var uidError by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
     var pendingCoOwnerUid by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
 
@@ -80,7 +79,6 @@ fun FamilyScreen(
         val waitingUid = pendingCoOwnerUid ?: return@LaunchedEffect
         if (coOwners.any { it.uid == waitingUid }) {
             uidInput = ""
-            labelInput = ""
             uidError = null
             pendingCoOwnerUid = null
         }
@@ -233,31 +231,24 @@ fun FamilyScreen(
                 )
 
                 if (isOwner) {
-                    OutlinedTextField(
-                        value = uidInput,
-                        onValueChange = {
-                            uidInput = it.trim()
-                            uidError = null
-                        },
-                        label = { Text("Co-parent UID") },
-                        isError = uidError != null,
-                        supportingText = uidError?.let { err -> { Text(err) } },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp)
-                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 8.dp),
+                            .padding(top = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.Top
                     ) {
                         OutlinedTextField(
-                            value = labelInput,
-                            onValueChange = { labelInput = it.take(64) },
-                            label = { Text("Name (optional)") },
+                            value = uidInput,
+                            onValueChange = {
+                                uidInput = it.trim()
+                                uidError = null
+                            },
+                            label = { Text("Co-parent UID") },
+                            isError = uidError != null,
+                            supportingText = {
+                                Text(uidError ?: "UID only (display names are not stored yet).")
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -265,7 +256,6 @@ fun FamilyScreen(
                             enabled = uidInput.isNotBlank(),
                             onClick = {
                                 val trimmedUid = uidInput.trim()
-                                val trimmedLabel = labelInput.trim().ifBlank { null }
                                 when {
                                     !FIREBASE_UID_REGEX.matches(trimmedUid) -> {
                                         uidError = "Enter a valid account UID (10-128 letters, digits, _ or -)."
@@ -275,19 +265,19 @@ fun FamilyScreen(
                                     }
                                     else -> {
                                         uidError = null
-                                        val displayName = trimmedLabel ?: trimmedUid
                                         confirmDialog = FamilyConfirmSpec(
                                             title = "Add Co-Parent?",
-                                            message = "Grant laptop management access to $displayName?",
+                                            message = "Grant laptop management access to $trimmedUid?",
                                             confirmLabel = "Add",
                                             destructive = false
                                         ) {
                                             pendingCoOwnerUid = trimmedUid
-                                            onAddCoOwner(trimmedUid, null, trimmedLabel)
+                                            onAddCoOwner(trimmedUid, null, null)
                                         }
                                     }
                                 }
-                            }
+                            },
+                            modifier = Modifier.padding(top = 8.dp)
                         ) {
                             Text("Add")
                         }

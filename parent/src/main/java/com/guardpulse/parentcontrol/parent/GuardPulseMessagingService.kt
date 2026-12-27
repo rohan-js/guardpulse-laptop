@@ -33,6 +33,8 @@ class GuardPulseMessagingService : FirebaseMessagingService() {
         super.onMessageReceived(message)
         ensureChannel(applicationContext)
         val data = message.data
+        val deviceId = data["deviceId"]?.takeIf { it.isNotBlank() }
+        val deviceLabel = data["deviceLabel"]?.takeIf { it.isNotBlank() }
         when (data["type"]?.trim()?.lowercase()) {
             "unlock" -> {
                 val request = UnlockRequest(
@@ -44,7 +46,7 @@ class GuardPulseMessagingService : FirebaseMessagingService() {
                     expiresAt = data["expiresAt"]?.toLongOrNull(),
                     note = data["note"]
                 )
-                notifyUnlockRequest(applicationContext, request)
+                notifyUnlockRequest(applicationContext, request, deviceId = deviceId, deviceLabel = deviceLabel)
             }
             "tamper" -> {
                 val event = TamperEvent(
@@ -53,20 +55,21 @@ class GuardPulseMessagingService : FirebaseMessagingService() {
                     message = data["message"] ?: message.notification?.body,
                     createdAt = data["createdAt"]?.toLongOrNull() ?: System.currentTimeMillis()
                 )
-                notifyTamper(applicationContext, event)
+                notifyTamper(applicationContext, event, deviceId = deviceId, deviceLabel = deviceLabel)
             }
             "offline" -> {
-                val deviceLabel = data["deviceLabel"] ?: data["deviceId"] ?: "Laptop"
+                val resolvedLabel = deviceLabel ?: deviceId ?: "Laptop"
                 val severity = when (data["severity"]) {
                     "stoppedByPin" -> OfflineSeverity.StoppedByPin
                     "stale" -> OfflineSeverity.Stale
                     else -> OfflineSeverity.StoppedRed
                 }
                 notifyOffline(
-                    applicationContext,
-                    deviceLabel,
-                    severity,
-                    data["lastSeen"]?.toLongOrNull()
+                    context = applicationContext,
+                    deviceLabel = resolvedLabel,
+                    severity = severity,
+                    lastSeen = data["lastSeen"]?.toLongOrNull(),
+                    deviceId = deviceId
                 )
             }
             else -> {
