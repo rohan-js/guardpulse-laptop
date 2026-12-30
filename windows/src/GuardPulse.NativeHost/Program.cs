@@ -8,6 +8,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -146,8 +147,28 @@ internal static class Program
 
     private const uint TokenQuery = 0x0008;
 
+    private const uint SeKernelObject = 1;
+    private const uint OwnerSecurityInformation = 1;
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeServerProcessId(SafeHandle pipe, out uint serverProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerSessionId(SafeHandle pipe, out uint serverSessionId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(
+        SafeHandle handle,
+        uint objectType,
+        uint securityInformation,
+        out IntPtr ppsidOwner,
+        out IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out SafeAccessTokenHandle tokenHandle);
@@ -161,34 +182,91 @@ internal static class Program
 
         try
         {
-            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) || pid == 0)
+            // Non-elevated browser users cannot open a hardened LocalSystem process handle
+            // (OpenProcess returns ERROR_ACCESS_DENIED). Verify the pipe server directly:
+            //   1. Session 0 (services session — never a user-space process)
+            //   2. Pipe object owner SID == LocalSystem (S-1-5-18) or BUILTIN\Administrators (S-1-5-32-544)
+            //   3. If process handle IS accessible (elevated/SYSTEM caller), also verify exact exe path.
+            if (!GetNamedPipeServerSessionId(pipe.SafePipeHandle, out var sessionId) || sessionId != 0)
             {
                 return false;
             }
 
-            using var proc = Process.GetProcessById((int)pid);
-            var exePath = proc.MainModule?.FileName;
-            var expectedPath = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
-            if (string.IsNullOrWhiteSpace(exePath)
-                || !string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
+            if (!IsPipeOwnedByLocalSystem(pipe.SafePipeHandle))
             {
                 return false;
             }
 
-            if (!OpenProcessToken(proc.Handle, TokenQuery, out var tokenHandle))
+            if (GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) && pid != 0)
             {
-                return false;
+                try
+                {
+                    using var proc = Process.GetProcessById((int)pid);
+                    var exePath = proc.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(exePath))
+                    {
+                        var expectedPath = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
+                        if (!string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (!OpenProcessToken(proc.Handle, TokenQuery, out var tokenHandle))
+                    {
+                        return false;
+                    }
+
+                    using (tokenHandle)
+                    using (var serverIdentity = new WindowsIdentity(tokenHandle.DangerousGetHandle()))
+                    {
+                        return serverIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    // Expected for non-elevated callers against hardened LocalSystem service;
+                    // Session 0 + LocalSystem pipe owner already verified above.
+                }
             }
 
-            using (tokenHandle)
-            using (var serverIdentity = new WindowsIdentity(tokenHandle.DangerousGetHandle()))
-            {
-                return serverIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
-            }
+            return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool IsPipeOwnedByLocalSystem(SafeHandle pipeHandle)
+    {
+        var rc = GetSecurityInfo(
+            pipeHandle,
+            SeKernelObject,
+            OwnerSecurityInformation,
+            out var pOwnerSid,
+            out _,
+            out _,
+            out _,
+            out var pSecurityDescriptor);
+        try
+        {
+            if (rc != 0 || pOwnerSid == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var ownerSid = new SecurityIdentifier(pOwnerSid);
+            return ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        }
+        finally
+        {
+            if (pSecurityDescriptor != IntPtr.Zero)
+            {
+                LocalFree(pSecurityDescriptor);
+            }
         }
     }
 

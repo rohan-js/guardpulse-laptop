@@ -314,6 +314,9 @@ internal sealed class AgentPipeHost : IDisposable
             try
             {
                 var security = new PipeSecurity();
+                // Explicitly set owner to LocalSystemSid so non-elevated NativeHost clients
+                // can reliably verify the pipe server owner as S-1-5-18.
+                security.SetOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null));
                 security.AddAccessRule(new PipeAccessRule(
                     WindowsIdentity.GetCurrent().User!,
                     PipeAccessRights.FullControl,
@@ -443,7 +446,8 @@ internal sealed class AgentPipeHost : IDisposable
                 }
                 case "ack":
                 {
-                    var revision = GetString(root, "revision");
+                    var revision = GetString(root, "revisionId");
+                    if (string.IsNullOrEmpty(revision)) revision = GetString(root, "revision");
                     _logger.LogDebug("NativeHost ack from {Browser} for revision {Revision}", client.BrowserName ?? "unknown", revision);
                     break;
                 }
@@ -453,14 +457,25 @@ internal sealed class AgentPipeHost : IDisposable
                         ? client.BrowserName
                         : NormalizeBrowserName(GetString(root, "browser"));
                     var entries = new List<NativeHostUsageEntry>();
-                    if (root.TryGetProperty("entries", out var entriesEl) && entriesEl.ValueKind == JsonValueKind.Array)
+                    JsonElement itemsEl = default;
+                    var hasArray = (root.TryGetProperty("items", out itemsEl) && itemsEl.ValueKind == JsonValueKind.Array)
+                        || (root.TryGetProperty("entries", out itemsEl) && itemsEl.ValueKind == JsonValueKind.Array);
+                    if (hasArray)
                     {
-                        foreach (var item in entriesEl.EnumerateArray())
+                        foreach (var item in itemsEl.EnumerateArray())
                         {
                             if (item.ValueKind != JsonValueKind.Object) continue;
-                            var domain = GetString(item, "domain");
-                            var ms = item.TryGetProperty("ms", out var msEl) && msEl.ValueKind == JsonValueKind.Number && msEl.TryGetInt64(out var parsedMs)
-                                ? parsedMs : 0L;
+                            var domain = GetString(item, "host");
+                            if (string.IsNullOrEmpty(domain)) domain = GetString(item, "domain");
+                            long ms = 0L;
+                            if (item.TryGetProperty("dwellMs", out var dwellEl) && dwellEl.ValueKind == JsonValueKind.Number && dwellEl.TryGetInt64(out var parsedDwell))
+                            {
+                                ms = parsedDwell;
+                            }
+                            else if (item.TryGetProperty("ms", out var msEl) && msEl.ValueKind == JsonValueKind.Number && msEl.TryGetInt64(out var parsedMs))
+                            {
+                                ms = parsedMs;
+                            }
                             if (!string.IsNullOrWhiteSpace(domain) && ms > 0)
                             {
                                 entries.Add(new NativeHostUsageEntry(domain, ms));
@@ -547,15 +562,19 @@ internal sealed class AgentPipeHost : IDisposable
             try
             {
                 var security = new PipeSecurity();
+                var currentUser = WindowsIdentity.GetCurrent().User!;
                 var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
                 security.AddAccessRule(new PipeAccessRule(
-                    WindowsIdentity.GetCurrent().User!,
+                    currentUser,
                     PipeAccessRights.FullControl,
                     AccessControlType.Allow));
-                security.AddAccessRule(new PipeAccessRule(
-                    systemSid,
-                    PipeAccessRights.ReadWrite,
-                    AccessControlType.Allow));
+                if (!currentUser.Equals(systemSid))
+                {
+                    security.AddAccessRule(new PipeAccessRule(
+                        systemSid,
+                        PipeAccessRights.ReadWrite,
+                        AccessControlType.Allow));
+                }
                 var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
                 server = NamedPipeServerStreamAcl.Create(
                     WatchdogPipeName, PipeDirection.InOut, 4,

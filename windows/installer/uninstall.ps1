@@ -208,7 +208,8 @@ foreach ($browserPolicy in @(
             "InPrivateModeAvailability",
             "BrowserGuestModeEnabled",
             "DeveloperToolsAvailability",
-            "BraveVPNDisabled"
+            "BraveVPNDisabled",
+            "QuicAllowed"
         )) {
             Remove-ItemProperty -Path $browserPolicy -Name $valName -ErrorAction SilentlyContinue
         }
@@ -225,7 +226,10 @@ foreach ($ffPoliciesJson in @(
     (Join-Path ${env:ProgramFiles(x86)} "Mozilla Firefox\distribution\policies.json")
 )) {
     if ($ffPoliciesJson -and (Test-Path $ffPoliciesJson)) {
-        Remove-Item -Path $ffPoliciesJson -Force -ErrorAction SilentlyContinue
+        $ffContent = Get-Content $ffPoliciesJson -Raw -ErrorAction SilentlyContinue
+        if ($ffContent -and ($ffContent -match "guardpulse@guardpulse\.app" -or $ffContent -match "GuardPulse")) {
+            Remove-Item -Path $ffPoliciesJson -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

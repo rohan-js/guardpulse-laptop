@@ -20,6 +20,8 @@ let activeSession = null; // { tabId, host, url, startedAt }
 let lastSyncAt = 0;
 let lastUrlByTabId = {}; // { [tabIdString]: originalHttpUrl }
 let sessionPersistTimer = null;
+let initPromise = null;
+let dwellTimer = null;
 
 function isHttpUrl(url) {
   const parsed = unwrapUrl(url);
@@ -109,6 +111,11 @@ function broadcastPolicyUpdated() {
 function normalizePolicy(raw) {
   const base = createEmptyPolicy();
   if (!raw || typeof raw !== "object") return base;
+  const rawChannels = Array.isArray(raw.blockedYoutubeChannels)
+    ? raw.blockedYoutubeChannels
+    : Array.isArray(raw.blockedYouTubeChannels)
+      ? raw.blockedYouTubeChannels
+      : [];
   return {
     exactDomains: Array.isArray(raw.exactDomains) ? raw.exactDomains.filter(Boolean) : [],
     domains: Array.isArray(raw.domains) ? raw.domains.filter(Boolean) : [],
@@ -117,13 +124,31 @@ function normalizePolicy(raw) {
     contentFilter: Array.isArray(raw.contentFilter)
       ? raw.contentFilter.map((c) => String(c).toLowerCase()).filter((c) => ALL_STATIC_RULESETS.includes(c))
       : [],
-    blockYoutubeShorts: Boolean(raw.blockYoutubeShorts),
-    blockedYoutubeChannels: Array.isArray(raw.blockedYoutubeChannels)
-      ? raw.blockedYoutubeChannels.filter(Boolean)
-      : [],
-    revisionId: raw.revisionId ?? null,
+    blockYoutubeShorts: Boolean(raw.blockYoutubeShorts ?? raw.youTubeShortsBlocked),
+    blockedYoutubeChannels: rawChannels.filter(Boolean),
+    revisionId: raw.revisionId ?? raw.revision ?? null,
     updatedAt: Number(raw.updatedAt ?? Date.now()),
   };
+}
+
+function isStillBlockedByReason(reason, category, rule, currentPolicy) {
+  if (reason === "category") {
+    const normalizedCategory = String(category ?? "").toLowerCase();
+    if (normalizedCategory) {
+      return currentPolicy.contentFilter.includes(normalizedCategory);
+    }
+    return currentPolicy.contentFilter.length > 0;
+  }
+  if (reason === "youtubeChannel") {
+    if (rule) {
+      const normalizedRule = String(rule).toLowerCase();
+      return currentPolicy.blockedYoutubeChannels.some(
+        (entry) => String(entry).toLowerCase() === normalizedRule,
+      );
+    }
+    return currentPolicy.blockedYoutubeChannels.length > 0;
+  }
+  return false;
 }
 
 function ensureCurrentDateUsage() {
@@ -304,6 +329,20 @@ async function recheckAllTabs() {
       if (isBlockedPageUrl(tab.url)) {
         const originalUrl = extractBlockedOriginalUrl(tab.url, tab.id);
         if (!originalUrl) continue;
+        let blockedReason = "";
+        let blockedCategory = "";
+        let blockedRule = "";
+        try {
+          const parsedBlocked = new URL(tab.url);
+          blockedReason = parsedBlocked.searchParams.get("reason") ?? "";
+          blockedCategory = parsedBlocked.searchParams.get("category") ?? "";
+          blockedRule = parsedBlocked.searchParams.get("rule") ?? "";
+        } catch {
+          // Ignore malformed blocked URL params.
+        }
+        if (isStillBlockedByReason(blockedReason, blockedCategory, blockedRule, policy)) {
+          continue;
+        }
         const result = matchUrl(originalUrl, policy, usageState.byHost);
         if (!result.blocked) {
           try {
@@ -328,32 +367,41 @@ async function recheckAllTabs() {
   }
 }
 
-async function init() {
-  await loadLastUrls();
+function init() {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    await loadLastUrls();
 
-  const cachedPolicy = await nativeClient.loadCachedPolicy();
-  policy = normalizePolicy(cachedPolicy);
+    const cachedPolicy = await nativeClient.loadCachedPolicy();
+    policy = normalizePolicy(cachedPolicy);
 
-  const cachedUsage = await nativeClient.loadCachedUsage();
-  if (cachedUsage?.dateKey === getLocalDateKey() && cachedUsage?.byHost) {
-    usageState = cachedUsage;
-  }
+    const cachedUsage = await nativeClient.loadCachedUsage();
+    if (cachedUsage?.dateKey === getLocalDateKey() && cachedUsage?.byHost) {
+      usageState = cachedUsage;
+    }
 
-  try {
-    await applyDnrPolicy(policy);
-  } catch (err) {
-    console.error("[guardpulse] initial DNR apply failed:", err);
-  }
+    try {
+      await applyDnrPolicy(policy);
+    } catch (err) {
+      console.error("[guardpulse] initial DNR apply failed:", err);
+    }
 
-  nativeClient.connect();
-  await recheckAllTabs();
+    nativeClient.connect();
+    await recheckAllTabs();
 
-  if (ext.alarms) {
-    ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
-  }
-  setInterval(() => {
-    flushDwellAndEnforce().catch(() => {});
-  }, DWELL_TICK_MS);
+    if (ext.alarms) {
+      ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
+    }
+    if (!dwellTimer) {
+      dwellTimer = setInterval(() => {
+        flushDwellAndEnforce().catch(() => {});
+      }, DWELL_TICK_MS);
+    }
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+  return initPromise;
 }
 
 ext.runtime.onInstalled.addListener(() => {
@@ -396,7 +444,7 @@ if (ext.tabs) {
           const parsed = new URL(targetUrl);
           if (!parsed.searchParams.get("url")) {
             const remembered = lastUrlByTabId[String(tabId)];
-            if (remembered && isHttpUrl(remembered)) {
+            if (remembered && isHttpUrl(remembered) && matchUrl(remembered, policy, usageState.byHost).blocked) {
               parsed.searchParams.set("url", remembered);
               await ext.tabs.update(tabId, { url: parsed.toString() });
             }
@@ -473,12 +521,17 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "youtubeCheck") {
     const tabId = sender?.tab?.id;
-    evaluateAndTrackTab(tabId, message.url, {
-      isYouTube: true,
-      isShorts: Boolean(message.isShorts),
-      channelHandle: message.channelHandle,
-      channelId: message.channelId,
-    })
+    evaluateAndTrackTab(
+      tabId,
+      message.url,
+      {
+        isYouTube: true,
+        isShorts: Boolean(message.isShorts),
+        channelHandle: message.channelHandle,
+        channelId: message.channelId,
+      },
+      Boolean(sender?.tab?.active),
+    )
       .then((check) => {
         sendResponse({
           blocked: check.blocked,
@@ -494,6 +547,19 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "checkUnblocked") {
     ensureCurrentDateUsage();
     const url = message.url ?? "";
+    const reason = message.reason ?? "";
+    const category = message.category ?? "";
+    const rule = message.rule ?? "";
+    if (isStillBlockedByReason(reason, category, rule, policy)) {
+      sendResponse({
+        unblocked: false,
+        reason,
+        rule: rule || null,
+        category: category || null,
+        budget: null,
+      });
+      return false;
+    }
     const result = matchUrl(url, policy, usageState.byHost);
     sendResponse({
       unblocked: !result.blocked,

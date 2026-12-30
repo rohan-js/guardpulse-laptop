@@ -47,7 +47,14 @@ internal static class TabEnforcer
             if (addressBar is null) return false;
             if (addressBar.GetCurrentPattern(ValuePattern.Pattern) is not ValuePattern vp) return false;
 
-            try { addressBar.SetFocus(); } catch { }
+            try
+            {
+                addressBar.SetFocus();
+            }
+            catch
+            {
+                return false;
+            }
             vp.SetValue(targetUrl);
 
             var inputs = new INPUT[]
@@ -271,10 +278,7 @@ internal static class TabEnforcer
     /// 1. Localized close-tab name match (<see cref="Localization.CloseTabButtonNames"/>);
     /// 2. AutomationId containing "close" (case-insensitive) — covers Firefox
     ///    and localized Chromium strips where the accessible name is translated
-    ///    but the automation id keeps the English token;
-    /// 3. the LAST button descendant — Chromium renders the close affordance at
-    ///    the tab's trailing edge, so with >=1 button the final one is the
-    ///    close button (single-button strips keep the old behavior as a subset).</summary>
+    ///    but the automation id keeps the English token.</summary>
     private static AutomationElement? FindCloseButton(AutomationElement tab)
     {
         AutomationElementCollection? buttons = null;
@@ -329,8 +333,6 @@ internal static class TabEnforcer
             }
         }
 
-        // Fallback 3: Chromium puts the close button at the tab's trailing edge,
-        // so the last button descendant is the close affordance.
-        return buttons[buttons.Count - 1];
+        return null;
     }
 }

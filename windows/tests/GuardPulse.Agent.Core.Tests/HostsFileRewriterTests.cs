@@ -117,7 +117,7 @@ public class HostsFileRewriterTests
         Assert.Contains("204.79.197.220 www.bing.com\n", block);
         Assert.Contains("216.239.38.120 youtube.com\n", block);
         Assert.Contains("216.239.38.120 www.youtube.com\n", block);
-        Assert.Contains("# doh-bypass\n", block);
+        Assert.DoesNotContain("# doh-bypass\n", block);
     }
 
     [Fact]

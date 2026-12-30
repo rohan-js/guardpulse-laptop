@@ -130,28 +130,43 @@ public static class BrowserPolicyManager
         {
             try
             {
-                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
-                if (baseKey == null) continue;
-
-                // Force the system resolver and disable QUIC so DoH/HTTP3 cannot bypass policy.
-                changed |= SetStringIfChanged(baseKey, "DnsOverHttpsMode", "off");
-                changed |= SetDWordIfChanged(baseKey, "QuicAllowed", 0);
-
-                // Clear URLBlocklist when either there are no patterns OR the live MV3 extension
-                // owns enforcement for this browser.
+                // Clear URLBlocklist/DoH/QUIC when either there are no patterns OR the live MV3
+                // extension owns enforcement for this browser.
                 var clearForBrowser = patterns.Count == 0 || IsBrowserConnected(connectedExtensionBrowsers, browserKey);
                 if (clearForBrowser)
                 {
-                    using var existingBlock = baseKey.OpenSubKey("URLBlocklist", writable: false);
+                    using var existingBase = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
+                    if (existingBase == null) continue;
+
+                    if (existingBase.GetValue("DnsOverHttpsMode") != null)
+                    {
+                        existingBase.DeleteValue("DnsOverHttpsMode", throwOnMissingValue: false);
+                        changed = true;
+                    }
+                    if (existingBase.GetValue("QuicAllowed") != null)
+                    {
+                        existingBase.DeleteValue("QuicAllowed", throwOnMissingValue: false);
+                        changed = true;
+                    }
+
+                    using var existingBlock = existingBase.OpenSubKey("URLBlocklist", writable: false);
                     if (existingBlock != null)
                     {
                         existingBlock.Dispose();
-                        baseKey.DeleteSubKeyTree("URLBlocklist", throwOnMissingSubKey: false);
+                        existingBase.DeleteSubKeyTree("URLBlocklist", throwOnMissingSubKey: false);
                         changed = true;
                     }
 
                     continue;
                 }
+
+                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
+                if (baseKey == null) continue;
+
+                // Force the system resolver and disable QUIC only while actively enforcing
+                // OS-level blocks for this browser so normal browsing/HTTP3/DoH is unaffected.
+                changed |= SetStringIfChanged(baseKey, "DnsOverHttpsMode", "off");
+                changed |= SetDWordIfChanged(baseKey, "QuicAllowed", 0);
 
                 using var blockKey = baseKey.CreateSubKey("URLBlocklist");
                 if (blockKey == null) continue;
@@ -191,36 +206,35 @@ public static class BrowserPolicyManager
             }
         }
 
-        // 2. Apply to Mozilla Firefox (WebsiteFilter + DoH off)
+        // 2. Apply to Mozilla Firefox (WebsiteFilter + DoH off only while actively enforcing)
         try
         {
-            using var ffBase = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox");
-            if (ffBase != null)
+            var ffPatterns = rawUrls
+                .SelectMany(ToFirefoxPatterns)
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            var clearFirefox = ffPatterns.Length == 0 || IsBrowserConnected(connectedExtensionBrowsers, "firefox");
+            if (clearFirefox)
             {
-                // Mozilla's policy schema maps DNSOverHTTPS to an object subkey with
-                // Enabled=0 and Locked=1 (REG_DWORD); a top-level value is ignored.
-                if (ffBase.GetValue("DNSOverHTTPS") != null)
+                using var ffBase = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Mozilla\Firefox", writable: true);
+                if (ffBase != null)
                 {
-                    ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
-                    changed = true;
-                }
+                    if (ffBase.GetValue("DNSOverHTTPS") != null)
+                    {
+                        ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
+                        changed = true;
+                    }
 
-                using var dohKey = ffBase.CreateSubKey("DNSOverHTTPS");
-                if (dohKey != null)
-                {
-                    changed |= SetDWordIfChanged(dohKey, "Enabled", 0);
-                    changed |= SetDWordIfChanged(dohKey, "Locked", 1);
-                }
+                    using var existingDoh = ffBase.OpenSubKey("DNSOverHTTPS", writable: false);
+                    if (existingDoh != null)
+                    {
+                        existingDoh.Dispose();
+                        ffBase.DeleteSubKeyTree("DNSOverHTTPS", throwOnMissingSubKey: false);
+                        changed = true;
+                    }
 
-                var ffPatterns = rawUrls
-                    .SelectMany(ToFirefoxPatterns)
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-
-                var clearFirefox = ffPatterns.Length == 0 || IsBrowserConnected(connectedExtensionBrowsers, "firefox");
-                if (clearFirefox)
-                {
                     using var existingFilter = ffBase.OpenSubKey("WebsiteFilter", writable: false);
                     if (existingFilter != null)
                     {
@@ -229,8 +243,27 @@ public static class BrowserPolicyManager
                         changed = true;
                     }
                 }
-                else
+            }
+            else
+            {
+                using var ffBase = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox");
+                if (ffBase != null)
                 {
+                    // Mozilla's policy schema maps DNSOverHTTPS to an object subkey with
+                    // Enabled=0 and Locked=1 (REG_DWORD); a top-level value is ignored.
+                    if (ffBase.GetValue("DNSOverHTTPS") != null)
+                    {
+                        ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
+                        changed = true;
+                    }
+
+                    using var dohKey = ffBase.CreateSubKey("DNSOverHTTPS");
+                    if (dohKey != null)
+                    {
+                        changed |= SetDWordIfChanged(dohKey, "Enabled", 0);
+                        changed |= SetDWordIfChanged(dohKey, "Locked", 1);
+                    }
+
                     using var filterKey = ffBase.CreateSubKey("WebsiteFilter");
                     if (filterKey != null)
                     {
@@ -447,6 +480,7 @@ public static class BrowserPolicyManager
     /// </summary>
     public static void ApplySafeSearchPolicies(bool enabled)
     {
+        var changed = false;
         foreach (var basePath in ChromiumPolicyPaths)
         {
             try
@@ -455,25 +489,35 @@ public static class BrowserPolicyManager
                 {
                     using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
                     if (baseKey == null) continue;
-                    baseKey.SetValue("ForceGoogleSafeSearch", 1, RegistryValueKind.DWord);
-                    baseKey.SetValue("ForceYouTubeRestrict", 1, RegistryValueKind.DWord);
+                    changed |= SetDWordIfChanged(baseKey, "ForceGoogleSafeSearch", 1);
+                    changed |= SetDWordIfChanged(baseKey, "ForceYouTubeRestrict", 1);
                 }
                 else
                 {
                     using var baseKey = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
                     if (baseKey == null) continue;
-                    baseKey.DeleteValue("ForceGoogleSafeSearch", throwOnMissingValue: false);
-                    baseKey.DeleteValue("ForceYouTubeRestrict", throwOnMissingValue: false);
+                    if (baseKey.GetValue("ForceGoogleSafeSearch") != null)
+                    {
+                        baseKey.DeleteValue("ForceGoogleSafeSearch", throwOnMissingValue: false);
+                        changed = true;
+                    }
+                    if (baseKey.GetValue("ForceYouTubeRestrict") != null)
+                    {
+                        baseKey.DeleteValue("ForceYouTubeRestrict", throwOnMissingValue: false);
+                        changed = true;
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger?.LogDebug(ex, "ApplySafeSearchPolicies failed for {Path}", basePath);
+            }
         }
 
-        try
+        if (changed)
         {
-            NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
+            TryRefreshPolicy();
         }
-        catch { }
     }
 
     public const string NativeMessagingHostName = "com.guardpulse.laptop.host";

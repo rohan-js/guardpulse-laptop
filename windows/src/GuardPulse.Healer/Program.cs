@@ -93,6 +93,19 @@ internal static class Program
         if (!query.Output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
             && !query.Output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase))
         {
+            var exeName = serviceName switch
+            {
+                "GuardPulseDeviceService" => "GuardPulse.Agent.Service.exe",
+                "GuardPulseWatchdogService" => "GuardPulse.Watchdog.exe",
+                _ => string.Empty,
+            };
+            var exePath = string.IsNullOrEmpty(exeName) ? string.Empty : Path.Combine(AppContext.BaseDirectory, exeName);
+            if (!string.IsNullOrEmpty(exePath) && !File.Exists(exePath))
+            {
+                LogEvent("serviceExeMissing", $"Healer skipped starting {serviceName}: missing {exePath}.");
+                return changed;
+            }
+
             _ = RunSystemTool("sc.exe", $"start \"{serviceName}\"");
             LogEvent("serviceRestarted", $"Healer restarted stopped service {serviceName}.");
             changed = true;
@@ -219,7 +232,7 @@ internal static class Program
             return 1;
         }
 
-        var args = $"/create /tn GuardPulseHealer /tr \"\\\"{selfPath}\\\"\" /sc minute /mo 2 /ru SYSTEM /rl HIGHEST /f";
+        var args = $"/create /tn GuardPulseHealer /tr \"\\\"{selfPath}\\\"\" /sc minute /mo 5 /ru SYSTEM /rl HIGHEST /f";
         var result = RunSystemTool("schtasks.exe", args);
         return result.ExitCode;
     }

@@ -12,6 +12,9 @@
 #ifndef ChromiumExtensionOrigin
 #define ChromiumExtensionOrigin ""
 #endif
+#if ChromiumExtensionOrigin == ""
+#pragma warning "ChromiumExtensionOrigin is empty — pass /DChromiumExtensionOrigin=... (or build via build-installer.ps1) so NativeMessaging allowed_origins is populated."
+#endif
 #define AppName "Device Service"
 #define ServiceName "GuardPulseDeviceService"
 #define WatchdogServiceName "GuardPulseWatchdogService"
@@ -30,6 +33,8 @@
 AppId={{7C4E8091-A3B2-4D5F-8E6A-C5D2F0A91B34}}
 AppName={#AppName}
 AppVersion={#AppVersion}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 ; De-branded: no publisher (keeps CompanyName blank on both exes).
 DefaultDirName={autopf}\Device Service
 ; Standard transparent uninstaller location under {app} (removes legacy hidden
@@ -176,7 +181,7 @@ begin
   // ARP registration — used at ssPostInstall to delete any legacy hidden folder.
   ArpKey := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\' +
     Chr(123) + '7C4E8091-A3B2-4D5F-8E6A-C5D2F0A91B34' + Chr(125) + '_is1';
-  if RegQueryStringValue(HKEY_LOCAL_MACHINE, ArpKey, 'UninstallString', Value) then
+  if RegQueryStringValue(HKLM64, ArpKey, 'UninstallString', Value) then
   begin
     Value := Trim(Value);
     if (Length(Value) >= 2) and (Value[1] = '"') then
@@ -207,6 +212,25 @@ begin
   for i := 1 to 30 do
   begin
     if not ServiceExists(Name) then Exit;
+    Sleep(500);
+  end;
+end;
+
+function WaitForServiceRunning(const Name: string; TimeoutSec: Integer): Boolean;
+var
+  i, ResultCode: Integer;
+begin
+  Result := False;
+  for i := 1 to TimeoutSec * 2 do
+  begin
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -Command "if ((& sc.exe query ''' + Name + ''' | Out-String) -match ''RUNNING'') { exit 0 } else { exit 1 }"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
     Sleep(500);
   end;
 end;
@@ -295,17 +319,17 @@ begin
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseHealer /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/delete /tn GuardPulseSentinel /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone('{#WatchdogServiceName}');
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  WaitForServiceGone('{#ServiceName}');
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Session.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Watchdog.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Healer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulseHealer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#WatchdogServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceGone('{#WatchdogServiceName}');
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Session.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.Agent.Service.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM GuardPulse.NativeHost.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  WaitForServiceGone('{#ServiceName}');
   WaitForProcessesGone;
 end;
 
@@ -421,6 +445,31 @@ begin
   Exec(Icacls, Format('"%s\logs" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)"', [StateRoot]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure CleanupLegacyDnsAndMirror(const ForceDnsReset: Boolean);
+var
+  DnsBackupPath, MirrorPath: string;
+  ResultCode: Integer;
+begin
+  // Remove external DNS block rule from legacy DNS-proxy versions (0.2.50).
+  Exec(ExpandConstant('{sys}\netsh.exe'),
+    'advfirewall firewall delete rule name="GuardPulse_Block_ExternalDns"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  // Restore DHCP DNS if a legacy dns-backup.json exists (prevents stranded 127.0.0.1 DNS).
+  DnsBackupPath := ExpandConstant('{commonappdata}\GuardPulse\Laptop\dns-backup.json');
+  if ForceDnsReset or FileExists(DnsBackupPath) then
+  begin
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -Command "$p=Join-Path $env:ProgramData ''GuardPulse\Laptop\dns-backup.json''; Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq ''Up''} | ForEach-Object { & netsh.exe interface ipv4 set dnsservers \"name=$($_.Name)\" source=dhcp | Out-Null }; Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; & ipconfig.exe /flushdns | Out-Null"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  // Delete insecure LocalMachine DPAPI mirror from pre-0.3.0 installs.
+  MirrorPath := ExpandConstant('{commonappdata}\GuardPulse\Laptop\secrets.bin.mirror');
+  if FileExists(MirrorPath) then
+    DeleteFile(MirrorPath);
+end;
+
 procedure CleanupStaleDashboardArtifacts;
 var
   ResultCode: Integer;
@@ -487,14 +536,14 @@ var
   I: Integer;
   Val: string;
 begin
-  if not RegGetValueNames(HKEY_LOCAL_MACHINE, Subkey, Names) then
+  if not RegGetValueNames(HKLM64, Subkey, Names) then
     Exit;
   for I := 0 to GetArrayLength(Names) - 1 do
   begin
-    if RegQueryStringValue(HKEY_LOCAL_MACHINE, Subkey, Names[I], Val) then
+    if RegQueryStringValue(HKLM64, Subkey, Names[I], Val) then
     begin
-      if (Pos('aicnmgfclmnfpjfbefmbcfjbgeandfjl;https://127.0.0.1:37846/updates.xml', LowerCase(Val)) > 0) then
-        RegDeleteValue(HKEY_LOCAL_MACHINE, Subkey, Names[I]);
+      if (Pos('aicnmgfclmnfpjfbefmbcfjbgeandfjl', LowerCase(Val)) > 0) then
+        RegDeleteValue(HKLM64, Subkey, Names[I]);
     end;
   end;
 end;
@@ -616,18 +665,35 @@ begin
   // Ensure standard ARP visibility (remove legacy SystemComponent=1 hiding).
   ArpKey := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\' +
     Chr(123) + '7C4E8091-A3B2-4D5F-8E6A-C5D2F0A91B34' + Chr(125) + '_is1';
-  RegDeleteValue(HKEY_LOCAL_MACHINE, ArpKey, 'SystemComponent');
+  RegDeleteValue(HKLM64, ArpKey, 'SystemComponent');
   UninstExe := ExpandConstant('{uninstallexe}');
   if FileExists(UninstExe) then
   begin
-    RegWriteStringValue(HKEY_LOCAL_MACHINE, ArpKey, 'UninstallString', '"' + UninstExe + '"');
-    RegWriteStringValue(HKEY_LOCAL_MACHINE, ArpKey, 'QuietUninstallString', '"' + UninstExe + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+    RegWriteStringValue(HKLM64, ArpKey, 'UninstallString', '"' + UninstExe + '"');
+    RegWriteStringValue(HKLM64, ArpKey, 'QuietUninstallString', '"' + UninstExe + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+  end;
+end;
+
+procedure DeleteFirefoxPoliciesIfOwned(const JsonPath: string);
+var
+  RawContent: AnsiString;
+  Content: string;
+begin
+  if not FileExists(JsonPath) then
+    Exit;
+  if LoadStringFromFile(JsonPath, RawContent) then
+  begin
+    Content := LowerCase(string(RawContent));
+    if (Pos('guardpulse@guardpulse.app', Content) > 0) or (Pos('guardpulse', Content) > 0) then
+      DeleteFile(JsonPath);
   end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  ServiceExe, WatchdogExe: string;
+  ServiceRunning, WatchdogRunning: Boolean;
 begin
   case CurStep of
     ssInstall:
@@ -640,21 +706,32 @@ begin
     ssPostInstall:
     begin
       GenerateAgentConfig;
+      CleanupLegacyDnsAndMirror(False);
       ApplyStateDirectoryAcls;
       CleanupStaleDashboardArtifacts;
 
+      ServiceExe := ExpandConstant('{app}\GuardPulse.Agent.Service.exe');
+      if not FileExists(ServiceExe) then
+      begin
+        Log('Missing service executable: ' + ServiceExe);
+        if not WizardSilent then
+          MsgBox('Missing required file: ' + ServiceExe, mbError, MB_OK);
+        RaiseException('Missing GuardPulse.Agent.Service.exe.');
+      end;
+
       // Configure service via sc.exe (with Error 1073 ERROR_SERVICE_EXISTS fallback).
       Exec(ExpandConstant('{sys}\sc.exe'),
-        Format('create {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ExpandConstant('{app}\GuardPulse.Agent.Service.exe'), '{#AppName}']),
+        Format('create {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ServiceExe, '{#AppName}']),
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       if ResultCode = 1073 then
       begin
         Exec(ExpandConstant('{sys}\sc.exe'),
-          Format('config {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ExpandConstant('{app}\GuardPulse.Agent.Service.exe'), '{#AppName}']),
+          Format('config {#ServiceName} binPath= "\"%s\"" start= auto DisplayName= "%s"', [ServiceExe, '{#AppName}']),
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       end;
       if ResultCode <> 0 then
       begin
+        Log(Format('Failed to create/configure {#ServiceName} (error %d).', [ResultCode]));
         if not WizardSilent then
           MsgBox(Format('Failed to create the {#ServiceName} service (error %d).', [ResultCode]), mbError, MB_OK);
         RaiseException('Service creation failed.');
@@ -673,32 +750,34 @@ begin
         'sdset {#ServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-      // Start the service. A first attempt can fail transiently (observed:
-      // error 2 right after sc create on 0.2.36's 09-10 install) while SCM is
-      // still settling — wait once and retry before surfacing an error. The
-      // healer/sentinel below also starts the service as SYSTEM on its first run.
-      Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}',
+      // Start the service via sc.exe and wait for RUNNING (bounded retry).
+      Exec(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      if ResultCode <> 0 then
+      Log(Format('sc.exe start {#ServiceName} exited with %d.', [ResultCode]));
+      ServiceRunning := WaitForServiceRunning('{#ServiceName}', 15);
+      if not ServiceRunning then
       begin
-        Sleep(3000);
-        Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}',
+        Sleep(2000);
+        Exec(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}',
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        Log(Format('sc.exe start {#ServiceName} retry exited with %d.', [ResultCode]));
+        ServiceRunning := WaitForServiceRunning('{#ServiceName}', 15);
       end;
-      if (ResultCode <> 0) and (not WizardSilent) then
+      if (not ServiceRunning) and (not WizardSilent) then
         MsgBox(Format('The {#ServiceName} service could not be started (error %d). It will start automatically at the next boot.', [ResultCode]), mbError, MB_OK);
 
       // Dual-service mutual watchdog (when GuardPulse.Watchdog.exe is bundled).
-      if FileExists(ExpandConstant('{app}\GuardPulse.Watchdog.exe')) then
+      WatchdogExe := ExpandConstant('{app}\GuardPulse.Watchdog.exe');
+      if FileExists(WatchdogExe) then
       begin
         Exec(ExpandConstant('{sys}\sc.exe'),
-          Format('create {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [ExpandConstant('{app}\GuardPulse.Watchdog.exe')]),
+          Format('create {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [WatchdogExe]),
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
         if ResultCode = 1073 then
         begin
           Log('{#WatchdogServiceName} already exists (error 1073); updating configuration.');
           Exec(ExpandConstant('{sys}\sc.exe'),
-            Format('config {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [ExpandConstant('{app}\GuardPulse.Watchdog.exe')]),
+            Format('config {#WatchdogServiceName} binPath= "\"%s\"" start= auto DisplayName= "Device Service Watchdog"', [WatchdogExe]),
             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
           if ResultCode <> 0 then
             Log(Format('Failed to configure {#WatchdogServiceName} (error %d).', [ResultCode]));
@@ -717,9 +796,19 @@ begin
           Exec(ExpandConstant('{sys}\sc.exe'),
             'sdset {#WatchdogServiceName} "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)"',
             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-          Exec(ExpandConstant('{sys}\net.exe'), 'start {#WatchdogServiceName}',
+          Exec(ExpandConstant('{sys}\sc.exe'), 'start {#WatchdogServiceName}',
             '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-          if ResultCode <> 0 then
+          Log(Format('sc.exe start {#WatchdogServiceName} exited with %d.', [ResultCode]));
+          WatchdogRunning := WaitForServiceRunning('{#WatchdogServiceName}', 15);
+          if not WatchdogRunning then
+          begin
+            Sleep(2000);
+            Exec(ExpandConstant('{sys}\sc.exe'), 'start {#WatchdogServiceName}',
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+            Log(Format('sc.exe start {#WatchdogServiceName} retry exited with %d.', [ResultCode]));
+            WatchdogRunning := WaitForServiceRunning('{#WatchdogServiceName}', 15);
+          end;
+          if not WatchdogRunning then
           begin
             Log(Format('Failed to start {#WatchdogServiceName} (error %d).', [ResultCode]));
             if not WizardSilent then
@@ -728,7 +817,9 @@ begin
         end
         else if not WizardSilent then
           MsgBox(Format('Failed to create or configure the {#WatchdogServiceName} service (error %d).', [ResultCode]), mbError, MB_OK);
-      end;
+      end
+      else
+        Log('Watchdog executable not found (skipping service registration): ' + WatchdogExe);
 
       // Register GuardPulse.Healer (or fallback sentinel.ps1) as SYSTEM task.
       SentinelDeployed := RegisterHealerOrSentinelTask;
@@ -1117,22 +1208,12 @@ begin
       Exec(ExpandConstant('{sys}\netsh.exe'),
         'advfirewall firewall delete rule name="GuardPulse_Block_DoT"',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Exec(ExpandConstant('{sys}\netsh.exe'),
-        'advfirewall firewall delete rule name="GuardPulse_Block_ExternalDns"',
-        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      CleanupLegacyDnsAndMirror(HadDnsBackup);
 
       // Clear removable storage execute-deny policy if present.
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
+      RegDeleteValue(HKLM64,
         'SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}',
         'Deny_Execute');
-
-      // If dns-backup.json exists (or existed before data wipe), reset active IPv4 adapters back to DHCP.
-      if HadDnsBackup or FileExists(ExpandConstant('{commonappdata}\GuardPulse\Laptop\dns-backup.json')) then
-      begin
-        Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-          '-NoProfile -Command "$p=Join-Path $env:ProgramData ''GuardPulse\Laptop\dns-backup.json''; Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq ''Up''} | ForEach-Object { & netsh.exe interface ipv4 set dnsservers \"name=$($_.Name)\" source=dhcp | Out-Null }; Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; & ipconfig.exe /flushdns | Out-Null"',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      end;
 
       // Leftover hidden-uninstaller folder (its exe is pending self-delete;
       // DelTree silently skips anything still locked).
@@ -1140,70 +1221,75 @@ begin
 
       // Browser policy keys the agent writes while running (URLBlocklist, DoH-off,
       // SafeSearch, YouTube Restricted, Incognito/InPrivate, Guest, DevTools,
-      // BraveVPN, NativeMessagingAllowlist, ExtensionInstallForcelist, and Firefox
-      // DNSOverHTTPS subkey + policies.json). Only owned values/subkeys are removed.
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\URLBlocklist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\NativeMessagingAllowlist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsTemplates');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'ForceGoogleSafeSearch');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'ForceYouTubeRestrict');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'IncognitoModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'BrowserGuestModeEnabled');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DeveloperToolsAvailability');
+      // BraveVPN, QuicAllowed, NativeMessagingAllowlist, ExtensionInstallForcelist,
+      // and Firefox DNSOverHTTPS subkey + policies.json). Only owned values/subkeys are removed.
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Google\Chrome\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Google\Chrome\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsMode');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'IncognitoModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Google\Chrome', 'QuicAllowed');
 
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\NativeMessagingAllowlist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsTemplates');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceGoogleSafeSearch');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceYouTubeRestrict');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'IncognitoModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'InPrivateModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'BrowserGuestModeEnabled');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DeveloperToolsAvailability');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsMode');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'IncognitoModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'InPrivateModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Microsoft\Edge', 'QuicAllowed');
 
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\NativeMessagingAllowlist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsTemplates');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceGoogleSafeSearch');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceYouTubeRestrict');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'IncognitoModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BrowserGuestModeEnabled');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DeveloperToolsAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BraveVPNDisabled');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsMode');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'IncognitoModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BraveVPNDisabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\BraveSoftware\Brave', 'QuicAllowed');
 
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\URLBlocklist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\NativeMessagingAllowlist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\ExtensionInstallForcelist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsTemplates');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'ForceGoogleSafeSearch');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'ForceYouTubeRestrict');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'IncognitoModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'BrowserGuestModeEnabled');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DeveloperToolsAvailability');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Opera Software\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Opera Software\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Opera Software\ExtensionInstallForcelist');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsMode');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'IncognitoModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Opera Software', 'QuicAllowed');
 
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\URLBlocklist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\NativeMessagingAllowlist');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\ExtensionInstallForcelist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsTemplates');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'ForceGoogleSafeSearch');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'ForceYouTubeRestrict');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'IncognitoModeAvailability');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'BrowserGuestModeEnabled');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DeveloperToolsAvailability');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Vivaldi\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Vivaldi\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Vivaldi\ExtensionInstallForcelist');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsMode');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'IncognitoModeAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Vivaldi', 'QuicAllowed');
 
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS');
-      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox', 'DNSOverHTTPS');
-      DeleteFile(ExpandConstant('{commonpf64}\Mozilla Firefox\distribution\policies.json'));
-      DeleteFile(ExpandConstant('{commonpf}\Mozilla Firefox\distribution\policies.json'));
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter');
+      RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS');
+      RegDeleteValue(HKLM64, 'SOFTWARE\Policies\Mozilla\Firefox', 'DNSOverHTTPS');
+      DeleteFirefoxPoliciesIfOwned(ExpandConstant('{commonpf64}\Mozilla Firefox\distribution\policies.json'));
+      DeleteFirefoxPoliciesIfOwned(ExpandConstant('{commonpf}\Mozilla Firefox\distribution\policies.json'));
 
       // Clean up per-user DisableTaskMgr policy value written when
       // disableTaskManager is enabled, iterating loaded HKU SID subkeys safely.
@@ -1219,10 +1305,9 @@ begin
       end;
 
       // Hosts-file GuardPulse content-filter block: strip the marked section so
-      // blocked sites resolve again (Inno has no in-place file editing, so the
-      // rewrite runs through PowerShell). Result ignored: no block = nothing to do.
+      // blocked sites resolve again (UTF-8 without BOM, matching uninstall.ps1).
       Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -Command "$p=''C:\Windows\System32\drivers\etc\hosts''; $c=Get-Content $p -Raw -ErrorAction SilentlyContinue; if($null -ne $c){ $m=''# END GUARDPULSE CONTENT FILTER''; $b=$c.IndexOf(''# BEGIN GUARDPULSE''); $e=$c.IndexOf($m); if(($b -ge 0) -and ($e -ge 0)){Set-Content -Path $p -Value $c.Remove($b,($e+$m.Length)-$b) -Encoding ASCII -Force; ipconfig /flushdns | Out-Null}}"',
+        '-NoProfile -Command "$p=''C:\Windows\System32\drivers\etc\hosts''; $c=Get-Content $p -Raw -ErrorAction SilentlyContinue; if($null -ne $c){ $m=''# END GUARDPULSE CONTENT FILTER''; $b=$c.IndexOf(''# BEGIN GUARDPULSE''); $e=$c.IndexOf($m); if(($b -ge 0) -and ($e -ge $b)){[IO.File]::WriteAllText($p, $c.Remove($b,($e+$m.Length)-$b), [Text.UTF8Encoding]::new($false)); ipconfig /flushdns | Out-Null}}"',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
   end;

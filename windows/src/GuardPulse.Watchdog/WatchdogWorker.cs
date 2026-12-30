@@ -126,8 +126,9 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             var version = !string.IsNullOrWhiteSpace(pong.Version) ? pong.Version : TryReadProcessVersion(pong.Pid);
             return (true, version);
         }
-        catch
+        catch (Exception ex)
         {
+            logger.LogDebug("Watchdog pipe ping failed: {Message}", ex.Message);
             return (false, null);
         }
     }
@@ -270,7 +271,8 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
     private static bool IsServiceRunning(string serviceName)
     {
         var output = RunSc($"query \"{serviceName}\"");
-        return output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
+        return output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase);
     }
 
     private void TryRestartService()
@@ -345,7 +347,6 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
                 return false;
             }
 
-            using var identity = WindowsIdentity.GetCurrent();
             using var tokenHandle = OpenProcessTokenHandle(proc.Handle);
             if (tokenHandle is null)
             {

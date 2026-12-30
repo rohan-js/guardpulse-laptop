@@ -40,7 +40,6 @@ public sealed class PipeClient : IDisposable
     // superseded by "unlock" must not flash the wall (and vice versa). The
     // raw JSON of the newest verdict is held here; older ones are dropped.
     private readonly object _verdictGate = new();
-    private string? _pendingVerdictType;
     private JsonElement? _pendingVerdict;
     private bool _verdictFlushScheduled;
     private Task? _receiveLoop;
@@ -248,7 +247,6 @@ public sealed class PipeClient : IDisposable
                         element.TryGetProperty("t", out var typeEl) &&
                         typeEl.GetString() is "lock" or "unlock")
                     {
-                        var verdict = typeEl.GetString();
                         bool deliverNow;
                         bool scheduleFlush = false;
                         lock (_verdictGate)
@@ -256,14 +254,12 @@ public sealed class PipeClient : IDisposable
                             if (!_verdictFlushScheduled)
                             {
                                 _verdictFlushScheduled = true;
-                                _pendingVerdictType = null;
                                 _pendingVerdict = null;
                                 deliverNow = true;
                                 scheduleFlush = true;
                             }
                             else
                             {
-                                _pendingVerdictType = verdict;
                                 _pendingVerdict = element;
                                 deliverNow = false;
                             }
@@ -284,7 +280,6 @@ public sealed class PipeClient : IDisposable
                                     if (_pendingVerdict is { } h)
                                     {
                                         held = h;
-                                        _pendingVerdictType = null;
                                         _pendingVerdict = null;
                                     }
 

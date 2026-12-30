@@ -120,13 +120,6 @@ export class NativeClient {
         ts: Date.now(),
       });
 
-      // Immediately request live policy so newly connected/reloaded extensions sync in <20ms.
-      this.send({
-        t: "policyGet",
-        req: `policy-${Date.now()}`,
-        ts: Date.now(),
-      });
-
       this.flushTelemetry();
     } catch (err) {
       this.port = null;

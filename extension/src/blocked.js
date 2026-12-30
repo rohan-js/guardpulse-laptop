@@ -101,6 +101,8 @@ async function checkIfUnblocked() {
     const response = await ext.runtime.sendMessage({
       type: "checkUnblocked",
       url: originalUrl,
+      reason,
+      category,
       rule,
     });
     if (response?.unblocked) {

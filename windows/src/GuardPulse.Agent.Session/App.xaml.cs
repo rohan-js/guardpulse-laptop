@@ -187,9 +187,6 @@ public partial class App : Application
                 // full-desktop hold (keeps CoverVirtualDesktop refreshed for the
                 // whole virtual desktop); Minimizing the blocked app is still
                 // fine because it does not touch the wall itself.
-                var lockedKey = _lockWindow.CurrentAppKey;
-                var lockedAppSuspended = _serviceLockedApps.Contains(lockedKey)
-                    || (!string.IsNullOrEmpty(lockedKey) && _serviceLockedApps.Contains(System.IO.Path.GetFileName(lockedKey)));
                 try
                 {
                     Dispatcher.Invoke(() =>
@@ -199,16 +196,8 @@ public partial class App : Application
                             return;
                         }
 
-                        if (lockedAppSuspended)
-                        {
-                            _lockWindow.HoldDesktop();
-                        }
-                        else
-                        {
-                            // Previously-named app is no longer service-locked:
-                            // stop naming it, but do NOT hide — only "unlock" hides.
-                            _lockWindow.HoldDesktop();
-                        }                    });
+                        _lockWindow.HoldDesktop();
+                    });
                 }
                 catch (Exception)
                 {

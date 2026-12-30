@@ -127,6 +127,10 @@ public sealed partial class AgentHostedService(
     private readonly HashSet<string> _knownVpnAdapters = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _lastSiteRuleBlockedDomains = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _siteRulesGate = new();
+    private readonly object _contentFilterApplyLock = new();
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _nativeHostDisconnectTimers =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan NativeHostDisconnectGrace = TimeSpan.FromSeconds(7);
     private bool _lastStrictFocusActive;
     private string _deviceId = "";
     private string _agentAppKey = "";
@@ -340,6 +344,14 @@ public sealed partial class AgentHostedService(
 
         try
         {
+            foreach (var kv in _nativeHostDisconnectTimers)
+            {
+                if (_nativeHostDisconnectTimers.TryRemove(kv.Key, out var cts))
+                {
+                    cts.Cancel();
+                    cts.Dispose();
+                }
+            }
             _etwMonitor?.Dispose();
             _wfp?.Dispose();
             _blockPageServer?.Dispose();
@@ -1130,81 +1142,81 @@ public sealed partial class AgentHostedService(
     /// </summary>
     private void ApplyContentFilterHosts(ControlSnapshotV2 snapshot)
     {
-        try
+        lock (_contentFilterApplyLock)
         {
-            var hostsPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.System),
-                "drivers", "etc", "hosts");
-            var blocklistDir = Path.Combine(AppContext.BaseDirectory, "content-blocklists");
-            var filter = snapshot.ContentFilter;
-            var categories = new Dictionary<string, IEnumerable<string>>();
-            if (filter is { Social: true }) categories["social"] = HostsFileRewriter.LoadDomains(blocklistDir, "social");
-            if (filter is { Gambling: true }) categories["gambling"] = HostsFileRewriter.LoadDomains(blocklistDir, "gambling");
-            if (filter is { Adult: true }) categories["adult"] = HostsFileRewriter.LoadDomains(blocklistDir, "adult");
-            if (filter is { Gaming: true }) categories["gaming"] = HostsFileRewriter.LoadDomains(blocklistDir, "gaming");
-
-            var customUrls = snapshot.CustomBlockedDomains?.Domains ?? Array.Empty<string>();
-            var siteRuleBlocked = GetSiteRuleBlockedDomains(snapshot);
-            lock (_siteRulesGate)
+            try
             {
-                _lastSiteRuleBlockedDomains.Clear();
-                foreach (var d in siteRuleBlocked) _lastSiteRuleBlockedDomains.Add(d);
+                var hostsPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    "drivers", "etc", "hosts");
+                var blocklistDir = Path.Combine(AppContext.BaseDirectory, "content-blocklists");
+                var filter = snapshot.ContentFilter;
+                var categories = new Dictionary<string, IEnumerable<string>>();
+                if (filter is { Social: true }) categories["social"] = HostsFileRewriter.LoadDomains(blocklistDir, "social");
+                if (filter is { Gambling: true }) categories["gambling"] = HostsFileRewriter.LoadDomains(blocklistDir, "gambling");
+                if (filter is { Adult: true }) categories["adult"] = HostsFileRewriter.LoadDomains(blocklistDir, "adult");
+                if (filter is { Gaming: true }) categories["gaming"] = HostsFileRewriter.LoadDomains(blocklistDir, "gaming");
+
+                var customUrls = snapshot.CustomBlockedDomains?.Domains ?? Array.Empty<string>();
+                var siteRuleBlocked = GetSiteRuleBlockedDomains(snapshot);
+                lock (_siteRulesGate)
+                {
+                    _lastSiteRuleBlockedDomains.Clear();
+                    foreach (var d in siteRuleBlocked) _lastSiteRuleBlockedDomains.Add(d);
+                }
+
+                var effectiveCustomUrls = customUrls
+                    .Concat(siteRuleBlocked)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
+                BrowserPolicyManager.ApplySafeSearchPolicies(includeSafeSearch);
+
+                var curatedCategories = categories.Values.SelectMany(v => v).ToList();
+                var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
+
+                _blockPageServer ??= new BlockPageServer(logger: _logger);
+                _blockPageServer.UpdateRuleChecker(url => MatchesTabRules(url, tabExactDomains, tabDomains, tabPaths));
+                if (!_blockPageServer.IsRunning)
+                {
+                    _blockPageServer.TryStart();
+                }
+
+                var block = (categories.Count > 0 || includeSafeSearch)
+                    ? HostsFileRewriter.BuildBlock(categories, includeSafeSearch)
+                    : null;
+                var current = File.Exists(hostsPath) ? File.ReadAllText(hostsPath) : "";
+                var rewritten = HostsFileRewriter.ApplyBlock(current, block);
+                if (rewritten != current)
+                {
+                    AtomicFile.WriteAllText(hostsPath, rewritten);
+                    _ = FlushDnsAsync();
+                    _logger.LogInformation("Content filter hosts block updated ({Count} categories)", categories.Count);
+                }
+
+                var connectedBrowsers = _pipeHost.ConnectedExtensionBrowsers;
+                BrowserPolicyManager.ApplyUrlBlocklist(effectiveCustomUrls, connectedBrowsers);
+                _wfp.SetEncryptedDnsBlocked(snapshot.GuardFlags?.DnsProxy == true);
+
+                // Real-time layer: push per-tab rules to the session agent (UIA tab close)
+                // AND canonical policy payload to every connected MV3 NativeHost client.
+                var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
+                _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort);
+                var extPayload = BuildExtensionPolicyPayload();
+                if (extPayload is not null)
+                {
+                    _pipeHost.BroadcastPolicyToNativeHosts(extPayload);
+                }
+                TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
+                    JsonSerializer.Serialize(
+                        new BlockRulesFile(tabExactDomains, tabDomains, tabPaths, blockPagePort),
+                        ServiceJsonContext.Relaxed.BlockRulesFile));
             }
-
-            var effectiveCustomUrls = customUrls
-                .Concat(siteRuleBlocked)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
-            BrowserPolicyManager.ApplySafeSearchPolicies(includeSafeSearch);
-
-            var curatedCategories = categories.Values.SelectMany(v => v).ToList();
-            var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
-
-            _blockPageServer ??= new BlockPageServer(logger: _logger);
-            _blockPageServer.UpdateRuleChecker(url => MatchesTabRules(url, tabExactDomains, tabDomains, tabPaths));
-            if (!_blockPageServer.IsRunning)
+            catch (Exception ex)
             {
-                _blockPageServer.TryStart();
+                _logger.LogWarning(ex, "Content filter hosts/browser update failed");
             }
-
-            var block = (categories.Count > 0 || includeSafeSearch)
-                ? HostsFileRewriter.BuildBlock(categories, includeSafeSearch)
-                : null;
-            var current = File.Exists(hostsPath) ? File.ReadAllText(hostsPath) : "";
-            var rewritten = HostsFileRewriter.ApplyBlock(current, block);
-            if (rewritten != current)
-            {
-                AtomicFile.WriteAllText(hostsPath, rewritten);
-                _ = FlushDnsAsync();
-                _logger.LogInformation("Content filter hosts block updated ({Count} categories)", categories.Count);
-            }
-
-            var connectedBrowsers = _pipeHost.ConnectedExtensionBrowsers;
-            BrowserPolicyManager.ApplyUrlBlocklist(effectiveCustomUrls, connectedBrowsers);
-            var wantEncryptedDnsBlock = snapshot.GuardFlags?.DnsProxy == true
-                || categories.Count > 0
-                || effectiveCustomUrls.Count > 0;
-            _wfp.SetEncryptedDnsBlocked(wantEncryptedDnsBlock);
-
-            // Real-time layer: push per-tab rules to the session agent (UIA tab close)
-            // AND canonical policy payload to every connected MV3 NativeHost client.
-            var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
-            _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort);
-            var extPayload = BuildExtensionPolicyPayload();
-            if (extPayload is not null)
-            {
-                _pipeHost.BroadcastPolicyToNativeHosts(extPayload);
-            }
-            TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
-                JsonSerializer.Serialize(
-                    new BlockRulesFile(tabExactDomains, tabDomains, tabPaths, blockPagePort),
-                    ServiceJsonContext.Relaxed.BlockRulesFile));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Content filter hosts/browser update failed");
         }
     }
 
@@ -1270,7 +1282,11 @@ public sealed partial class AgentHostedService(
     {
         try
         {
-            NativeMethods.DnsFlushResolverCache();
+            // Win32 DnsFlushResolverCache returns BOOL: non-zero = success, 0 = failure.
+            if (NativeMethods.DnsFlushResolverCache() != 0)
+            {
+                return;
+            }
         }
         catch (Exception)
         {
@@ -4775,20 +4791,49 @@ public sealed partial class AgentHostedService(
         var (tabExactDomains, tabDomains, tabPaths) = BrowserPolicyManager.BuildTabRules(effectiveCustomUrls, curatedCategories);
         var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
 
+        var contentFilterIds = new List<string>(categories.Count);
+        foreach (var key in categories.Keys)
+        {
+            contentFilterIds.Add(key);
+        }
+
+        var siteRulesPayload = new Dictionary<string, ExtensionSiteRulePayload>(StringComparer.OrdinalIgnoreCase);
+        if (snapshot.SiteRules is { Count: > 0 } rawSiteRules)
+        {
+            foreach (var rule in rawSiteRules.Values)
+            {
+                if (string.IsNullOrWhiteSpace(rule.Domain)) continue;
+                var domain = rule.Domain.Trim().ToLowerInvariant();
+                siteRulesPayload[domain] = new ExtensionSiteRulePayload(
+                    Blocked: rule.Blocked,
+                    DailyLimitMinutes: rule.DailyLimitMinutes,
+                    StartMinute: rule.StartMinute,
+                    EndMinute: rule.EndMinute);
+            }
+        }
+
         return new ExtensionPolicyPayload(
             T: "policy",
-            Revision: snapshot.RevisionId ?? "",
+            RevisionId: snapshot.RevisionId ?? "",
             ExactDomains: tabExactDomains,
             Domains: tabDomains,
             Paths: tabPaths,
+            SiteRules: siteRulesPayload,
+            ContentFilter: contentFilterIds,
             SafeSearch: snapshot.GuardFlags?.SafeSearch == true,
-            YouTubeShortsBlocked: effectiveCustomUrls.Any(u => u.Contains("youtube.com/shorts", StringComparison.OrdinalIgnoreCase)),
-            BlockedYouTubeChannels: Array.Empty<string>(),
+            BlockYoutubeShorts: effectiveCustomUrls.Any(u => u.Contains("youtube.com/shorts", StringComparison.OrdinalIgnoreCase)),
+            BlockedYoutubeChannels: Array.Empty<string>(),
             BlockPagePort: blockPagePort);
     }
 
     private void OnNativeHostConnected(string browser)
     {
+        if (_nativeHostDisconnectTimers.TryRemove(browser, out var pendingCts))
+        {
+            pendingCts.Cancel();
+            pendingCts.Dispose();
+        }
+
         _logger.LogInformation("Browser MV3 extension connected for {Browser}; clearing redundant URLBlocklist", browser);
         var snap = _syncEngine.LastValidSnapshot;
         if (snap is not null)
@@ -4800,29 +4845,91 @@ public sealed partial class AgentHostedService(
 
     private void OnNativeHostDisconnected(string browser)
     {
-        _logger.LogWarning("Browser MV3 extension disconnected for {Browser}; re-applying OS fallback", browser);
-        var snap = _syncEngine.LastValidSnapshot;
-        if (snap is not null)
+        var graceCts = CancellationTokenSource.CreateLinkedTokenSource(_ct);
+        if (_nativeHostDisconnectTimers.TryRemove(browser, out var oldCts))
         {
-            // Immediately restore OS fallback (hosts + URLBlocklist + DoH off + QuicAllowed=0).
+            oldCts.Cancel();
+            oldCts.Dispose();
+        }
+        _nativeHostDisconnectTimers[browser] = graceCts;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(NativeHostDisconnectGrace, graceCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                if (_nativeHostDisconnectTimers.TryGetValue(browser, out var current) && ReferenceEquals(current, graceCts))
+                {
+                    _nativeHostDisconnectTimers.TryRemove(browser, out _);
+                }
+                graceCts.Dispose();
+            }
+
+            if (_pipeHost.ConnectedExtensionBrowsers.Contains(browser))
+            {
+                return;
+            }
+
+            var snap = _syncEngine.LastValidSnapshot;
+            if (snap is null)
+            {
+                return;
+            }
+
+            var exeName = browser switch
+            {
+                "edge" => "msedge.exe",
+                _ => browser.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? browser : browser + ".exe"
+            };
+
+            // Always restore OS fallback quietly once disconnected past grace window.
             _lastAppliedContentHash = null;
             ApplyContentFilterHosts(snap);
 
-            // Emit HIGH-severity extensionTamper event.
+            // Never emit extensionTamper or suspend on normal browser exit.
+            if (!IsBrowserProcessRunning(exeName))
+            {
+                _logger.LogDebug("Browser MV3 extension disconnected for {Browser}, but {Exe} is not running; skipping tamper event", browser, exeName);
+                return;
+            }
+
+            _logger.LogWarning("Browser MV3 extension disconnected for {Browser} while {Exe} is still running; OS fallback re-applied", browser, exeName);
+
             _ = RunSafeAsync("extension-tamper", () =>
                 PushTamperEventAsync("extensionTamper",
                     $"Browser extension disconnected unexpectedly in {browser}; OS fallback re-applied."));
 
             if (snap.GuardFlags?.StrictBrowserGuard == true)
             {
-                var exeName = browser switch
-                {
-                    "edge" => "msedge.exe",
-                    _ => browser.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? browser : browser + ".exe"
-                };
                 _suspender.SuspendProcessesForApp(exeName);
                 _pipeHost.BroadcastLock(exeName, browser, "extensionTamper");
             }
+        });
+    }
+
+    private static bool IsBrowserProcessRunning(string exeName)
+    {
+        var processName = exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? exeName[..^4]
+            : exeName;
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        try
+        {
+            var procs = System.Diagnostics.Process.GetProcessesByName(processName);
+            var running = procs.Length > 0;
+            foreach (var p in procs) p.Dispose();
+            return running;
+        }
+        catch
+        {
+            return false;
         }
     }
 

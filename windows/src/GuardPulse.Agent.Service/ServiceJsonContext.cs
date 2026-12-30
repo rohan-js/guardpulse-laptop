@@ -30,6 +30,9 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(FocusStateBroadcast))]
 [JsonSerializable(typeof(CaptureSnapshotBroadcast))]
 [JsonSerializable(typeof(ExtensionPolicyPayload))]
+[JsonSerializable(typeof(ExtensionSiteRulePayload))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, ExtensionSiteRulePayload>))]
+[JsonSerializable(typeof(Dictionary<string, ExtensionSiteRulePayload>))]
 [JsonSerializable(typeof(WatchdogPingReply))]
 [JsonSerializable(typeof(PinRetryState))]
 [JsonSerializable(typeof(JsonObject))]
@@ -94,15 +97,23 @@ internal sealed record FocusStateBroadcast(string T, bool StrictActive, long Unt
 
 internal sealed record CaptureSnapshotBroadcast(string T, string Req, bool ShowNotice = false);
 
+internal sealed record ExtensionSiteRulePayload(
+    bool Blocked,
+    int? DailyLimitMinutes = null,
+    int? StartMinute = null,
+    int? EndMinute = null);
+
 internal sealed record ExtensionPolicyPayload(
     string T,
-    string Revision,
+    string RevisionId,
     IReadOnlyList<string> ExactDomains,
     IReadOnlyList<string> Domains,
     IReadOnlyList<string> Paths,
+    IReadOnlyDictionary<string, ExtensionSiteRulePayload> SiteRules,
+    IReadOnlyList<string> ContentFilter,
     bool SafeSearch,
-    bool YouTubeShortsBlocked,
-    IReadOnlyList<string> BlockedYouTubeChannels,
+    bool BlockYoutubeShorts,
+    IReadOnlyList<string> BlockedYoutubeChannels,
     int BlockPagePort);
 
 internal sealed record WatchdogPingReply(string T, bool Ok, int Pid, long UptimeMs);

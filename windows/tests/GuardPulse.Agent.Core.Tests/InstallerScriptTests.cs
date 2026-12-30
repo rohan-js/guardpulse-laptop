@@ -95,15 +95,18 @@ public sealed class InstallerScriptTests
     {
         var text = ScriptText.Value;
 
-        // Two single-quoted `net start` invocations: the first attempt plus one retry.
-        // The [Run] section's extra start uses double quotes and must not match.
         var firstStartIdx = IndexOfOrThrow(text, "'start {#ServiceName}'");
-        var sleepIdx = IndexOfOrThrow(text, "Sleep(3000);", firstStartIdx);
-        var retryStartIdx = IndexOfOrThrow(text, "'start {#ServiceName}'", sleepIdx);
+        var waitIdx = IndexOfOrThrow(text, "WaitForServiceRunning('{#ServiceName}', 15)", firstStartIdx);
+        var retryStartIdx = IndexOfOrThrow(text, "'start {#ServiceName}'", waitIdx);
         var errorDialogIdx = IndexOfOrThrow(text, "could not be started", retryStartIdx);
 
-        Assert.True(firstStartIdx < sleepIdx, "retry delay must follow the first start attempt");
-        Assert.True(sleepIdx < retryStartIdx, "retry must happen after the delay");
+        Assert.True(firstStartIdx < waitIdx, "WaitForServiceRunning must follow the first start attempt");
+        Assert.True(waitIdx < retryStartIdx, "retry must happen after the wait");
         Assert.True(retryStartIdx < errorDialogIdx, "error dialog must only be shown after the retry also failed");
+
+        var wdFirstIdx = IndexOfOrThrow(text, "'start {#WatchdogServiceName}'");
+        var wdWaitIdx = IndexOfOrThrow(text, "WaitForServiceRunning('{#WatchdogServiceName}', 15)", wdFirstIdx);
+        var wdRetryIdx = IndexOfOrThrow(text, "'start {#WatchdogServiceName}'", wdWaitIdx);
+        Assert.True(wdFirstIdx < wdWaitIdx && wdWaitIdx < wdRetryIdx, "Watchdog service must also wait and retry start");
     }
 }

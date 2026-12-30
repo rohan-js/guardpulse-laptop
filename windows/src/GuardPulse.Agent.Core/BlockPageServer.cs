@@ -23,6 +23,7 @@ public sealed class BlockPageServer : IDisposable
 
     private readonly int _preferredPort;
     private readonly ILogger? _logger;
+    private readonly object _lifecycleLock = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
@@ -45,17 +46,20 @@ public sealed class BlockPageServer : IDisposable
 
     public bool TryStart()
     {
-        if (_disposed) return false;
-        if (IsRunning) return true;
-
-        if (!TryBind(_preferredPort) && (_preferredPort == 0 || !TryBind(0)))
+        lock (_lifecycleLock)
         {
-            return false;
-        }
+            if (_disposed) return false;
+            if (IsRunning) return true;
 
-        _cts = new CancellationTokenSource();
-        _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        return true;
+            if (!TryBind(_preferredPort) && (_preferredPort == 0 || !TryBind(0)))
+            {
+                return false;
+            }
+
+            _cts = new CancellationTokenSource();
+            _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            return true;
+        }
     }
 
     private bool TryBind(int port)
@@ -110,23 +114,27 @@ public sealed class BlockPageServer : IDisposable
             {
                 client.ReceiveTimeout = 3000;
                 client.SendTimeout = 3000;
+                using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                ioCts.CancelAfter(TimeSpan.FromSeconds(3));
+                var ioCt = ioCts.Token;
+
                 using var stream = client.GetStream();
                 using var reader = new StreamReader(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 2048, leaveOpen: true);
 
-                var requestLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                var requestLine = await reader.ReadLineAsync(ioCt).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(requestLine)) return;
 
                 // Drain headers up to the blank line so the browser doesn't see a reset.
                 while (true)
                 {
-                    var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    var line = await reader.ReadLineAsync(ioCt).ConfigureAwait(false);
                     if (string.IsNullOrEmpty(line)) break;
                 }
 
                 var parts = requestLine.Split(' ');
                 if (parts.Length < 2 || !string.Equals(parts[0], "GET", StringComparison.OrdinalIgnoreCase))
                 {
-                    await WriteResponseAsync(stream, 405, "text/plain; charset=utf-8", "Method Not Allowed", ct).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, 405, "text/plain; charset=utf-8", "Method Not Allowed", ioCt).ConfigureAwait(false);
                     return;
                 }
 
@@ -140,7 +148,7 @@ public sealed class BlockPageServer : IDisposable
                     query.TryGetValue("url", out var url);
                     var blocked = !string.IsNullOrWhiteSpace(url) && IsSafeHttpUrl(url) && _isBlocked(url);
                     var json = blocked ? "{\"blocked\":true}" : "{\"blocked\":false}";
-                    await WriteResponseAsync(stream, 200, "application/json; charset=utf-8", json, ct).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, 200, "application/json; charset=utf-8", json, ioCt).ConfigureAwait(false);
                     return;
                 }
 
@@ -150,11 +158,11 @@ public sealed class BlockPageServer : IDisposable
                     query.TryGetValue("rule", out var rule);
                     var safeUrl = IsSafeHttpUrl(url) ? url! : string.Empty;
                     var html = RenderBlockedHtml(safeUrl, rule);
-                    await WriteResponseAsync(stream, 200, "text/html; charset=utf-8", html, ct).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, 200, "text/html; charset=utf-8", html, ioCt).ConfigureAwait(false);
                     return;
                 }
 
-                await WriteResponseAsync(stream, 404, "text/plain; charset=utf-8", "Not Found", ct).ConfigureAwait(false);
+                await WriteResponseAsync(stream, 404, "text/plain; charset=utf-8", "Not Found", ioCt).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -387,11 +395,20 @@ public sealed class BlockPageServer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        try { _cts?.Cancel(); } catch { }
-        try { _listener?.Stop(); } catch { }
-        try { _cts?.Dispose(); } catch { }
-        _listener = null;
+        CancellationTokenSource? cts;
+        TcpListener? listener;
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            cts = _cts;
+            listener = _listener;
+            _cts = null;
+            _listener = null;
+        }
+
+        try { cts?.Cancel(); } catch { }
+        try { listener?.Stop(); } catch { }
+        try { cts?.Dispose(); } catch { }
     }
 }

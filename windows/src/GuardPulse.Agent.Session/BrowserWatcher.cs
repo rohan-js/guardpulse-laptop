@@ -417,16 +417,16 @@ public sealed class BrowserWatcher : IDisposable
             var match = _tabRules.Match(url);
             if (match is null) continue;
 
-            // Tab-set change detection: track tab-count + active URL per window; any
-            // change clears that window's close-attempt guard so enforcement re-fires.
+            // Active URL change detection: track tab-count + active URL per window;
+            // only clear the close-attempt guard when the active URL changes (do not
+            // re-trigger just because an unrelated tab opened/closed).
             var tabCount = snapshot.TabCount;
             lock (_guardGate)
             {
-                var changed = !_lastTabState.TryGetValue(hwnd, out var prev)
-                    || prev.TabCount != tabCount
+                var urlChanged = !_lastTabState.TryGetValue(hwnd, out var prev)
                     || !string.Equals(prev.ActiveUrl, url, StringComparison.Ordinal);
                 _lastTabState[hwnd] = (tabCount, url);
-                if (changed) _closeAttempted.Remove((hwnd, url));
+                if (urlChanged) _closeAttempted.Remove((hwnd, url));
             }
 
             lock (_guardGate)

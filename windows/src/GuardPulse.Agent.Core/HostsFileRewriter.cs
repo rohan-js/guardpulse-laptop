@@ -98,7 +98,7 @@ public static class HostsFileRewriter
         var builder = new StringBuilder();
         builder.Append(BeginMarker).Append('\n');
         var blockedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var hasEntries = false;
+        var hasBlockedEntries = false;
         foreach (var (category, domains) in categoriesToDomains)
         {
             if (blockedDomains.Count >= maxDomains)
@@ -131,7 +131,7 @@ public static class HostsFileRewriter
                 continue;
             }
 
-            hasEntries = true;
+            hasBlockedEntries = true;
             builder.Append("# ").Append(category).Append('\n');
             foreach (var domain in categoryEntries)
             {
@@ -180,7 +180,7 @@ public static class HostsFileRewriter
 
             if (customEntries.Count > 0)
             {
-                hasEntries = true;
+                hasBlockedEntries = true;
                 builder.Append("# custom\n");
                 foreach (var domain in customEntries)
                 {
@@ -196,7 +196,6 @@ public static class HostsFileRewriter
                 .ToList();
             if (safeSearchEntries.Count > 0)
             {
-                hasEntries = true;
                 builder.Append("# safesearch\n");
                 foreach (var (domain, ip) in safeSearchEntries)
                 {
@@ -205,7 +204,7 @@ public static class HostsFileRewriter
             }
         }
 
-        if (hasEntries)
+        if (hasBlockedEntries)
         {
             builder.Append("# doh-bypass\n");
             foreach (var domain in DohBootstrapDomains)
