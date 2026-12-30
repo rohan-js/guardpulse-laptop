@@ -92,6 +92,12 @@ data class AppliedAppState(
     val lastError: String?
 )
 
+data class BrowserProtectionInfo(
+    val status: String = PolicyConstants.BROWSER_PROTECTION_NOT_PROTECTED,
+    val lastAckRevision: String? = null,
+    val extensionConnected: Boolean = false
+)
+
 data class ProtectionRuntime(
     val enforcementMode: String,
     val deviceOwner: Boolean,

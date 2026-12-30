@@ -55,11 +55,17 @@ internal sealed class AgentPipeHost : IDisposable
 
     public event Action<string>? TabClosedReceived;
 
-    /// <summary>A browser NativeHost connected and identified itself via "hello".</summary>
+    /// <summary>A browser NativeHost connected with verified parent browser image.</summary>
     public event Action<string>? NativeHostConnected;
 
     /// <summary>A browser NativeHost disconnected.</summary>
     public event Action<string>? NativeHostDisconnected;
+
+    /// <summary>A verified browser NativeHost acked the current policy revision.</summary>
+    public event Action<string, string>? NativeHostPolicyAcked;
+
+    /// <summary>Returns the current active policy revision ID used to validate NativeHost acks.</summary>
+    public event Func<string?>? CurrentPolicyRevisionRequest;
 
     /// <summary>Usage batch reported by a browser MV3 extension via NativeHost.</summary>
     public event Action<string, IReadOnlyList<NativeHostUsageEntry>>? UsageBatchReceived;
@@ -120,7 +126,7 @@ internal sealed class AgentPipeHost : IDisposable
                 var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var c in _nativeHostClients)
                 {
-                    if (c.IsConnected && !string.IsNullOrWhiteSpace(c.BrowserName))
+                    if (c.IsConnected && c.ParentBrowserVerified && !string.IsNullOrWhiteSpace(c.BrowserName))
                     {
                         set.Add(c.BrowserName);
                     }
@@ -128,6 +134,81 @@ internal sealed class AgentPipeHost : IDisposable
                 return set;
             }
         }
+    }
+
+    /// <summary>
+    /// Returns verified NativeHost connection and current-revision ack status for each
+    /// supported browser (<c>chrome</c>, <c>edge</c>, <c>brave</c>, <c>vivaldi</c>, <c>firefox</c>).
+    /// </summary>
+    public IReadOnlyDictionary<string, NativeHostBrowserStatus> GetBrowserProtectionInputs(string? currentRevision)
+    {
+        var result = new Dictionary<string, NativeHostBrowserStatus>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["chrome"] = new(false, null, false),
+            ["edge"] = new(false, null, false),
+            ["brave"] = new(false, null, false),
+            ["vivaldi"] = new(false, null, false),
+            ["firefox"] = new(false, null, false),
+        };
+
+        lock (_gate)
+        {
+            foreach (var c in _nativeHostClients)
+            {
+                if (!c.IsConnected || !c.ParentBrowserVerified || string.IsNullOrWhiteSpace(c.BrowserName))
+                {
+                    continue;
+                }
+
+                var browser = c.BrowserName;
+                var ackedCurrent = !string.IsNullOrEmpty(currentRevision)
+                    && string.Equals(c.LastAckRevision, currentRevision, StringComparison.Ordinal);
+
+                if (result.TryGetValue(browser, out var existing))
+                {
+                    result[browser] = new NativeHostBrowserStatus(
+                        Connected: true,
+                        LastAckRevision: ackedCurrent ? currentRevision : (existing.LastAckRevision ?? c.LastAckRevision),
+                        AckedCurrentRevision: existing.AckedCurrentRevision || ackedCurrent);
+                }
+                else
+                {
+                    result[browser] = new NativeHostBrowserStatus(true, c.LastAckRevision, ackedCurrent);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>Maps a verified browser process image filename to its canonical GuardPulse browser key.</summary>
+    public static string? MapVerifiedBrowserExecutable(string? exeFileName)
+    {
+        if (string.IsNullOrWhiteSpace(exeFileName))
+        {
+            return null;
+        }
+
+        return Path.GetFileName(exeFileName.Trim()).ToLowerInvariant() switch
+        {
+            "chrome.exe" => "chrome",
+            "msedge.exe" => "edge",
+            "brave.exe" => "brave",
+            "vivaldi.exe" => "vivaldi",
+            "firefox.exe" => "firefox",
+            _ => null,
+        };
+    }
+
+    /// <summary>Computes per-browser protection telemetry string.</summary>
+    public static string ComputeBrowserProtectionStatus(bool osPolicyOk, bool verifiedConnected, bool ackedCurrentRevision)
+    {
+        if (!osPolicyOk)
+        {
+            return "not_protected";
+        }
+
+        return (verifiedConnected && ackedCurrentRevision) ? "protected" : "basic_only";
     }
 
     public IReadOnlyDictionary<int, (int Pid, DateTime SeenAt)> LastHelloBySession
@@ -365,13 +446,28 @@ internal sealed class AgentPipeHost : IDisposable
                 continue;
             }
 
-            var client = new ClientConnection(server, unchecked((int)clientPid), _logger, isNativeHost: true);
-            client.IsAuthenticated = true;
+            if (!VerifyNativeHostParentBrowser(clientPid, out var parentPid, out var verifiedBrowser, out var parentImage))
+            {
+                _logger.LogWarning(
+                    "Dropping unverified native-host pipe client {Pid}: parent {ParentPid} ({ParentImage}) is not a supported browser",
+                    clientPid, parentPid, parentImage);
+                try { server.Disconnect(); } catch { }
+                server.Dispose();
+                continue;
+            }
+
+            var client = new ClientConnection(server, unchecked((int)clientPid), _logger, isNativeHost: true)
+            {
+                IsAuthenticated = true,
+                ParentBrowserVerified = true,
+                BrowserName = verifiedBrowser,
+            };
             lock (_gate)
             {
                 _nativeHostClients.Add(client);
             }
-            _logger.LogInformation("NativeHost connected (pid {Pid}, {Count} connected)", clientPid, ConnectedNativeHosts);
+            _logger.LogInformation("NativeHost connected (pid {Pid}, parent {ParentPid}, verified browser {Browser}, {Count} connected)",
+                clientPid, parentPid, verifiedBrowser, ConnectedNativeHosts);
             _ = Task.Run(() => NativeHostClientLoopAsync(client, ct));
         }
     }
@@ -432,10 +528,23 @@ internal sealed class AgentPipeHost : IDisposable
             {
                 case "hello":
                 {
-                    var browser = NormalizeBrowserName(GetString(root, "browser"));
-                    if (string.IsNullOrEmpty(browser)) browser = "unknown";
-                    client.BrowserName = browser;
-                    _logger.LogInformation("NativeHost hello: browser {Browser} pid {Pid}", browser, client.ClientPid);
+                    if (!client.ParentBrowserVerified || string.IsNullOrWhiteSpace(client.BrowserName))
+                    {
+                        _logger.LogWarning("Dropping NativeHost hello without verified parent browser (pid {Pid})", client.ClientPid);
+                        break;
+                    }
+
+                    var claimedBrowser = NormalizeBrowserName(GetString(root, "browser"));
+                    if (!string.IsNullOrEmpty(claimedBrowser)
+                        && !string.Equals(claimedBrowser, client.BrowserName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogWarning(
+                            "NativeHost hello browser mismatch (pid {Pid}): claimed {Claimed}, verified parent {Verified}; using verified parent",
+                            client.ClientPid, claimedBrowser, client.BrowserName);
+                    }
+
+                    var browser = client.BrowserName;
+                    _logger.LogInformation("NativeHost hello: verified browser {Browser} pid {Pid}", browser, client.ClientPid);
                     NativeHostConnected?.Invoke(browser);
                     var policy = ExtensionPolicyRequest?.Invoke();
                     if (policy is not null)
@@ -448,14 +557,32 @@ internal sealed class AgentPipeHost : IDisposable
                 {
                     var revision = GetString(root, "revisionId");
                     if (string.IsNullOrEmpty(revision)) revision = GetString(root, "revision");
-                    _logger.LogDebug("NativeHost ack from {Browser} for revision {Revision}", client.BrowserName ?? "unknown", revision);
+                    var currentRevision = CurrentPolicyRevisionRequest?.Invoke();
+                    if (!string.IsNullOrEmpty(revision)
+                        && !string.IsNullOrEmpty(currentRevision)
+                        && string.Equals(revision, currentRevision, StringComparison.Ordinal)
+                        && client.ParentBrowserVerified
+                        && !string.IsNullOrWhiteSpace(client.BrowserName))
+                    {
+                        lock (_gate)
+                        {
+                            client.LastAckRevision = revision;
+                        }
+                        _logger.LogDebug("NativeHost ack matched current revision {Revision} for {Browser}", revision, client.BrowserName);
+                        NativeHostPolicyAcked?.Invoke(client.BrowserName, revision);
+                    }
+                    else
+                    {
+                        _logger.LogDebug("NativeHost ack ignored for {Browser}: ack={Ack} current={Current}",
+                            client.BrowserName ?? "unknown", revision, currentRevision ?? "");
+                    }
                     break;
                 }
                 case "usageBatch":
                 {
-                    var browser = !string.IsNullOrWhiteSpace(client.BrowserName)
+                    var browser = client.ParentBrowserVerified && !string.IsNullOrWhiteSpace(client.BrowserName)
                         ? client.BrowserName
-                        : NormalizeBrowserName(GetString(root, "browser"));
+                        : "unknown";
                     var entries = new List<NativeHostUsageEntry>();
                     JsonElement itemsEl = default;
                     var hasArray = (root.TryGetProperty("items", out itemsEl) && itemsEl.ValueKind == JsonValueKind.Array)
@@ -981,7 +1108,130 @@ internal sealed class AgentPipeHost : IDisposable
         }
     }
 
+    private bool VerifyNativeHostParentBrowser(uint childPid, out uint parentPid, out string browserName, out string parentImage)
+    {
+        parentPid = 0;
+        browserName = "";
+        parentImage = "";
+
+        var childHandle = OpenProcess(ProcessQueryLimitedInformation, false, childPid);
+        if (childHandle == nint.Zero)
+        {
+            return false;
+        }
+
+        long childCreationTime;
+        try
+        {
+            if (!TryGetCreationTime(childHandle, out childCreationTime))
+            {
+                return false;
+            }
+
+            var pbi = default(PROCESS_BASIC_INFORMATION);
+            var status = NtQueryInformationProcess(
+                childHandle,
+                ProcessBasicInformationClass,
+                ref pbi,
+                (uint)Marshal.SizeOf<PROCESS_BASIC_INFORMATION>(),
+                out _);
+            if (status != 0)
+            {
+                return false;
+            }
+
+            var inheritedPid = pbi.InheritedFromUniqueProcessId.ToInt64();
+            if (inheritedPid <= 0 || inheritedPid > uint.MaxValue)
+            {
+                return false;
+            }
+
+            parentPid = (uint)inheritedPid;
+        }
+        finally
+        {
+            CloseHandle(childHandle);
+        }
+
+        var parentHandle = OpenProcess(ProcessQueryLimitedInformation, false, parentPid);
+        if (parentHandle == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryGetCreationTime(parentHandle, out var parentCreationTime)
+                || parentCreationTime > childCreationTime)
+            {
+                // Parent PID was likely reused after the original parent exited.
+                return false;
+            }
+
+            var buffer = new StringBuilder(1024);
+            var size = (uint)buffer.Capacity;
+            if (!QueryFullProcessImageName(parentHandle, 0, buffer, ref size))
+            {
+                return false;
+            }
+
+            parentImage = buffer.ToString();
+            var mapped = MapVerifiedBrowserExecutable(parentImage);
+            if (string.IsNullOrEmpty(mapped))
+            {
+                return false;
+            }
+
+            browserName = mapped;
+            return true;
+        }
+        finally
+        {
+            CloseHandle(parentHandle);
+        }
+    }
+
+    private static bool TryGetCreationTime(nint processHandle, out long creationFileTime)
+    {
+        creationFileTime = 0;
+        if (!GetProcessTimes(processHandle, out var creation, out _, out _, out _))
+        {
+            return false;
+        }
+
+        creationFileTime = creation;
+        return true;
+    }
+
     private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const int ProcessBasicInformationClass = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_BASIC_INFORMATION
+    {
+        public nint ExitStatus;
+        public nint PebBaseAddress;
+        public nuint AffinityMask;
+        public nint BasePriority;
+        public nint UniqueProcessId;
+        public nint InheritedFromUniqueProcessId;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        nint processHandle,
+        int processInformationClass,
+        ref PROCESS_BASIC_INFORMATION processInformation,
+        uint processInformationLength,
+        out uint returnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        nint processHandle,
+        out long creationTime,
+        out long exitTime,
+        out long kernelTime,
+        out long userTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
@@ -1262,7 +1512,9 @@ internal sealed class AgentPipeHost : IDisposable
         public int Id { get; } = Environment.TickCount;
         public int ClientPid { get; }
         public bool IsNativeHost { get; }
+        public bool ParentBrowserVerified { get; set; }
         public string? BrowserName { get; set; }
+        public string? LastAckRevision { get; set; }
         public bool IsAuthenticated { get; set; }
         public bool Rejected { get; set; }
         public int Session { get; set; }
@@ -1343,6 +1595,9 @@ internal sealed record PipeBrowserTab(string Title, string? Url);
 
 /// <summary>One domain duration entry reported by the MV3 extension via NativeHost.</summary>
 internal sealed record NativeHostUsageEntry(string Domain, long Ms);
+
+/// <summary>Verified NativeHost connection and current-revision acknowledgement status for a browser.</summary>
+internal sealed record NativeHostBrowserStatus(bool Connected, string? LastAckRevision, bool AckedCurrentRevision);
 
 /// <summary>Live browser tab snapshot (pipe "browser" message; shape per CONTRACTS.md).</summary>
 internal sealed record PipeBrowserState(

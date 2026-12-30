@@ -1,0 +1,650 @@
+{
+  "version": 1,
+  "description": "Golden vectors for GuardPulse canonical website rule normalization, matching, and browser policy compilation.",
+  "normalizationVectors": [
+    {
+      "name": "uppercase_host_mixed_case_path_query_port_fragment",
+      "input": "https://Example.COM:443/Path/Case?Key=Val#frag",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "example.com",
+        "path": "/Path/Case?Key=Val",
+        "canonicalKey": "example.com/Path/Case?Key=Val"
+      }
+    },
+    {
+      "name": "http_scheme_port_80_trailing_slash",
+      "input": "http://EXAMPLE.COM:80/",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "example.com",
+        "path": null,
+        "canonicalKey": "example.com"
+      }
+    },
+    {
+      "name": "non_default_port_stripped",
+      "input": "https://Example.Org:8443/Test/Page",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "example.org",
+        "path": "/Test/Page",
+        "canonicalKey": "example.org/Test/Page"
+      }
+    },
+    {
+      "name": "trailing_dot_on_domain",
+      "input": "youtube.com.",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "youtube.com",
+        "path": null,
+        "canonicalKey": "youtube.com"
+      }
+    },
+    {
+      "name": "trailing_dot_with_mixed_case_path",
+      "input": "YouTube.COM./Shorts",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "youtube.com",
+        "path": "/Shorts",
+        "canonicalKey": "youtube.com/Shorts"
+      }
+    },
+    {
+      "name": "strip_leading_www_prefix",
+      "input": "https://WWW.Facebook.COM/",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "facebook.com",
+        "path": null,
+        "canonicalKey": "facebook.com"
+      }
+    },
+    {
+      "name": "strip_www_preserve_subdomain",
+      "input": "https://www.music.youtube.com",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "music.youtube.com",
+        "path": null,
+        "canonicalKey": "music.youtube.com"
+      }
+    },
+    {
+      "name": "schemeless_path_preserves_case",
+      "input": "reddit.com/r/Gaming",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "reddit.com",
+        "path": "/r/Gaming",
+        "canonicalKey": "reddit.com/r/Gaming"
+      }
+    },
+    {
+      "name": "uppercase_scheme_stripped",
+      "input": "HTTPS://Foo.Bar/Baz/",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "foo.bar",
+        "path": "/Baz",
+        "canonicalKey": "foo.bar/Baz"
+      }
+    },
+    {
+      "name": "fragment_only_stripped",
+      "input": "https://youtube.com#watch",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "youtube.com",
+        "path": null,
+        "canonicalKey": "youtube.com"
+      }
+    },
+    {
+      "name": "query_only_normalized_with_root_slash",
+      "input": "https://example.com?A=1&b=Two#end",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "example.com",
+        "path": "/?A=1&b=Two",
+        "canonicalKey": "example.com/?A=1&b=Two"
+      }
+    },
+    {
+      "name": "idn_domain_converted_to_punycode_path_preserved",
+      "input": "https://bücher.example/Straße",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "xn--bcher-kva.example",
+        "path": "/Straße",
+        "canonicalKey": "xn--bcher-kva.example/Straße"
+      }
+    },
+    {
+      "name": "reject_wildcard_subdomain",
+      "input": "*.facebook.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_wildcard_tld",
+      "input": "facebook.*",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_empty",
+      "input": "",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_whitespace",
+      "input": "   ",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_leading_dot",
+      "input": ".youtube.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_double_dot",
+      "input": "foo..bar.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_leading_hyphen",
+      "input": "-bad.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_trailing_hyphen",
+      "input": "bad-.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_single_label",
+      "input": "localhost",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_non_http_scheme_ftp",
+      "input": "ftp://example.com/file",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_non_http_scheme_file",
+      "input": "file:///C:/Windows",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_javascript_scheme",
+      "input": "javascript:alert(1)",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_spaces_in_host",
+      "input": "not a domain.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_spaces_in_path",
+      "input": "example.com/path with spaces",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_numeric_tld",
+      "input": "123.456",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_single_char_tld",
+      "input": "a.b",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_underscore_in_host",
+      "input": "sub_domain.example.com",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_userinfo_bypass",
+      "input": "https://allowed.com@evil.com/path",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_scheme_only",
+      "input": "https://",
+      "expected": { "valid": false }
+    },
+    {
+      "name": "reject_double_trailing_dot",
+      "input": "example.com..",
+      "expected": { "valid": false }
+    }
+  ],
+  "matchingVectors": [
+    {
+      "name": "whole_site_matches_apex",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://facebook.com/",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:facebook.com"
+    },
+    {
+      "name": "whole_site_matches_www",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.facebook.com/profile",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:facebook.com"
+    },
+    {
+      "name": "whole_site_matches_mobile_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://m.facebook.com/home",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:facebook.com"
+    },
+    {
+      "name": "whole_site_matches_nested_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://sub.m.facebook.com/feed",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:facebook.com"
+    },
+    {
+      "name": "whole_site_does_not_match_lookalike_suffix",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://notfacebook.com/",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "whole_site_does_not_match_evil_prefix_domain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://facebook.com.evil.com/",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "exact_host_blocks_apex",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://youtube.com/watch?v=123",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "exact:youtube.com"
+    },
+    {
+      "name": "exact_host_blocks_www",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://www.youtube.com/watch?v=123",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "exact:youtube.com"
+    },
+    {
+      "name": "exact_host_blocks_uppercase_host",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "HTTP://YOUTUBE.COM/watch",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "exact:youtube.com"
+    },
+    {
+      "name": "exact_host_allows_music_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://music.youtube.com/watch?v=abc",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "exact_host_allows_mobile_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://m.youtube.com/",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "path_boundary_exact",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.youtube.com/shorts",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/shorts"
+    },
+    {
+      "name": "path_boundary_trailing_slash",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.youtube.com/shorts/",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/shorts"
+    },
+    {
+      "name": "path_boundary_subpath",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://m.youtube.com/shorts/abc",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/shorts"
+    },
+    {
+      "name": "path_boundary_query",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.youtube.com/shorts?x=1",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/shorts"
+    },
+    {
+      "name": "path_boundary_rejects_prefix_extension",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.youtube.com/shortsExtra",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "path_case_sensitive_matches_exact_case",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "example.com", "path": "/Path/Case?Key=Val", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://Example.COM/Path/Case?Key=Val",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:example.com/Path/Case?Key=Val"
+    },
+    {
+      "name": "path_case_sensitive_rejects_lowercase_path",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "example.com", "path": "/Path/Case?Key=Val", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://example.com/path/case?Key=Val",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "path_case_sensitive_rejects_lowercase_query",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "example.com", "path": "/Path/Case?Key=Val", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://example.com/Path/Case?key=val",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "path_encoded_and_double_slash_normalized",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://www.youtube.com//%73horts/abc",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/shorts"
+    },
+    {
+      "name": "path_exact_host_rejects_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://m.youtube.com/shorts/abc",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "allow_rule_overrides_whole_site_block",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "whole_site", "action": "block" },
+        { "type": "domain", "host": "music.youtube.com", "scope": "exact_host", "action": "allow" }
+      ],
+      "url": "https://music.youtube.com/watch?v=1",
+      "expectedMatched": true,
+      "expectedAction": "allow",
+      "expectedReason": "allow:music.youtube.com"
+    },
+    {
+      "name": "allow_only_blocks_unapproved_domain",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "https://facebook.com/",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "allowlist:notApproved"
+    },
+    {
+      "name": "allow_only_permits_approved_whole_site_subdomain",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "https://cdn.khanacademy.org/math",
+      "expectedMatched": true,
+      "expectedAction": "allow",
+      "expectedReason": "allow:khanacademy.org"
+    },
+    {
+      "name": "allow_only_permits_localhost",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "http://localhost:3000/app",
+      "expectedMatched": false,
+      "expectedAction": "allow",
+      "expectedReason": "allowlist:loopback"
+    },
+    {
+      "name": "allow_only_permits_127_0_0_1",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "http://127.0.0.1:8080/health",
+      "expectedMatched": false,
+      "expectedAction": "allow",
+      "expectedReason": "allowlist:loopback"
+    },
+    {
+      "name": "allow_only_permits_ipv6_loopback",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "http://[::1]:5173/",
+      "expectedMatched": false,
+      "expectedAction": "allow",
+      "expectedReason": "allowlist:loopback"
+    },
+    {
+      "name": "view_source_prefix_stripped",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "view-source:https://m.facebook.com/home",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:facebook.com"
+    },
+    {
+      "name": "non_http_url_ignored",
+      "websiteAllowlistOnly": true,
+      "rules": [],
+      "url": "chrome://settings/privacy",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    }
+  ],
+  "compiledPatternVectors": [
+    {
+      "name": "whole_site_domain_block",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "facebook.com", "scope": "whole_site", "action": "block" }
+      ],
+      "chromiumBlocklist": ["facebook.com"],
+      "chromiumAllowlist": [],
+      "firefoxBlockPatterns": ["*://*.facebook.com/*", "*://facebook.com/*"],
+      "firefoxAllowPatterns": []
+    },
+    {
+      "name": "exact_host_domain_block",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "chromiumBlocklist": [".youtube.com", ".www.youtube.com"],
+      "chromiumAllowlist": [],
+      "firefoxBlockPatterns": ["*://youtube.com/*", "*://www.youtube.com/*"],
+      "firefoxAllowPatterns": []
+    },
+    {
+      "name": "whole_site_path_block",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "chromiumBlocklist": ["youtube.com/shorts", "youtube.com/shorts/*"],
+      "chromiumAllowlist": [],
+      "firefoxBlockPatterns": [
+        "*://*.youtube.com/shorts",
+        "*://*.youtube.com/shorts/*",
+        "*://*.youtube.com/shorts?*",
+        "*://youtube.com/shorts",
+        "*://youtube.com/shorts/*",
+        "*://youtube.com/shorts?*"
+      ],
+      "firefoxAllowPatterns": []
+    },
+    {
+      "name": "exact_host_path_block_preserves_case",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "example.com", "path": "/Path/Case", "scope": "exact_host", "action": "block" }
+      ],
+      "chromiumBlocklist": [
+        ".example.com/Path/Case",
+        ".example.com/Path/Case/*",
+        ".www.example.com/Path/Case",
+        ".www.example.com/Path/Case/*"
+      ],
+      "chromiumAllowlist": [],
+      "firefoxBlockPatterns": [
+        "*://example.com/Path/Case",
+        "*://example.com/Path/Case/*",
+        "*://example.com/Path/Case?*",
+        "*://www.example.com/Path/Case",
+        "*://www.example.com/Path/Case/*",
+        "*://www.example.com/Path/Case?*"
+      ],
+      "firefoxAllowPatterns": []
+    },
+    {
+      "name": "allow_only_mode_with_approved_and_loopback",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" },
+        { "type": "domain", "host": "music.youtube.com", "scope": "exact_host", "action": "allow" }
+      ],
+      "chromiumBlocklist": ["*"],
+      "chromiumAllowlist": [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "khanacademy.org",
+        ".music.youtube.com",
+        ".www.music.youtube.com"
+      ],
+      "firefoxBlockPatterns": ["*://*/*"],
+      "firefoxAllowPatterns": [
+        "*://localhost/*",
+        "*://127.0.0.1/*",
+        "*://[::1]/*",
+        "*://*.khanacademy.org/*",
+        "*://khanacademy.org/*",
+        "*://music.youtube.com/*",
+        "*://www.music.youtube.com/*"
+      ]
+    }
+  ]
+}

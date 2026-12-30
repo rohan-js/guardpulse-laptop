@@ -7,6 +7,7 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.Query
 import com.google.firebase.database.ValueEventListener
+import com.guardpulse.parentcontrol.shared.BrowserProtectionInfo
 import com.guardpulse.parentcontrol.shared.ControlPin
 import com.guardpulse.parentcontrol.shared.ControlProtocol
 import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
@@ -858,8 +859,47 @@ class ParentSyncRepository(
         activeModeId = child("activeModeId").getValue(String::class.java),
         activeModeName = child("activeModeName").getValue(String::class.java),
         browserExtensionConnected = child("browserExtensionConnected").getValue(Boolean::class.java),
+        browserProtection = parseBrowserProtection(child("browserProtection")),
         updatedAt = child("updatedAt").getValue(Long::class.java)
     )
+
+    private fun parseBrowserProtection(snapshot: DataSnapshot): Map<String, BrowserProtectionInfo> {
+        if (!snapshot.exists()) return emptyMap()
+        val result = linkedMapOf<String, BrowserProtectionInfo>()
+        for (child in snapshot.children) {
+            val key = child.key?.trim()?.lowercase() ?: continue
+            if (key !in PolicyConstants.supportedBrowserKeys) continue
+            val info = when (val raw = child.value) {
+                is String -> {
+                    val status = raw.trim().lowercase()
+                    if (status in PolicyConstants.browserProtectionStatuses) {
+                        BrowserProtectionInfo(
+                            status = status,
+                            lastAckRevision = null,
+                            extensionConnected = status == PolicyConstants.BROWSER_PROTECTION_PROTECTED
+                        )
+                    } else null
+                }
+                else -> {
+                    val status = child.child("status").getValue(String::class.java)?.trim()?.lowercase()
+                    if (status != null && status in PolicyConstants.browserProtectionStatuses) {
+                        val lastAckRevision = child.child("lastAckRevision").getValue(String::class.java)
+                        val extensionConnected = child.child("extensionConnected").getValue(Boolean::class.java)
+                            ?: (status == PolicyConstants.BROWSER_PROTECTION_PROTECTED)
+                        BrowserProtectionInfo(
+                            status = status,
+                            lastAckRevision = lastAckRevision,
+                            extensionConnected = extensionConnected
+                        )
+                    } else null
+                }
+            }
+            if (info != null) {
+                result[key] = info
+            }
+        }
+        return result
+    }
 
     private fun DataSnapshot.syncRuntime(): SyncRuntimeState = SyncRuntimeState(
         connected = child("connected").getValue(Boolean::class.java) ?: false,

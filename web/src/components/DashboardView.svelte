@@ -8,6 +8,7 @@
   import RulesPanel from './RulesPanel.svelte';
   import ActivityPanel from './ActivityPanel.svelte';
   import EventsPanel from './EventsPanel.svelte';
+  import BrowserProtectionBadges from './BrowserProtectionBadges.svelte';
   import Icon from './Icon.svelte';
 
   type Tab = 'overview' | 'apps' | 'modes' | 'rules' | 'activity' | 'events';
@@ -256,6 +257,14 @@
             {gp.security?.browserExtensionConnected === true ? 'Connected' : 'Not Installed'}
           </span>
         </div>
+        {#if gp.browserProtection.length > 0}
+          <div style="padding: 8px 0; border-bottom: 1px dashed var(--highest);">
+            <div class="label" style="color: var(--muted); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;">
+              Browser Protection
+            </div>
+            <BrowserProtectionBadges entries={gp.browserProtection} compact />
+          </div>
+        {/if}
         <div class="status-row">
           <span class="label">Foreground</span>
           <span class="mono small">{gp.security?.lastForegroundPackage || '—'}</span>

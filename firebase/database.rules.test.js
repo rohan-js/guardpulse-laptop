@@ -2207,3 +2207,119 @@ test("V2.1 optional stateSeq, encrypted snapshot, and SPAKE2+ pairRequests", asy
     })
   );
 });
+
+test("v0.5.0 siteRules exactHost, guardFlags browser controls, and runtime browserProtection", async () => {
+  await assertSucceeds(
+    dbAs("parentUid").ref("devices/tv1").update({
+      "control/v2": {
+        schemaVersion: 2,
+        revisionId: "rev-v050-1",
+        updatedAt: 500,
+        updatedBy: "parentUid",
+        safeMode: { enabled: false, until: 0 },
+        siteRules: {
+          yt: {
+            domain: "youtube.com",
+            blocked: true,
+            exactHost: true,
+          },
+          docs: {
+            domain: "docs.example.com/PathCase",
+            blocked: false,
+            exactHost: false,
+          },
+        },
+        guardFlags: {
+          safeSearch: true,
+          strictBrowserGuard: true,
+          websiteAllowlistOnly: true,
+          blockOtherExtensions: true,
+          blockUnsupportedBrowsers: true,
+          pomodoroMinutes: 0,
+        },
+      },
+      "sync/desired": {
+        revisionId: "rev-v050-1",
+        kind: "guardFlags",
+        requestedAt: 500,
+        requestedBy: "parentUid",
+      },
+    })
+  );
+
+  // reject non-boolean exactHost
+  await assertFails(
+    dbAs("parentUid").ref("devices/tv1/control/v2/siteRules/badExact").set({
+      domain: "example.com",
+      exactHost: "yes",
+    })
+  );
+
+  // reject non-boolean v0.5.0 guardFlags
+  for (const field of [
+    "websiteAllowlistOnly",
+    "blockOtherExtensions",
+    "blockUnsupportedBrowsers",
+  ]) {
+    await assertFails(
+      dbAs("parentUid").ref("devices/tv1/control/v2/guardFlags").update({
+        [field]: "true",
+      })
+    );
+  }
+
+  // accept browserProtection string enums
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection").set({
+      chrome: "protected",
+      edge: "basic_only",
+      brave: "not_protected",
+    })
+  );
+
+  // accept browserProtection objects
+  await assertSucceeds(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection").set({
+      chrome: {
+        status: "protected",
+        lastAckRevision: "rev-v050-1",
+        extensionConnected: true,
+      },
+      vivaldi: {
+        status: "basic_only",
+        extensionConnected: false,
+      },
+      firefox: "not_protected",
+    })
+  );
+
+  // reject invalid browserProtection status enum (string and object)
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection/chrome").set("partial")
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection/edge").set({
+      status: "unknown",
+      extensionConnected: false,
+    })
+  );
+
+  // reject invalid browserProtection field type & unknown field
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection/chrome").set({
+      status: "protected",
+      extensionConnected: "yes",
+    })
+  );
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection/chrome").set({
+      status: "protected",
+      extra: true,
+    })
+  );
+
+  // reject unsupported browser key
+  await assertFails(
+    dbAs("tvUid").ref("devices/tv1/security/runtime/browserProtection/opera").set("protected")
+  );
+});

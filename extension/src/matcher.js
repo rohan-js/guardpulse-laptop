@@ -5,16 +5,28 @@
 
 const MAX_DECODE_PASSES = 3;
 
+export const ALL_STATIC_RULESETS = ["adult", "gambling", "gaming", "social"];
+export const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
 export function normalizeHost(rawHost) {
   let host = String(rawHost ?? "").trim().toLowerCase();
   if (!host) return "";
   if (host.startsWith("[") && host.includes("]")) {
     host = host.slice(1, host.indexOf("]"));
-  } else if (host.includes(":")) {
-    host = host.slice(0, host.indexOf(":"));
+  } else {
+    const firstColon = host.indexOf(":");
+    if (firstColon !== -1 && host.indexOf(":", firstColon + 1) === -1) {
+      host = host.slice(0, firstColon);
+    }
   }
-  host = host.replace(/^\.+/, "").replace(/\.+$/, "");
+  if (!host.includes(":")) {
+    host = host.replace(/^\.+/, "").replace(/\.+$/, "");
+  }
   return host;
+}
+
+export function isLoopbackHost(rawHost) {
+  return LOOPBACK_HOSTS.has(normalizeHost(rawHost));
 }
 
 export function canonicalWwwHost(rawHost) {
@@ -37,7 +49,7 @@ export function unwrapUrl(rawUrl) {
     return new URL(current);
   } catch {
     // Allow scheme-less host/path inputs when invoked from tests or rules.
-    if (/^[a-z0-9.-]+(:\d+)?(\/|$|\?|#)/i.test(current)) {
+    if (/^(\[::1\]|\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d+)?(\/|$|\?|#)/i.test(current)) {
       try {
         return new URL(`https://${current}`);
       } catch {
@@ -46,6 +58,128 @@ export function unwrapUrl(rawUrl) {
     }
     return null;
   }
+}
+
+export function normalizeUrl(rawUrl) {
+  const parsed = unwrapUrl(rawUrl);
+  if (!parsed) return null;
+  // JS URL lowercases scheme and hostname only while preserving path and query case.
+  return parsed.href;
+}
+
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+/**
+ * Canonicalizes a parent-entered website rule (domain or host+path[?query]).
+ * Lowercases scheme and hostname only; preserves path and query case and Unicode.
+ */
+export function normalizeWebsiteRule(rawInput) {
+  const raw = String(rawInput ?? "").trim();
+  if (!raw || /\s/.test(raw)) return { valid: false };
+
+  let rest = raw;
+  const schemeIdx = rest.indexOf("://");
+  if (schemeIdx !== -1) {
+    const scheme = rest.slice(0, schemeIdx).toLowerCase();
+    if (scheme !== "http" && scheme !== "https") return { valid: false };
+    rest = rest.slice(schemeIdx + 3);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(rest)) {
+    // Allow schemeless host:port, reject javascript:, file:, data:, etc.
+    if (!/^[a-z0-9.-]+:\d+(\/|$|\?|#)/i.test(rest)) {
+      return { valid: false };
+    }
+  }
+
+  if (!rest) return { valid: false };
+
+  // Split authority from path/query/fragment.
+  let cutIdx = rest.length;
+  for (const ch of ["/", "?", "#"]) {
+    const idx = rest.indexOf(ch);
+    if (idx !== -1 && idx < cutIdx) cutIdx = idx;
+  }
+  const authority = rest.slice(0, cutIdx);
+  let tail = rest.slice(cutIdx);
+
+  if (!authority || authority.includes("@") || authority.includes("*")) {
+    return { valid: false };
+  }
+
+  // Strip port if present (no bare IPv6 rules allowed in website rule entries).
+  let rawHost = authority;
+  const colonIdx = rawHost.indexOf(":");
+  if (colonIdx !== -1) {
+    const portPart = rawHost.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portPart)) return { valid: false };
+    rawHost = rawHost.slice(0, colonIdx);
+  }
+
+  if (!rawHost || rawHost.startsWith(".") || rawHost.endsWith("..") || rawHost.includes("..")) {
+    return { valid: false };
+  }
+  if (rawHost.endsWith(".")) {
+    rawHost = rawHost.slice(0, -1);
+  }
+  if (!rawHost || rawHost.includes("*")) return { valid: false };
+
+  // Convert IDN hostname to ASCII punycode and lowercase hostname only.
+  let host = "";
+  try {
+    host = new URL(`https://${rawHost}`).hostname.toLowerCase();
+  } catch {
+    return { valid: false };
+  }
+
+  if (host.startsWith("www.")) {
+    host = host.slice(4);
+  }
+
+  const labels = host.split(".");
+  if (labels.length < 2) return { valid: false };
+  for (const label of labels) {
+    if (!label || label.length > 63 || !DOMAIN_LABEL_RE.test(label)) {
+      return { valid: false };
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (tld.length < 2 || /^\d+$/.test(tld)) return { valid: false };
+
+  // Strip fragment only; preserve path and query case + Unicode characters verbatim.
+  const hashIdx = tail.indexOf("#");
+  if (hashIdx !== -1) tail = tail.slice(0, hashIdx);
+
+  let normalizedPath = null;
+  if (tail) {
+    const qIdx = tail.indexOf("?");
+    const rawPathPart = qIdx !== -1 ? tail.slice(0, qIdx) : tail;
+    const rawQueryPart = qIdx !== -1 ? tail.slice(qIdx) : "";
+    let pathPart = rawPathPart || "/";
+    if (!pathPart.startsWith("/")) pathPart = `/${pathPart}`;
+    if (!rawQueryPart && pathPart.length > 1) {
+      pathPart = pathPart.replace(/\/+$/, "");
+      if (!pathPart) pathPart = "/";
+    }
+    if (pathPart !== "/" || rawQueryPart) {
+      normalizedPath = `${pathPart}${rawQueryPart}`;
+    }
+  }
+
+  if (normalizedPath) {
+    return {
+      valid: true,
+      type: "path",
+      host,
+      path: normalizedPath,
+      canonicalKey: `${host}${normalizedPath}`,
+    };
+  }
+  return {
+    valid: true,
+    type: "domain",
+    host,
+    path: null,
+    canonicalKey: host,
+  };
 }
 
 export function decodePathSafe(rawPath) {
@@ -68,7 +202,8 @@ export function decodePathSafe(rawPath) {
       value = next;
     }
   }
-  value = value.toLowerCase().replace(/\/{2,}/g, "/");
+  // Preserve path case; only collapse repeated slashes and ensure leading slash.
+  value = value.replace(/\/{2,}/g, "/");
   if (!value.startsWith("/") && value.length > 0) {
     value = `/${value}`;
   }
@@ -122,18 +257,50 @@ function parsePathRule(rawRule) {
   const slashIdx = cleaned.indexOf("/");
   if (slashIdx <= 0) return null;
   const host = canonicalWwwHost(cleaned.slice(0, slashIdx));
-  const rawPath = cleaned.slice(slashIdx).replace(/#.*$/, "").replace(/\?.*$/, "");
+  const rawTail = cleaned.slice(slashIdx).replace(/#.*$/, "");
+  const qIdx = rawTail.indexOf("?");
+  const rawPath = qIdx >= 0 ? rawTail.slice(0, qIdx) : rawTail;
+  const rawQuery = qIdx >= 0 ? rawTail.slice(qIdx) : "";
   const path = decodePathSafe(rawPath).replace(/\/+$/, "");
-  if (!host || !path || path === "/") return null;
-  return { host, path, rule: `${host}${path}` };
+  if (!host || (!rawQuery && (!path || path === "/"))) return null;
+  const fullPath = `${path || "/"}${rawQuery}`;
+  return { host, path: path || "/", query: rawQuery, fullPath, rule: `${host}${fullPath}` };
 }
 
 function pathMatchesAtSegmentBoundary(candidatePath, rulePath) {
   if (!candidatePath || !rulePath) return false;
-  if (candidatePath === rulePath) return true;
-  if (!candidatePath.startsWith(rulePath)) return false;
-  const nextChar = candidatePath.charAt(rulePath.length);
+  const cand = String(candidatePath);
+  const rule = String(rulePath);
+  if (cand === rule) return true;
+  if (!cand.startsWith(rule)) return false;
+  const nextChar = cand.charAt(rule.length);
   return nextChar === "/" || nextChar === "?" || nextChar === "#" || nextChar === "";
+}
+
+function extractRawPathAndQuery(rawUrl) {
+  let current = String(rawUrl ?? "").trim();
+  for (let i = 0; i < 4; i += 1) {
+    if (current.toLowerCase().startsWith("view-source:")) {
+      current = current.slice("view-source:".length).trim();
+      continue;
+    }
+    break;
+  }
+  const schemeIdx = current.indexOf("://");
+  const afterScheme = schemeIdx >= 0 ? current.slice(schemeIdx + 3) : current;
+  let cutIdx = afterScheme.length;
+  for (const ch of ["/", "?", "#"]) {
+    const idx = afterScheme.indexOf(ch);
+    if (idx >= 0 && idx < cutIdx) cutIdx = idx;
+  }
+  let tail = afterScheme.slice(cutIdx);
+  const hashIdx = tail.indexOf("#");
+  const hash = hashIdx >= 0 ? tail.slice(hashIdx + 1) : "";
+  if (hashIdx >= 0) tail = tail.slice(0, hashIdx);
+  const qIdx = tail.indexOf("?");
+  const rawPath = qIdx >= 0 ? (tail.slice(0, qIdx) || "/") : (tail || "/");
+  const rawQuery = qIdx >= 0 ? tail.slice(qIdx) : "";
+  return { rawPath, rawQuery, hash };
 }
 
 export function matchesPathRule(rawUrl, pathRules = []) {
@@ -141,13 +308,22 @@ export function matchesPathRule(rawUrl, pathRules = []) {
   if (!parsed) return null;
   const host = normalizeHost(parsed.hostname);
   const candidates = getSuffixCandidates(host).map(canonicalWwwHost);
-  const normalizedPath = decodePathSafe(parsed.pathname);
-  const normalizedHash = parsed.hash ? decodePathSafe(parsed.hash.slice(1)) : "";
+  const { rawPath, rawQuery, hash } = extractRawPathAndQuery(rawUrl);
+  const normalizedPath = decodePathSafe(rawPath);
+  const normalizedHash = hash ? decodePathSafe(hash) : "";
 
   for (const rawRule of pathRules) {
     const parsedRule = parsePathRule(rawRule);
     if (!parsedRule) continue;
     if (!candidates.includes(parsedRule.host)) continue;
+
+    if (parsedRule.query) {
+      const candidateFull = `${normalizedPath}${rawQuery}`;
+      if (candidateFull === parsedRule.fullPath) {
+        return parsedRule.rule;
+      }
+      continue;
+    }
 
     if (pathMatchesAtSegmentBoundary(normalizedPath, parsedRule.path)) {
       return parsedRule.rule;
@@ -164,6 +340,78 @@ export function matchesPathRule(rawUrl, pathRules = []) {
   return null;
 }
 
+/**
+ * Evaluates structured website rules matching schema/vectors/website-rules-vectors.json.
+ * Precedence: non-http ignored -> explicit allow -> explicit block
+ * -> allowlist-only mode (loopback exempt).
+ */
+export function evaluateWebsiteRules(rawUrl, rules = [], websiteAllowlistOnly = false) {
+  const parsed = unwrapUrl(rawUrl);
+  if (!parsed) return { matched: false, action: null, reason: null };
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") {
+    return { matched: false, action: null, reason: null };
+  }
+
+  const host = normalizeHost(parsed.hostname);
+  const canonHost = canonicalWwwHost(host);
+  const suffixCandidates = getSuffixCandidates(host).map(canonicalWwwHost);
+  const { rawPath, rawQuery } = extractRawPathAndQuery(rawUrl);
+  const normalizedPath = decodePathSafe(rawPath);
+
+  const ruleMatches = (rule) => {
+    if (!rule || !rule.host) return false;
+    const ruleHost = canonicalWwwHost(rule.host);
+    const scope = rule.scope ?? "whole_site";
+    const hostOk = scope === "exact_host"
+      ? canonHost === ruleHost
+      : suffixCandidates.includes(ruleHost);
+    if (!hostOk) return false;
+
+    if (rule.type === "path") {
+      const rawRulePath = String(rule.path ?? "");
+      const qIdx = rawRulePath.indexOf("?");
+      const rPath = qIdx >= 0 ? decodePathSafe(rawRulePath.slice(0, qIdx)) : decodePathSafe(rawRulePath).replace(/\/+$/, "");
+      const rQuery = qIdx >= 0 ? rawRulePath.slice(qIdx) : "";
+      if (rQuery) {
+        return `${normalizedPath}${rawQuery}` === `${rPath || "/"}${rQuery}`;
+      }
+      return pathMatchesAtSegmentBoundary(normalizedPath, rPath || "/");
+    }
+    return true;
+  };
+
+  const formatReason = (rule) => {
+    const ruleHost = canonicalWwwHost(rule.host);
+    if (rule.action === "allow") {
+      return rule.type === "path" ? `allow:${ruleHost}${rule.path}` : `allow:${ruleHost}`;
+    }
+    if (rule.type === "path") return `path:${ruleHost}${rule.path}`;
+    return rule.scope === "exact_host" ? `exact:${ruleHost}` : `host:${ruleHost}`;
+  };
+
+  // Evaluate allow rules first so specific exceptions override whole-site blocks.
+  for (const rule of rules) {
+    if (rule?.action === "allow" && ruleMatches(rule)) {
+      return { matched: true, action: "allow", reason: formatReason(rule) };
+    }
+  }
+  for (const rule of rules) {
+    if (rule?.action !== "allow" && ruleMatches(rule)) {
+      return { matched: true, action: "block", reason: formatReason(rule) };
+    }
+  }
+
+  if (websiteAllowlistOnly) {
+    if (isLoopbackHost(host)) {
+      return { matched: false, action: "allow", reason: "allowlist:loopback" };
+    }
+    return { matched: true, action: "block", reason: "allowlist:notApproved" };
+  }
+
+  return { matched: false, action: null, reason: null };
+}
+
 export function extractYouTubeInfo(rawUrl) {
   const parsed = unwrapUrl(rawUrl);
   if (!parsed) {
@@ -176,7 +424,7 @@ export function extractYouTubeInfo(rawUrl) {
   }
 
   const normalizedPath = decodePathSafe(parsed.pathname);
-  const isShorts = pathMatchesAtSegmentBoundary(normalizedPath, "/shorts");
+  const isShorts = pathMatchesAtSegmentBoundary(normalizedPath.toLowerCase(), "/shorts");
 
   let channelHandle = null;
   const handleMatch = normalizedPath.match(/^\/(@[^/?#]+)/);
@@ -321,6 +569,48 @@ export function evaluateSiteBudget(hostname, siteRules = {}, usageMsByHost = {})
   };
 }
 
+export function normalizePolicy(raw) {
+  const base = {
+    exactDomains: [],
+    domains: [],
+    paths: [],
+    allowDomains: [],
+    websiteAllowlistOnly: false,
+    siteRules: {},
+    contentFilter: [],
+    blockYoutubeShorts: false,
+    blockedYoutubeChannels: [],
+    revisionId: null,
+    updatedAt: 0,
+  };
+  if (!raw || typeof raw !== "object") return base;
+  const rawChannels = Array.isArray(raw.blockedYoutubeChannels)
+    ? raw.blockedYoutubeChannels
+    : Array.isArray(raw.blockedYouTubeChannels)
+      ? raw.blockedYouTubeChannels
+      : [];
+  const cleanList = (arr) => (Array.isArray(arr)
+    ? arr.map((v) => String(v ?? "").trim()).filter(Boolean)
+    : []);
+  return {
+    exactDomains: cleanList(raw.exactDomains),
+    domains: cleanList(raw.domains),
+    paths: cleanList(raw.paths),
+    allowDomains: cleanList(raw.allowDomains),
+    websiteAllowlistOnly: Boolean(raw.websiteAllowlistOnly ?? raw.allowlistOnly),
+    siteRules: raw.siteRules && typeof raw.siteRules === "object" && !Array.isArray(raw.siteRules)
+      ? raw.siteRules
+      : {},
+    contentFilter: Array.isArray(raw.contentFilter)
+      ? raw.contentFilter.map((c) => String(c).trim().toLowerCase()).filter((c) => ALL_STATIC_RULESETS.includes(c))
+      : [],
+    blockYoutubeShorts: Boolean(raw.blockYoutubeShorts ?? raw.youTubeShortsBlocked),
+    blockedYoutubeChannels: cleanList(rawChannels),
+    revisionId: raw.revisionId ?? raw.revision ?? null,
+    updatedAt: Number(raw.updatedAt ?? Date.now()),
+  };
+}
+
 export function matchUrl(rawUrl, policy = {}, usageMsByHost = {}, extraInfo = {}) {
   const parsed = unwrapUrl(rawUrl);
   if (!parsed) {
@@ -375,6 +665,27 @@ export function matchUrl(rawUrl, policy = {}, usageMsByHost = {}, extraInfo = {}
     };
   }
 
+  if (policy.websiteAllowlistOnly) {
+    if (isLoopbackHost(host) || matchesSuffixDomain(host, policy.allowDomains)) {
+      return {
+        blocked: false,
+        reason: null,
+        rule: null,
+        category: null,
+        budget: budget.hasRule ? budget : null,
+        youtube: null,
+      };
+    }
+    return {
+      blocked: true,
+      reason: "allowlistOnly",
+      rule: host,
+      category: null,
+      budget: null,
+      youtube: null,
+    };
+  }
+
   return {
     blocked: false,
     reason: null,
@@ -397,6 +708,53 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
   const rules = [];
   let nextId = startId;
 
+  if (policy.websiteAllowlistOnly) {
+    rules.push({
+      id: nextId++,
+      priority: 1,
+      action: {
+        type: "redirect",
+        redirect: {
+          extensionPath: `${blockedPagePath}?reason=allowlistOnly&rule=allowlist`,
+        },
+      },
+      condition: {
+        regexFilter: "^https?://",
+        excludedRequestDomains: ["localhost", "127.0.0.1"],
+        isUrlFilterCaseSensitive: false,
+        resourceTypes: ["main_frame"],
+      },
+    });
+
+    // Always allow loopback (including IPv6 ::1) in allow-only mode.
+    rules.push({
+      id: nextId++,
+      priority: 2,
+      action: { type: "allow" },
+      condition: {
+        regexFilter: "^https?://(\\[::1\\]|127\\.0\\.0\\.1|localhost)(:\\d+)?(/|$)",
+        isUrlFilterCaseSensitive: false,
+        resourceTypes: ["main_frame"],
+      },
+    });
+
+    const allowSeen = new Set();
+    for (const rawHost of policy.allowDomains ?? []) {
+      const canon = canonicalWwwHost(rawHost);
+      if (!canon || allowSeen.has(canon) || LOOPBACK_HOSTS.has(canon)) continue;
+      allowSeen.add(canon);
+      rules.push({
+        id: nextId++,
+        priority: 2,
+        action: { type: "allow" },
+        condition: {
+          requestDomains: [canon],
+          resourceTypes: ["main_frame"],
+        },
+      });
+    }
+  }
+
   const exactSeen = new Set();
   for (const rawHost of policy.exactDomains ?? []) {
     const canon = canonicalWwwHost(rawHost);
@@ -405,7 +763,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     const regexFilter = `^https?://(www\\.)?${escapeRegex(canon)}(:\\d+)?(/|$)`;
     rules.push({
       id: nextId++,
-      priority: 3,
+      priority: 4,
       action: {
         type: "redirect",
         redirect: {
@@ -427,7 +785,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     domainSeen.add(canon);
     rules.push({
       id: nextId++,
-      priority: 2,
+      priority: 3,
       action: {
         type: "redirect",
         redirect: {
@@ -449,7 +807,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     const regexFilter = `^https?://([^/]+\\.)?${escapeRegex(parsedRule.host)}(:\\d+)?${escapeRegex(parsedRule.path)}(/|\\?|#|$)`;
     rules.push({
       id: nextId++,
-      priority: 3,
+      priority: 4,
       action: {
         type: "redirect",
         redirect: {
@@ -467,7 +825,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
   if (policy.blockYoutubeShorts && !pathSeen.has("youtube.com/shorts")) {
     rules.push({
       id: nextId++,
-      priority: 3,
+      priority: 4,
       action: {
         type: "redirect",
         redirect: {
@@ -489,7 +847,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     domainSeen.add(canon);
     rules.push({
       id: nextId++,
-      priority: 2,
+      priority: 3,
       action: {
         type: "redirect",
         redirect: {

@@ -1,6 +1,7 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
 import androidx.compose.runtime.Immutable
+import com.guardpulse.parentcontrol.shared.BrowserProtectionInfo
 import com.guardpulse.parentcontrol.shared.ControlBonusGrants
 import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
 import com.guardpulse.parentcontrol.shared.PolicyConstants
@@ -151,6 +152,7 @@ data class SecurityRuntime(
     val activeModeId: String? = null,
     val activeModeName: String? = null,
     val browserExtensionConnected: Boolean? = null,
+    val browserProtection: Map<String, BrowserProtectionInfo> = emptyMap(),
     val updatedAt: Long? = null
 )
 

@@ -1,14 +1,15 @@
 import { ext, getExtensionUrl } from "./compat.js";
 import {
+  ALL_STATIC_RULESETS,
   buildDynamicDnrRules,
   canonicalWwwHost,
   getLocalDateKey,
   matchUrl,
+  normalizePolicy,
   unwrapUrl,
 } from "./matcher.js";
 import { createEmptyPolicy, NativeClient } from "./native-client.js";
 
-const ALL_STATIC_RULESETS = ["adult", "gambling", "gaming", "social"];
 const DYNAMIC_RULE_ID_MIN = 10000;
 const DWELL_TICK_MS = 5_000;
 const DWELL_ALARM_NAME = "guardpulse-dwell-tick";
@@ -108,29 +109,6 @@ function broadcastPolicyUpdated() {
   }
 }
 
-function normalizePolicy(raw) {
-  const base = createEmptyPolicy();
-  if (!raw || typeof raw !== "object") return base;
-  const rawChannels = Array.isArray(raw.blockedYoutubeChannels)
-    ? raw.blockedYoutubeChannels
-    : Array.isArray(raw.blockedYouTubeChannels)
-      ? raw.blockedYouTubeChannels
-      : [];
-  return {
-    exactDomains: Array.isArray(raw.exactDomains) ? raw.exactDomains.filter(Boolean) : [],
-    domains: Array.isArray(raw.domains) ? raw.domains.filter(Boolean) : [],
-    paths: Array.isArray(raw.paths) ? raw.paths.filter(Boolean) : [],
-    siteRules: raw.siteRules && typeof raw.siteRules === "object" ? raw.siteRules : {},
-    contentFilter: Array.isArray(raw.contentFilter)
-      ? raw.contentFilter.map((c) => String(c).toLowerCase()).filter((c) => ALL_STATIC_RULESETS.includes(c))
-      : [],
-    blockYoutubeShorts: Boolean(raw.blockYoutubeShorts ?? raw.youTubeShortsBlocked),
-    blockedYoutubeChannels: rawChannels.filter(Boolean),
-    revisionId: raw.revisionId ?? raw.revision ?? null,
-    updatedAt: Number(raw.updatedAt ?? Date.now()),
-  };
-}
-
 function isStillBlockedByReason(reason, category, rule, currentPolicy) {
   if (reason === "category") {
     const normalizedCategory = String(category ?? "").toLowerCase();
@@ -217,12 +195,20 @@ async function handleNativeMessage(message) {
   const msgType = message.t ?? message.type;
   switch (msgType) {
     case "policy": {
-      policy = normalizePolicy(message.policy ?? message);
-      await nativeClient.saveCachedPolicy(policy);
-      await applyDnrPolicy(policy);
+      const nextPolicy = normalizePolicy(message.policy ?? message);
+      policy = nextPolicy;
+      await nativeClient.saveCachedPolicy(nextPolicy);
+      try {
+        await applyDnrPolicy(nextPolicy);
+      } catch (err) {
+        const errorMessage = String(err?.message ?? err);
+        console.error("[guardpulse] applyDnrPolicy failed:", errorMessage);
+        nativeClient.sendAck(nextPolicy.revisionId, Date.now(), false, errorMessage);
+        break;
+      }
       await recheckAllTabs();
       broadcastPolicyUpdated();
-      nativeClient.sendAck(policy.revisionId, Date.now());
+      nativeClient.sendAck(nextPolicy.revisionId, Date.now(), true);
       break;
     }
     case "ping": {
@@ -512,6 +498,8 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         exactDomains: policy.exactDomains.length,
         domains: policy.domains.length,
         paths: policy.paths.length,
+        allowDomains: policy.allowDomains.length,
+        websiteAllowlistOnly: policy.websiteAllowlistOnly,
         siteRules: Object.keys(policy.siteRules).length,
         contentFilter: policy.contentFilter.length,
       },

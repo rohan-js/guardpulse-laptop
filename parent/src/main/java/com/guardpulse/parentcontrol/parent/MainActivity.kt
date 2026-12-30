@@ -86,6 +86,7 @@ import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlInstantLock
 import com.guardpulse.parentcontrol.shared.ControlSchedule
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.lowercaseHostOnly
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.PolicyConstants
 import com.journeyapps.barcodescanner.ScanContract
@@ -779,7 +780,7 @@ private fun ParentDashboard(
                     onQuickBlockDomain = { rawDomain ->
                         val normalized = normalizeCustomDomainForUi(rawDomain)
                         if (normalized != null && selectedDeviceId != null) {
-                            val alreadyBlocked = effectiveCustomDomains.any { it.equals(normalized, ignoreCase = true) }
+                            val alreadyBlocked = effectiveCustomDomains.any { lowercaseHostOnly(it) == lowercaseHostOnly(normalized) }
                             if (!alreadyBlocked) {
                                 confirm(
                                     "Block $normalized?",
@@ -956,6 +957,7 @@ private fun ParentDashboard(
                         onSaveContentFilter = onSaveContentFilter,
                         onSaveCustomSites = onSaveCustomDomains,
                         onSaveSiteRules = onSaveSiteRules,
+                        browserProtection = security.browserProtection,
                         controlsEnabled = !controlPending,
                         snackbarHostState = snackbarHostState,
                         showPageTitle = false,

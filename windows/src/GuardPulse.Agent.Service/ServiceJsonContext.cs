@@ -35,6 +35,12 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(Dictionary<string, ExtensionSiteRulePayload>))]
 [JsonSerializable(typeof(WatchdogPingReply))]
 [JsonSerializable(typeof(PinRetryState))]
+[JsonSerializable(typeof(PolicyOwnershipSnapshot))]
+[JsonSerializable(typeof(RegistryValueBackup))]
+[JsonSerializable(typeof(RegistrySubKeyBackup))]
+[JsonSerializable(typeof(Dictionary<string, RegistryValueBackup>))]
+[JsonSerializable(typeof(Dictionary<string, RegistrySubKeyBackup>))]
+[JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(JsonObject))]
 [JsonSerializable(typeof(JsonArray))]
 [JsonSerializable(typeof(JsonNode))]
@@ -114,7 +120,9 @@ internal sealed record ExtensionPolicyPayload(
     bool SafeSearch,
     bool BlockYoutubeShorts,
     IReadOnlyList<string> BlockedYoutubeChannels,
-    int BlockPagePort);
+    int BlockPagePort,
+    IReadOnlyList<string>? AllowDomains = null,
+    bool WebsiteAllowlistOnly = false);
 
 internal sealed record WatchdogPingReply(string T, bool Ok, int Pid, long UptimeMs);
 

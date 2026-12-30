@@ -364,6 +364,57 @@
             "lastSyncError": {},
             "updatedAt": {},
             "platform": {},
+            "browserProtection": {
+              ".validate": "!newData.exists() || newData.hasChildren()",
+              "chrome": {
+                ".validate": "(newData.isString() && (newData.val() == 'protected' || newData.val() == 'basic_only' || newData.val() == 'not_protected')) || (newData.hasChildren(['status']) && (newData.child('status').val() == 'protected' || newData.child('status').val() == 'basic_only' || newData.child('status').val() == 'not_protected') && (!newData.child('lastAckRevision').exists() || (newData.child('lastAckRevision').isString() && newData.child('lastAckRevision').val().length <= 128)) && (!newData.child('extensionConnected').exists() || newData.child('extensionConnected').isBoolean()))",
+                "status": {},
+                "lastAckRevision": {},
+                "extensionConnected": {},
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "edge": {
+                ".validate": "(newData.isString() && (newData.val() == 'protected' || newData.val() == 'basic_only' || newData.val() == 'not_protected')) || (newData.hasChildren(['status']) && (newData.child('status').val() == 'protected' || newData.child('status').val() == 'basic_only' || newData.child('status').val() == 'not_protected') && (!newData.child('lastAckRevision').exists() || (newData.child('lastAckRevision').isString() && newData.child('lastAckRevision').val().length <= 128)) && (!newData.child('extensionConnected').exists() || newData.child('extensionConnected').isBoolean()))",
+                "status": {},
+                "lastAckRevision": {},
+                "extensionConnected": {},
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "brave": {
+                ".validate": "(newData.isString() && (newData.val() == 'protected' || newData.val() == 'basic_only' || newData.val() == 'not_protected')) || (newData.hasChildren(['status']) && (newData.child('status').val() == 'protected' || newData.child('status').val() == 'basic_only' || newData.child('status').val() == 'not_protected') && (!newData.child('lastAckRevision').exists() || (newData.child('lastAckRevision').isString() && newData.child('lastAckRevision').val().length <= 128)) && (!newData.child('extensionConnected').exists() || newData.child('extensionConnected').isBoolean()))",
+                "status": {},
+                "lastAckRevision": {},
+                "extensionConnected": {},
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "vivaldi": {
+                ".validate": "(newData.isString() && (newData.val() == 'protected' || newData.val() == 'basic_only' || newData.val() == 'not_protected')) || (newData.hasChildren(['status']) && (newData.child('status').val() == 'protected' || newData.child('status').val() == 'basic_only' || newData.child('status').val() == 'not_protected') && (!newData.child('lastAckRevision').exists() || (newData.child('lastAckRevision').isString() && newData.child('lastAckRevision').val().length <= 128)) && (!newData.child('extensionConnected').exists() || newData.child('extensionConnected').isBoolean()))",
+                "status": {},
+                "lastAckRevision": {},
+                "extensionConnected": {},
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "firefox": {
+                ".validate": "(newData.isString() && (newData.val() == 'protected' || newData.val() == 'basic_only' || newData.val() == 'not_protected')) || (newData.hasChildren(['status']) && (newData.child('status').val() == 'protected' || newData.child('status').val() == 'basic_only' || newData.child('status').val() == 'not_protected') && (!newData.child('lastAckRevision').exists() || (newData.child('lastAckRevision').isString() && newData.child('lastAckRevision').val().length <= 128)) && (!newData.child('extensionConnected').exists() || newData.child('extensionConnected').isBoolean()))",
+                "status": {},
+                "lastAckRevision": {},
+                "extensionConnected": {},
+                "$other": {
+                  ".validate": false
+                }
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
             "$other": {
               ".validate": false
             }
@@ -665,9 +716,10 @@
             "siteRules": {
               ".validate": "!newData.exists() || newData.hasChildren()",
               "$siteKey": {
-                ".validate": "newData.hasChildren(['domain']) && newData.child('domain').isString() && newData.child('domain').val().length > 0 && newData.child('domain').val().length <= 253 && (!newData.child('blocked').exists() || newData.child('blocked').isBoolean()) && (!newData.child('dailyLimitMinutes').exists() || (newData.child('dailyLimitMinutes').isNumber() && newData.child('dailyLimitMinutes').val() >= 1 && newData.child('dailyLimitMinutes').val() <= 1440)) && (!newData.child('startMinute').exists() || (newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439)) && (!newData.child('endMinute').exists() || (newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439))",
+                ".validate": "newData.hasChildren(['domain']) && newData.child('domain').isString() && newData.child('domain').val().length > 0 && newData.child('domain').val().length <= 253 && (!newData.child('blocked').exists() || newData.child('blocked').isBoolean()) && (!newData.child('exactHost').exists() || newData.child('exactHost').isBoolean()) && (!newData.child('dailyLimitMinutes').exists() || (newData.child('dailyLimitMinutes').isNumber() && newData.child('dailyLimitMinutes').val() >= 1 && newData.child('dailyLimitMinutes').val() <= 1440)) && (!newData.child('startMinute').exists() || (newData.child('startMinute').isNumber() && newData.child('startMinute').val() >= 0 && newData.child('startMinute').val() <= 1439)) && (!newData.child('endMinute').exists() || (newData.child('endMinute').isNumber() && newData.child('endMinute').val() >= 0 && newData.child('endMinute').val() <= 1439))",
                 "domain": {},
                 "blocked": {},
+                "exactHost": {},
                 "dailyLimitMinutes": {},
                 "startMinute": {},
                 "endMinute": {},
@@ -695,12 +747,15 @@
               }
             },
             "guardFlags": {
-              ".validate": "!newData.exists() || ((!newData.child('safeSearch').exists() || newData.child('safeSearch').isBoolean()) && (!newData.child('blockPortableApps').exists() || newData.child('blockPortableApps').isBoolean()) && (!newData.child('blockUsbExecution').exists() || newData.child('blockUsbExecution').isBoolean()) && (!newData.child('dnsProxy').exists() || newData.child('dnsProxy').isBoolean()) && (!newData.child('strictBrowserGuard').exists() || newData.child('strictBrowserGuard').isBoolean()) && (!newData.child('pomodoroMinutes').exists() || (newData.child('pomodoroMinutes').isNumber() && newData.child('pomodoroMinutes').val() >= 0 && newData.child('pomodoroMinutes').val() <= 240)))",
+              ".validate": "!newData.exists() || ((!newData.child('safeSearch').exists() || newData.child('safeSearch').isBoolean()) && (!newData.child('blockPortableApps').exists() || newData.child('blockPortableApps').isBoolean()) && (!newData.child('blockUsbExecution').exists() || newData.child('blockUsbExecution').isBoolean()) && (!newData.child('dnsProxy').exists() || newData.child('dnsProxy').isBoolean()) && (!newData.child('strictBrowserGuard').exists() || newData.child('strictBrowserGuard').isBoolean()) && (!newData.child('websiteAllowlistOnly').exists() || newData.child('websiteAllowlistOnly').isBoolean()) && (!newData.child('blockOtherExtensions').exists() || newData.child('blockOtherExtensions').isBoolean()) && (!newData.child('blockUnsupportedBrowsers').exists() || newData.child('blockUnsupportedBrowsers').isBoolean()) && (!newData.child('pomodoroMinutes').exists() || (newData.child('pomodoroMinutes').isNumber() && newData.child('pomodoroMinutes').val() >= 0 && newData.child('pomodoroMinutes').val() <= 240)))",
               "safeSearch": {},
               "blockPortableApps": {},
               "blockUsbExecution": {},
               "dnsProxy": {},
               "strictBrowserGuard": {},
+              "websiteAllowlistOnly": {},
+              "blockOtherExtensions": {},
+              "blockUnsupportedBrowsers": {},
               "pomodoroMinutes": {},
               "$other": {
                 ".validate": false

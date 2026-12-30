@@ -256,6 +256,7 @@ export interface AutoModeRule {
 export interface SiteRule {
   domain: string;
   blocked: boolean;
+  exactHost?: boolean;
   dailyLimitMinutes: number | null;
   startMinute: number | null;
   endMinute: number | null;
@@ -272,6 +273,9 @@ export interface GuardFlagsSnapshot {
   blockPortableApps: boolean;
   blockUsbExecution: boolean;
   strictBrowserGuard: boolean;
+  websiteAllowlistOnly: boolean;
+  blockOtherExtensions: boolean;
+  blockUnsupportedBrowsers: boolean;
   pomodoroMinutes: number;
 }
 
@@ -504,6 +508,104 @@ export interface MessageItem {
   sentBy: string;
 }
 
+export const MONITORED_BROWSERS = ['chrome', 'edge', 'brave', 'vivaldi', 'firefox'] as const;
+export type MonitoredBrowserId = (typeof MONITORED_BROWSERS)[number];
+export type BrowserProtectionLevel = 'protected' | 'basic' | 'unprotected';
+
+export const BROWSER_LABELS: Record<MonitoredBrowserId, string> = {
+  chrome: 'Chrome',
+  edge: 'Edge',
+  brave: 'Brave',
+  vivaldi: 'Vivaldi',
+  firefox: 'Firefox',
+};
+
+export interface BrowserProtectionEntry {
+  id: MonitoredBrowserId;
+  label: string;
+  level: BrowserProtectionLevel;
+  badge: 'Protected' | 'Basic Only' | 'Not Protected';
+  rawStatus: string;
+}
+
+export function browserProtectionBadge(
+  level: BrowserProtectionLevel
+): 'Protected' | 'Basic Only' | 'Not Protected' {
+  if (level === 'protected') return 'Protected';
+  if (level === 'basic') return 'Basic Only';
+  return 'Not Protected';
+}
+
+function classifyBrowserProtectionValue(val: unknown): {
+  level: BrowserProtectionLevel;
+  rawStatus: string;
+} {
+  if (val === true) return { level: 'protected', rawStatus: 'protected' };
+  if (val === false || val == null) return { level: 'unprotected', rawStatus: 'unprotected' };
+
+  if (typeof val === 'string') {
+    const norm = val.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (norm === 'protected' || norm === 'full' || norm === 'extension' || norm === 'active' || norm === 'ok') {
+      return { level: 'protected', rawStatus: val.trim() };
+    }
+    if (
+      norm === 'basic' ||
+      norm === 'basic_only' ||
+      norm === 'basiconly' ||
+      norm === 'hosts' ||
+      norm === 'policy' ||
+      norm === 'partial' ||
+      norm === 'degraded'
+    ) {
+      return { level: 'basic', rawStatus: val.trim() };
+    }
+    return { level: 'unprotected', rawStatus: val.trim() || 'unprotected' };
+  }
+
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    const obj = val as Record<string, unknown>;
+    const statusStr = str(obj.status) ?? str(obj.level) ?? str(obj.state) ?? str(obj.mode);
+    if (statusStr) return classifyBrowserProtectionValue(statusStr);
+    const extConnected = bool(obj.extensionConnected);
+    const isProtected = bool(obj.protected);
+    const basicOnly = bool(obj.basicOnly);
+    const policyApplied = bool(obj.policyApplied);
+    if (isProtected === true || extConnected === true) {
+      return { level: 'protected', rawStatus: 'protected' };
+    }
+    if (basicOnly === true || policyApplied === true) {
+      return { level: 'basic', rawStatus: 'basic' };
+    }
+    return { level: 'unprotected', rawStatus: 'unprotected' };
+  }
+
+  return { level: 'unprotected', rawStatus: 'unprotected' };
+}
+
+/**
+ * Parses `devices/{id}/security/runtime/browserProtection` into normalized entries
+ * for all 5 monitored browsers (`chrome`, `edge`, `brave`, `vivaldi`, `firefox`).
+ * Returns `[]` when the device has not reported `browserProtection` yet.
+ */
+export function parseBrowserProtection(raw: unknown): BrowserProtectionEntry[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const src = raw as Record<string, unknown>;
+  const lookup = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(src)) {
+    lookup.set(k.trim().toLowerCase(), v);
+  }
+  return MONITORED_BROWSERS.map((id) => {
+    const { level, rawStatus } = classifyBrowserProtectionValue(lookup.get(id));
+    return {
+      id,
+      label: BROWSER_LABELS[id],
+      level,
+      badge: browserProtectionBadge(level),
+      rawStatus,
+    };
+  });
+}
+
 export interface SecurityRuntime {
   enforcementMode?: string;
   deviceOwner?: boolean;
@@ -525,6 +627,7 @@ export interface SecurityRuntime {
   contentFilterActive?: boolean;
   allowlistActive?: boolean;
   browserExtensionConnected?: boolean;
+  browserProtection?: Record<string, unknown> | null;
   customBlockedDomainsActive?: boolean;
   lastSyncError?: string;
   updatedAt?: number;
@@ -532,16 +635,42 @@ export interface SecurityRuntime {
 }
 
 // ------------------------------------------------------------------ Domain & Version validation
+/**
+ * Computes a deduplication key that lowercases only the hostname and preserves
+ * path and query string casing.
+ */
+export function canonicalDomainKey(raw: string): string {
+  const s = raw.trim().replace(/^https?:\/\//i, '');
+  const slash = s.indexOf('/');
+  const q = s.indexOf('?');
+  let split = -1;
+  if (slash >= 0 && q >= 0) split = Math.min(slash, q);
+  else if (slash >= 0) split = slash;
+  else if (q >= 0) split = q;
+  if (split < 0) return s.toLowerCase();
+  const host = s.slice(0, split).toLowerCase();
+  const rest = s.slice(split);
+  return rest.startsWith('?') ? `${host}/${rest}` : `${host}${rest}`;
+}
+
 export function validateDomainOrPath(raw: unknown): string | null {
-  let s = String(raw ?? '').trim().toLowerCase();
-  if (s.startsWith('http://')) s = s.slice(7);
-  else if (s.startsWith('https://')) s = s.slice(8);
-  s = s.replace(/\/+$/, '');
+  let s = String(raw ?? '').trim();
+  if (/^https?:\/\//i.test(s)) s = s.replace(/^https?:\/\//i, '');
+  if (s.indexOf('?') < 0) s = s.replace(/\/+$/, '');
   if (!s || s.length > 253 || s.includes('..') || s.startsWith('-') || s.startsWith('.')) return null;
 
   const slash = s.indexOf('/');
-  const domainPart = slash >= 0 ? s.slice(0, slash) : s;
-  const pathPart = slash >= 0 ? s.slice(slash + 1) : '';
+  const q = s.indexOf('?');
+  let split = -1;
+  if (slash >= 0 && q >= 0) split = Math.min(slash, q);
+  else if (slash >= 0) split = slash;
+  else if (q >= 0) split = q;
+
+  const domainPart = (split >= 0 ? s.slice(0, split) : s).toLowerCase();
+  let pathPart = '';
+  if (split >= 0) {
+    pathPart = s.charAt(split) === '/' ? s.slice(split + 1) : s.slice(split);
+  }
   const labels = domainPart.split('.');
   if (labels.length < 2) return null;
 
@@ -551,15 +680,16 @@ export function validateDomainOrPath(raw: unknown): string | null {
   }
 
   const tld = labels[labels.length - 1];
-  if (tld.length < 2 || !/^[a-z]+$/.test(tld)) return null;
-  if (pathPart && !/^[a-z0-9/\-_.?=&]+$/.test(pathPart)) return null;
+  if (!/^(?:xn--[a-z0-9-]{2,59}|[a-z]{2,})$/.test(tld)) return null;
+  if (pathPart && !/^[A-Za-z0-9/\-_.?=&%]+$/.test(pathPart)) return null;
 
-  return s;
+  return pathPart ? `${domainPart}/${pathPart}` : domainPart;
 }
 
 /**
  * Normalizes RTDB arrays or sparse objects (e.g. `{ "0": "a.com", "2": "b.com" }`)
- * into a deduplicated string array, preserving order and capping at MAX_CUSTOM_DOMAINS.
+ * into a deduplicated string array, preserving path/query case and order,
+ * and capping at MAX_CUSTOM_DOMAINS.
  */
 export function normalizeCustomDomains(raw: unknown): string[] {
   if (!raw) return [];
@@ -580,10 +710,11 @@ export function normalizeCustomDomains(raw: unknown): string[] {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const normalized = validateDomainOrPath(trimmed) ?? trimmed;
+    const key = canonicalDomainKey(normalized);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(trimmed);
+    out.push(normalized);
     if (out.length >= POLICY.MAX_CUSTOM_DOMAINS) break;
   }
   return out;
@@ -872,6 +1003,7 @@ export function parseControl(raw: unknown): ParseControlResult {
         const domain = validateDomainOrPath(item.domain);
         if (!domain) continue;
         const blocked = bool(item.blocked) === true;
+        const exactHost = bool(item.exactHost) === true;
         let dailyLimitMinutes: number | null = null;
         if (item.dailyLimitMinutes != null) {
           const m = num(item.dailyLimitMinutes);
@@ -885,7 +1017,7 @@ export function parseControl(raw: unknown): ParseControlResult {
           startMinute = rs;
           endMinute = re;
         }
-        map[domain] = { domain, blocked, dailyLimitMinutes, startMinute, endMinute };
+        map[domain] = { domain, blocked, exactHost, dailyLimitMinutes, startMinute, endMinute };
       }
       if (Object.keys(map).length) siteRules = map;
     }
@@ -910,6 +1042,9 @@ export function parseControl(raw: unknown): ParseControlResult {
         blockPortableApps: bool(gf.blockPortableApps) === true,
         blockUsbExecution: bool(gf.blockUsbExecution) === true,
         strictBrowserGuard: bool(gf.strictBrowserGuard) === true,
+        websiteAllowlistOnly: bool(gf.websiteAllowlistOnly) === true,
+        blockOtherExtensions: bool(gf.blockOtherExtensions) === true,
+        blockUnsupportedBrowsers: bool(gf.blockUnsupportedBrowsers) === true,
         pomodoroMinutes: rawPom >= 0 && rawPom <= 240 ? rawPom : 0,
       };
     }

@@ -135,11 +135,13 @@ data class ControlSiteRule(
     val blocked: Boolean = false,
     val dailyLimitMinutes: Int? = null,
     val startMinute: Int? = null,
-    val endMinute: Int? = null
+    val endMinute: Int? = null,
+    val exactHost: Boolean = false
 ) {
     fun toFirebaseMap(): Map<String, Any?> = buildMap {
         put("domain", domain)
         put("blocked", blocked)
+        put("exactHost", exactHost)
         dailyLimitMinutes?.let { put("dailyLimitMinutes", it) }
         startMinute?.let { put("startMinute", it) }
         endMinute?.let { put("endMinute", it) }
@@ -176,7 +178,10 @@ data class ControlGuardFlags(
     val blockUsbExecution: Boolean = false,
     val dnsProxy: Boolean = false,
     val pomodoroMinutes: Int = 0,
-    val strictBrowserGuard: Boolean = false
+    val strictBrowserGuard: Boolean = false,
+    val websiteAllowlistOnly: Boolean = false,
+    val blockOtherExtensions: Boolean = false,
+    val blockUnsupportedBrowsers: Boolean = false
 ) {
     fun toFirebaseMap(): Map<String, Any?> = mapOf(
         "safeSearch" to safeSearch,
@@ -184,7 +189,10 @@ data class ControlGuardFlags(
         "blockUsbExecution" to blockUsbExecution,
         "dnsProxy" to dnsProxy,
         "pomodoroMinutes" to pomodoroMinutes,
-        "strictBrowserGuard" to strictBrowserGuard
+        "strictBrowserGuard" to strictBrowserGuard,
+        "websiteAllowlistOnly" to websiteAllowlistOnly,
+        "blockOtherExtensions" to blockOtherExtensions,
+        "blockUnsupportedBrowsers" to blockUnsupportedBrowsers
     )
 }
 
@@ -676,6 +684,7 @@ object ControlProtocol {
                 val rawDomain = item.child("domain").getValue(String::class.java) ?: continue
                 val domain = normalizeCustomDomainWithPath(rawDomain) ?: continue
                 val blocked = item.child("blocked").getValue(Boolean::class.java) ?: false
+                val exactHost = item.child("exactHost").getValue(Boolean::class.java) ?: false
                 val dailyLimit = item.child("dailyLimitMinutes").getValue(Long::class.java)
                     ?.takeIf { it in 1L..1440L }
                     ?.toInt()
@@ -687,7 +696,8 @@ object ControlProtocol {
                     blocked = blocked,
                     dailyLimitMinutes = dailyLimit,
                     startMinute = if (validWindow) rawStart!!.toInt() else null,
-                    endMinute = if (validWindow) rawEnd!!.toInt() else null
+                    endMinute = if (validWindow) rawEnd!!.toInt() else null,
+                    exactHost = exactHost
                 )
             } catch (_: Exception) { continue }
         }
@@ -726,7 +736,20 @@ object ControlProtocol {
                 rawPomodoro.toInt()
             } else 0
             val strictBrowserGuard = snapshot.child("strictBrowserGuard").getValue(Boolean::class.java) ?: false
-            ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes, strictBrowserGuard)
+            val websiteAllowlistOnly = snapshot.child("websiteAllowlistOnly").getValue(Boolean::class.java) ?: false
+            val blockOtherExtensions = snapshot.child("blockOtherExtensions").getValue(Boolean::class.java) ?: false
+            val blockUnsupportedBrowsers = snapshot.child("blockUnsupportedBrowsers").getValue(Boolean::class.java) ?: false
+            ControlGuardFlags(
+                safeSearch = safeSearch,
+                blockPortableApps = blockPortableApps,
+                blockUsbExecution = blockUsbExecution,
+                dnsProxy = dnsProxy,
+                pomodoroMinutes = pomodoroMinutes,
+                strictBrowserGuard = strictBrowserGuard,
+                websiteAllowlistOnly = websiteAllowlistOnly,
+                blockOtherExtensions = blockOtherExtensions,
+                blockUnsupportedBrowsers = blockUnsupportedBrowsers
+            )
         } catch (_: Exception) { null }
     }
 
@@ -776,20 +799,34 @@ private fun normalizeCustomDomain(raw: String): String? {
 }
 
 /**
- * Path-preserving variant for customBlockedDomains entries.
- * Mirrors ParentSecurityFeature.kt normalizeCustomDomainForUi: validates the
- * domain labels, then if a '/' is present validates trailing path chars
- * (a-z 0-9 / - _ . ? = &) and retains the full "domain[/path]" string.
- * Kept alongside normalizeCustomDomain for any non-path callers.
+ * Lowercases only the hostname portion of a domain or domain/path string,
+ * preserving case in any trailing path or query parameters.
  */
-private fun normalizeCustomDomainWithPath(raw: String): String? {
-    var s = raw.trim().lowercase()
-    if (s.startsWith("http://")) s = s.substring(7)
-    else if (s.startsWith("https://")) s = s.substring(8)
+fun lowercaseHostOnly(raw: String): String {
+    val trimmed = raw.trim()
+    val slash = trimmed.indexOf('/')
+    return if (slash >= 0) {
+        trimmed.substring(0, slash).lowercase() + trimmed.substring(slash)
+    } else {
+        trimmed.lowercase()
+    }
+}
+
+/**
+ * Path-preserving variant for customBlockedDomains entries.
+ * Validates the lowercased domain labels, then if a '/' is present validates
+ * trailing path/query chars (A-Z a-z 0-9 / - _ . ? = & %) and retains original
+ * path & query casing.
+ */
+fun normalizeCustomDomainWithPath(raw: String): String? {
+    var s = raw.trim()
+    if (s.startsWith("http://", ignoreCase = true)) s = s.substring(7)
+    else if (s.startsWith("https://", ignoreCase = true)) s = s.substring(8)
     s = s.trimEnd('/')
     if (s.isEmpty() || s.length > 253 || s.contains("..") || s.startsWith("-") || s.startsWith(".")) return null
-    val domainPart = if (s.contains("/")) s.substringBefore("/") else s
-    val pathPart = if (s.contains("/")) s.substringAfter("/") else ""
+    val slash = s.indexOf('/')
+    val domainPart = (if (slash >= 0) s.substring(0, slash) else s).lowercase()
+    val pathPart = if (slash >= 0) s.substring(slash + 1) else ""
     val labels = domainPart.split(".")
     if (labels.size < 2) return null
     for (label in labels) {
@@ -800,10 +837,10 @@ private fun normalizeCustomDomainWithPath(raw: String): String? {
     if (tld.length < 2 || tld.any { it !in 'a'..'z' }) return null
     if (pathPart.isNotEmpty()) {
         for (ch in pathPart) {
-            if (!(ch in 'a'..'z' || ch in '0'..'9' || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '?' || ch == '=' || ch == '&')) return null
+            if (!(ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '?' || ch == '=' || ch == '&' || ch == '%')) return null
         }
     }
-    return s
+    return if (pathPart.isEmpty()) domainPart else "$domainPart/$pathPart"
 }
 
 private fun ControlAppRule.toFirebaseMap(packageKey: String): Map<String, Any?> = mapOf(

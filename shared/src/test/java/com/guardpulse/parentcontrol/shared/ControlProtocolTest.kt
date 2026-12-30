@@ -141,4 +141,56 @@ class ControlProtocolTest {
         val appBonus = bonus["appBonusMinutes"] as Map<String, Int>
         assertEquals(15, appBonus[PackageKeys.encode("com.youtube.tv")])
     }
+
+    @Test
+    fun v050SiteRuleExactHostAndGuardFlagsRoundTripInFirebaseMap() {
+        val snapshot = ControlSnapshotV2(
+            revisionId = "rev-v050",
+            siteRules = mapOf(
+                "youtube.com" to ControlSiteRule(
+                    domain = "youtube.com",
+                    blocked = true,
+                    exactHost = true
+                )
+            ),
+            guardFlags = ControlGuardFlags(
+                safeSearch = true,
+                strictBrowserGuard = true,
+                websiteAllowlistOnly = true,
+                blockOtherExtensions = true,
+                blockUnsupportedBrowsers = true
+            )
+        )
+        val map = snapshot.toFirebaseMap()
+        @Suppress("UNCHECKED_CAST")
+        val siteRules = map["siteRules"] as Map<String, Map<String, Any?>>
+        val siteRule = siteRules[PackageKeys.encode("youtube.com")]!!
+        assertEquals(true, siteRule["exactHost"])
+
+        @Suppress("UNCHECKED_CAST")
+        val guardFlags = map["guardFlags"] as Map<String, Any?>
+        assertEquals(true, guardFlags["websiteAllowlistOnly"])
+        assertEquals(true, guardFlags["blockOtherExtensions"])
+        assertEquals(true, guardFlags["blockUnsupportedBrowsers"])
+    }
+
+    @Test
+    fun normalizeCustomDomainWithPathLowercasesHostOnlyAndPreservesPathQueryCase() {
+        assertEquals(
+            "docs.example.com/PathCase/Page?Token=AbC123&x=Y",
+            normalizeCustomDomainWithPath("HTTPS://Docs.Example.COM/PathCase/Page?Token=AbC123&x=Y")
+        )
+        assertEquals(
+            "youtube.com/watch?v=dQw4w9WgXcQ",
+            normalizeCustomDomainWithPath("YouTube.com/watch?v=dQw4w9WgXcQ")
+        )
+        assertEquals(
+            "docs.example.com/PathCase",
+            lowercaseHostOnly("Docs.Example.COM/PathCase")
+        )
+        assertEquals(
+            listOf("chrome", "edge", "brave", "vivaldi", "firefox"),
+            PolicyConstants.supportedBrowserKeys
+        )
+    }
 }

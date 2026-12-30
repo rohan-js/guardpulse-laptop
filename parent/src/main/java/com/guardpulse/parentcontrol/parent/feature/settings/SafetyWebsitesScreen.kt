@@ -1,5 +1,6 @@
 package com.guardpulse.parentcontrol.parent.feature.settings
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccessTime
@@ -52,12 +54,17 @@ import com.guardpulse.parentcontrol.parent.normalizeCustomDomainForUi
 import com.guardpulse.parentcontrol.parent.ui.components.ConfirmActionDialog
 import com.guardpulse.parentcontrol.parent.ui.components.SettingsGroupCard
 import com.guardpulse.parentcontrol.parent.ui.components.SettingsGroupDivider
+import com.guardpulse.parentcontrol.parent.ui.components.StatusPill
+import com.guardpulse.parentcontrol.parent.ui.components.StatusTone
 import com.guardpulse.parentcontrol.parent.ui.components.TimePickerDialog
 import com.guardpulse.parentcontrol.parent.ui.components.TonalSurfaceCard
 import com.guardpulse.parentcontrol.parent.ui.theme.GuardPulseTheme
+import com.guardpulse.parentcontrol.shared.BrowserProtectionInfo
 import com.guardpulse.parentcontrol.shared.ControlContentFilter
 import com.guardpulse.parentcontrol.shared.ControlGuardFlags
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.PolicyConstants
+import com.guardpulse.parentcontrol.shared.lowercaseHostOnly
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
@@ -81,6 +88,7 @@ fun SafetyWebsitesScreen(
     onSaveContentFilter: (ControlContentFilter) -> Unit,
     onSaveCustomSites: (blockedDomains: List<String>, registrySites: List<String>) -> Unit,
     onSaveSiteRules: (Map<String, ControlSiteRule>?) -> Unit,
+    browserProtection: Map<String, BrowserProtectionInfo> = emptyMap(),
     controlsEnabled: Boolean = true,
     snackbarHostState: SnackbarHostState? = null,
     modifier: Modifier = Modifier,
@@ -96,14 +104,15 @@ fun SafetyWebsitesScreen(
     var pomodoroSavedHint by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
 
     val blockedDomainSet = remember(customBlockedDomains) {
-        customBlockedDomains.map { it.lowercase() }.toSet()
+        customBlockedDomains.map { lowercaseHostOnly(it) }.toSet()
     }
     val knownSites = remember(customSites, customBlockedDomains, siteRules) {
-        (customSites + customBlockedDomains + siteRules.keys).map { it.lowercase() }.distinct().sorted()
+        (customSites + customBlockedDomains + siteRules.keys).map { lowercaseHostOnly(it) }.distinct().sorted()
     }
     var ruleDomainInput by remember(selectedDeviceId) { mutableStateOf("") }
     // 0 = Allowed, 1 = Daily Limit, 2 = Always Blocked
     var ruleMode by remember(selectedDeviceId) { mutableIntStateOf(2) }
+    var ruleExactHost by remember(selectedDeviceId) { mutableStateOf(false) }
     var ruleLimitInput by remember(selectedDeviceId) { mutableStateOf("") }
     var ruleStartMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
     var ruleEndMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
@@ -196,6 +205,30 @@ fun SafetyWebsitesScreen(
                     checked = flags.strictBrowserGuard,
                     enabled = controlsEnabled,
                     onCheckedChange = { onSaveFlags(flags.copy(strictBrowserGuard = it)) }
+                )
+                SettingsGroupDivider()
+                SwitchSettingRow(
+                    title = "Allow-Only Mode",
+                    subtitle = "Block all websites except those explicitly allowed in Website Rules.",
+                    checked = flags.websiteAllowlistOnly,
+                    enabled = controlsEnabled,
+                    onCheckedChange = { onSaveFlags(flags.copy(websiteAllowlistOnly = it)) }
+                )
+                SettingsGroupDivider()
+                SwitchSettingRow(
+                    title = "Block Other Extensions",
+                    subtitle = "Prevent unauthorized browser extensions from running.",
+                    checked = flags.blockOtherExtensions,
+                    enabled = controlsEnabled,
+                    onCheckedChange = { onSaveFlags(flags.copy(blockOtherExtensions = it)) }
+                )
+                SettingsGroupDivider()
+                SwitchSettingRow(
+                    title = "Block Unsupported Browsers",
+                    subtitle = "Close browsers that cannot enforce GuardPulse website rules.",
+                    checked = flags.blockUnsupportedBrowsers,
+                    enabled = controlsEnabled,
+                    onCheckedChange = { onSaveFlags(flags.copy(blockUnsupportedBrowsers = it)) }
                 )
                 SettingsGroupDivider()
                 Column(
@@ -336,6 +369,48 @@ fun SafetyWebsitesScreen(
         }
 
         item {
+            val protectedCount = PolicyConstants.supportedBrowserKeys.count {
+                browserProtection[it]?.status == PolicyConstants.BROWSER_PROTECTION_PROTECTED
+            }
+            TonalSurfaceCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Browser Protection",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "$protectedCount/${PolicyConstants.supportedBrowserKeys.size} protected",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (protectedCount > 0) extended.success else scheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PolicyConstants.supportedBrowserKeys.forEach { browserKey ->
+                        val (statusLabel, tone) = browserProtectionBadge(browserProtection[browserKey])
+                        StatusPill(
+                            label = "${browserDisplayName(browserKey)}: $statusLabel",
+                            tone = tone,
+                            pulsing = false
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             TonalSurfaceCard {
                 Text(
                     text = "Website Rules",
@@ -356,8 +431,8 @@ fun SafetyWebsitesScreen(
                     OutlinedTextField(
                         value = ruleDomainInput,
                         onValueChange = {
-                            ruleDomainInput = it.lowercase().filter { ch ->
-                                ch in 'a'..'z' || ch in '0'..'9' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == '_' || ch == '?' || ch == '=' || ch == '&'
+                            ruleDomainInput = it.filter { ch ->
+                                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == '_' || ch == '?' || ch == '=' || ch == '&' || ch == '%'
                             }.take(253)
                             ruleError = null
                         },
@@ -383,6 +458,31 @@ fun SafetyWebsitesScreen(
                                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Exact host only",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurface,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Off matches subdomains too (e.g. m.youtube.com).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = ruleExactHost,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { ruleExactHost = it }
+                        )
                     }
 
                     if (ruleMode == 1) {
@@ -473,41 +573,55 @@ fun SafetyWebsitesScreen(
                                     ruleError = "Start and end times cannot match"
                                 else -> {
                                     ruleError = null
-                                    val nextRegistry = (knownSites + normalized).distinct()
+                                    val nextRegistry = (knownSites + normalized).map { lowercaseHostOnly(it) }.distinct()
+                                    val normalizedKey = lowercaseHostOnly(normalized)
                                     when (ruleMode) {
                                         0 -> {
                                             // Allowed
-                                            val nextBlocked = customBlockedDomains.filterNot { it.equals(normalized, ignoreCase = true) }
+                                            val nextBlocked = customBlockedDomains.filterNot { lowercaseHostOnly(it) == normalizedKey }
                                             onSaveCustomSites(nextBlocked, nextRegistry)
-                                            if (siteRules.containsKey(normalized)) {
-                                                val remaining = siteRules - normalized
+                                            val existingRule = siteRules.entries.firstOrNull { lowercaseHostOnly(it.key) == normalizedKey }
+                                            if (ruleExactHost) {
+                                                val updated = siteRules.filterKeys { lowercaseHostOnly(it) != normalizedKey } + (
+                                                    normalized to ControlSiteRule(
+                                                        domain = normalized,
+                                                        blocked = false,
+                                                        exactHost = true
+                                                    )
+                                                    )
+                                                onSaveSiteRules(updated)
+                                            } else if (existingRule != null) {
+                                                val remaining = siteRules.filterKeys { lowercaseHostOnly(it) != normalizedKey }
                                                 onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
                                             }
                                         }
                                         1 -> {
                                             // Daily limit / time window
-                                            val nextBlocked = customBlockedDomains.filterNot { it.equals(normalized, ignoreCase = true) }
+                                            val nextBlocked = customBlockedDomains.filterNot { lowercaseHostOnly(it) == normalizedKey }
                                             onSaveCustomSites(nextBlocked, nextRegistry)
-                                            val updated = siteRules + (
+                                            val updated = siteRules.filterKeys { lowercaseHostOnly(it) != normalizedKey } + (
                                                 normalized to ControlSiteRule(
                                                     domain = normalized,
                                                     blocked = false,
                                                     dailyLimitMinutes = limit,
                                                     startMinute = ruleStartMinute,
-                                                    endMinute = ruleEndMinute
+                                                    endMinute = ruleEndMinute,
+                                                    exactHost = ruleExactHost
                                                 )
                                                 )
                                             onSaveSiteRules(updated)
                                         }
                                         else -> {
                                             // Always blocked
-                                            val nextBlocked = (customBlockedDomains + normalized).map { it.lowercase() }.distinct()
+                                            val nextBlocked = (customBlockedDomains + normalized).map { lowercaseHostOnly(it) }.distinct()
                                             onSaveCustomSites(nextBlocked, nextRegistry)
-                                            if (siteRules.containsKey(normalized)) {
-                                                val updated = siteRules + (
+                                            val existingRule = siteRules.entries.firstOrNull { lowercaseHostOnly(it.key) == normalizedKey }
+                                            if (ruleExactHost || existingRule != null) {
+                                                val updated = siteRules.filterKeys { lowercaseHostOnly(it) != normalizedKey } + (
                                                     normalized to ControlSiteRule(
                                                         domain = normalized,
-                                                        blocked = true
+                                                        blocked = true,
+                                                        exactHost = ruleExactHost
                                                     )
                                                     )
                                                 onSaveSiteRules(updated)
@@ -516,6 +630,7 @@ fun SafetyWebsitesScreen(
                                     }
                                     ruleDomainInput = ""
                                     ruleLimitInput = ""
+                                    ruleExactHost = false
                                     ruleStartMinute = null
                                     ruleEndMinute = null
                                 }
@@ -540,89 +655,125 @@ fun SafetyWebsitesScreen(
                         color = scheme.outlineVariant.copy(alpha = 0.4f)
                     )
                     knownSites.forEach { domain ->
-                        val rule = siteRules[domain] ?: siteRules.entries.firstOrNull { it.key.equals(domain, ignoreCase = true) }?.value
-                        val isBlocked = (domain.lowercase() in blockedDomainSet) || (rule?.blocked == true)
-                        val statusText = when {
-                            isBlocked -> "Always Blocked"
-                            rule != null && (rule.dailyLimitMinutes != null || (rule.startMinute != null && rule.endMinute != null)) -> buildString {
-                                append("Daily Limit")
-                                rule.dailyLimitMinutes?.let { append(" · ${it}m/day") }
-                                if (rule.startMinute != null && rule.endMinute != null) {
-                                    append(" · ${formatMinuteOfDay(rule.startMinute!!)}–${formatMinuteOfDay(rule.endMinute!!)}")
+                        val domainKey = lowercaseHostOnly(domain)
+                        val rule = siteRules[domain] ?: siteRules.entries.firstOrNull { lowercaseHostOnly(it.key) == domainKey }?.value
+                        val isBlocked = (domainKey in blockedDomainSet) || (rule?.blocked == true)
+                        val exactHost = rule?.exactHost == true
+                        val statusText = buildString {
+                            when {
+                                isBlocked -> append("Always Blocked")
+                                rule != null && (rule.dailyLimitMinutes != null || (rule.startMinute != null && rule.endMinute != null)) -> {
+                                    append("Daily Limit")
+                                    rule.dailyLimitMinutes?.let { append(" · ${it}m/day") }
+                                    if (rule.startMinute != null && rule.endMinute != null) {
+                                        append(" · ${formatMinuteOfDay(rule.startMinute!!)}–${formatMinuteOfDay(rule.endMinute!!)}")
+                                    }
                                 }
+                                else -> append("Allowed")
                             }
-                            else -> "Allowed"
+                            if (exactHost) append(" · Exact host")
                         }
                         val statusColor = when {
                             isBlocked -> scheme.error
-                            rule != null && !rule.blocked -> extended.warning
+                            rule != null && !rule.blocked && (rule.dailyLimitMinutes != null || rule.startMinute != null) -> extended.warning
                             else -> extended.success
                         }
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(vertical = 4.dp)
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = domain,
-                                    color = scheme.onSurface,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = statusText,
-                                    color = statusColor,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                            IconButton(
-                                enabled = controlsEnabled,
-                                onClick = {
-                                    confirmDialog = SafetyConfirmSpec(
-                                        title = "Remove $domain?",
-                                        message = "Its rule will be removed and the site will be unblocked.",
-                                        confirmLabel = "Remove",
-                                        destructive = true
-                                    ) {
-                                        onSaveCustomSites(
-                                            customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) },
-                                            knownSites - domain
-                                        )
-                                        if (rule != null) {
-                                            val remaining = siteRules.filterKeys { !it.equals(domain, ignoreCase = true) }
-                                            onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = domain,
+                                        color = scheme.onSurface,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = statusText,
+                                        color = statusColor,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                                IconButton(
+                                    enabled = controlsEnabled,
+                                    onClick = {
+                                        confirmDialog = SafetyConfirmSpec(
+                                            title = "Remove $domain?",
+                                            message = "Its rule will be removed and the site will be unblocked.",
+                                            confirmLabel = "Remove",
+                                            destructive = true
+                                        ) {
+                                            onSaveCustomSites(
+                                                customBlockedDomains.filterNot { lowercaseHostOnly(it) == domainKey },
+                                                knownSites - domain
+                                            )
+                                            if (rule != null) {
+                                                val remaining = siteRules.filterKeys { lowercaseHostOnly(it) != domainKey }
+                                                onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
+                                            }
                                         }
                                     }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Remove $domain",
+                                        tint = scheme.onSurfaceVariant
+                                    )
                                 }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Close,
-                                    contentDescription = "Remove $domain",
-                                    tint = scheme.onSurfaceVariant
+                                Switch(
+                                    checked = !isBlocked,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { allowed ->
+                                        val nextBlocked = if (allowed) {
+                                            customBlockedDomains.filterNot { lowercaseHostOnly(it) == domainKey }
+                                        } else {
+                                            (customBlockedDomains + domain).map { lowercaseHostOnly(it) }.distinct()
+                                        }
+                                        onSaveCustomSites(nextBlocked, knownSites)
+                                        if (rule != null) {
+                                            val updated = siteRules.filterKeys { lowercaseHostOnly(it) != domainKey } + (
+                                                rule.domain to rule.copy(blocked = !allowed)
+                                                )
+                                            onSaveSiteRules(updated)
+                                        }
+                                    }
                                 )
                             }
-                            Switch(
-                                checked = !isBlocked,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { allowed ->
-                                    val nextBlocked = if (allowed) {
-                                        customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) }
-                                    } else {
-                                        (customBlockedDomains + domain).map { it.lowercase() }.distinct()
-                                    }
-                                    onSaveCustomSites(nextBlocked, knownSites)
-                                    if (rule != null) {
-                                        val updated = siteRules + (
-                                            rule.domain to rule.copy(blocked = !allowed)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 2.dp, bottom = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Exact host only",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurfaceVariant
+                                )
+                                Switch(
+                                    checked = exactHost,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { exactOnly ->
+                                        val baseRule = rule ?: ControlSiteRule(
+                                            domain = domain,
+                                            blocked = isBlocked
+                                        )
+                                        val updated = siteRules.filterKeys { lowercaseHostOnly(it) != domainKey } + (
+                                            baseRule.domain to baseRule.copy(exactHost = exactOnly)
                                             )
                                         onSaveSiteRules(updated)
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
 

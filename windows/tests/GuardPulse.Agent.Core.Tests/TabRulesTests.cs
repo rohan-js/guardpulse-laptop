@@ -60,19 +60,23 @@ public class TabRulesTests
     }
 
     [Fact]
-    public void ToBrowserPatterns_DomainOnly_IsDotPrefixedExact_NoBareHost()
+    public void ToBrowserPatterns_DomainOnly_DefaultsToWholeSite_ExactOptInIsDotPrefixed()
     {
-        var patterns = BrowserPolicyManager.ToBrowserPatterns("YouTube.COM");
-        // Chromium grammar (url_matcher/url_util.cc): BARE host = host + all subdomains
-        // (the music.youtube.com leak); LEADING DOT = match_subdomains=false → exact.
-        Assert.Equal(new[] { ".youtube.com", ".www.youtube.com" }, patterns);
-        Assert.All(patterns, p => Assert.StartsWith(".", p));
+        var wholeSite = BrowserPolicyManager.ToBrowserPatterns("YouTube.COM");
+        // Default whole-site scope: bare host covers host + all subdomains in Chromium.
+        Assert.Equal(new[] { "youtube.com" }, wholeSite);
+
+        var exact = BrowserPolicyManager.ToBrowserPatterns("YouTube.COM", exactHost: true);
+        // Opt-in exact-host scope: leading dot sets match_subdomains=false in Chromium.
+        Assert.Equal(new[] { ".youtube.com", ".www.youtube.com" }, exact);
+        Assert.All(exact, p => Assert.StartsWith(".", p));
     }
 
     [Fact]
     public void ToBrowserPatterns_AlreadyWww_DoesNotDuplicate()
     {
-        Assert.Equal(new[] { ".www.youtube.com" }, BrowserPolicyManager.ToBrowserPatterns("www.youtube.com"));
+        Assert.Equal(new[] { "www.youtube.com" }, BrowserPolicyManager.ToBrowserPatterns("www.youtube.com"));
+        Assert.Equal(new[] { ".www.youtube.com" }, BrowserPolicyManager.ToBrowserPatterns("www.youtube.com", exactHost: true));
     }
 
     [Fact]

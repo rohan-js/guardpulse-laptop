@@ -157,4 +157,90 @@ for (const [filename, expectedContent] of Object.entries(expectedOutputs)) {
   assert.equal(actualContent, expectedContent, `Generated file drifted from schema: ${filename}`);
 }
 console.log(`[ok] deterministic codegen verified (${Object.keys(expectedOutputs).length} files in schema/generated/)`);
+
+// 7. Validate website-rule.schema.json and vectors/website-rules-vectors.json
+const websiteRuleSchemaPath = path.join(schemaRoot, "website-rule.schema.json");
+const websiteRuleSchema = readJson(websiteRuleSchemaPath);
+assert.equal(websiteRuleSchema.$schema, "https://json-schema.org/draft/2020-12/schema", "website-rule.schema.json must declare Draft 2020-12");
+assert.equal(websiteRuleSchema.$id, "https://guardpulse.local/schema/website-rule.schema.json");
+assert.ok(typeof websiteRuleSchema.title === "string" && websiteRuleSchema.title.length > 0);
+assert.equal(websiteRuleSchema.additionalProperties, false);
+
+const allowedWebsiteRuleKeys = new Set(Object.keys(websiteRuleSchema.properties));
+const hostRegex = new RegExp(websiteRuleSchema.properties.host.pattern);
+const pathRegex = new RegExp(websiteRuleSchema.properties.path.pattern);
+const validTypes = new Set(websiteRuleSchema.properties.type.enum);
+const validScopes = new Set(websiteRuleSchema.properties.scope.enum);
+const validActions = new Set(websiteRuleSchema.properties.action.enum);
+
+function assertCanonicalRule(rule, label) {
+  assert.equal(typeof rule, "object", `${label} must be an object`);
+  for (const key of Object.keys(rule)) {
+    assert.ok(allowedWebsiteRuleKeys.has(key), `${label} has unexpected key: ${key}`);
+  }
+  assert.ok(validTypes.has(rule.type), `${label} invalid type: ${rule.type}`);
+  assert.ok(validScopes.has(rule.scope), `${label} invalid scope: ${rule.scope}`);
+  assert.ok(validActions.has(rule.action), `${label} invalid action: ${rule.action}`);
+  assert.ok(typeof rule.host === "string" && rule.host.length >= 3 && rule.host.length <= 253, `${label} invalid host length: ${rule.host}`);
+  assert.ok(hostRegex.test(rule.host), `${label} host failed schema pattern: ${rule.host}`);
+  if (rule.type === "path") {
+    assert.ok(typeof rule.path === "string" && rule.path.length >= 2 && pathRegex.test(rule.path), `${label} invalid path: ${rule.path}`);
+  } else {
+    assert.ok(rule.path === undefined || rule.path === null, `${label} domain rule must not carry path`);
+  }
+  if (rule.dailyLimitMinutes !== undefined && rule.dailyLimitMinutes !== null) {
+    assert.ok(Number.isInteger(rule.dailyLimitMinutes) && rule.dailyLimitMinutes >= 1 && rule.dailyLimitMinutes <= 1440, `${label} invalid dailyLimitMinutes`);
+  }
+  const hasStart = rule.startMinute !== undefined && rule.startMinute !== null;
+  const hasEnd = rule.endMinute !== undefined && rule.endMinute !== null;
+  assert.equal(hasStart, hasEnd, `${label} startMinute and endMinute must be paired`);
+  if (hasStart) {
+    assert.ok(Number.isInteger(rule.startMinute) && rule.startMinute >= 0 && rule.startMinute <= 1439, `${label} invalid startMinute`);
+    assert.ok(Number.isInteger(rule.endMinute) && rule.endMinute >= 0 && rule.endMinute <= 1439, `${label} invalid endMinute`);
+  }
+}
+
+const websiteVectors = readJson(path.join(schemaRoot, "vectors", "website-rules-vectors.json"));
+assert.ok(Array.isArray(websiteVectors.normalizationVectors) && websiteVectors.normalizationVectors.length > 0);
+assert.ok(Array.isArray(websiteVectors.matchingVectors) && websiteVectors.matchingVectors.length > 0);
+assert.ok(Array.isArray(websiteVectors.compiledPatternVectors) && websiteVectors.compiledPatternVectors.length > 0);
+
+for (const v of websiteVectors.normalizationVectors) {
+  assert.ok(typeof v.name === "string" && v.name.length > 0);
+  assert.equal(typeof v.input, "string");
+  assert.equal(typeof v.expected?.valid, "boolean");
+  if (v.expected.valid) {
+    assertCanonicalRule(
+      {
+        type: v.expected.type,
+        host: v.expected.host,
+        ...(v.expected.path != null ? { path: v.expected.path } : {}),
+        scope: "whole_site",
+        action: "block"
+      },
+      `normalizationVectors[${v.name}]`
+    );
+  }
+}
+
+for (const v of websiteVectors.matchingVectors) {
+  assert.ok(typeof v.name === "string" && v.name.length > 0);
+  assert.equal(typeof v.websiteAllowlistOnly, "boolean");
+  assert.equal(typeof v.url, "string");
+  assert.equal(typeof v.expectedMatched, "boolean");
+  v.rules.forEach((r, idx) => assertCanonicalRule(r, `matchingVectors[${v.name}].rules[${idx}]`));
+}
+
+for (const v of websiteVectors.compiledPatternVectors) {
+  assert.ok(typeof v.name === "string" && v.name.length > 0);
+  assert.equal(typeof v.websiteAllowlistOnly, "boolean");
+  assert.ok(Array.isArray(v.chromiumBlocklist) && Array.isArray(v.chromiumAllowlist));
+  assert.ok(Array.isArray(v.firefoxBlockPatterns) && Array.isArray(v.firefoxAllowPatterns));
+  v.rules.forEach((r, idx) => assertCanonicalRule(r, `compiledPatternVectors[${v.name}].rules[${idx}]`));
+}
+
+console.log(
+  `[ok] website-rule.schema.json + website-rules-vectors.json verified ` +
+  `(${websiteVectors.normalizationVectors.length} norm, ${websiteVectors.matchingVectors.length} match, ${websiteVectors.compiledPatternVectors.length} compile)`
+);
 console.log("ALL SCHEMA & GOLDEN-VECTOR CHECKS PASSED");

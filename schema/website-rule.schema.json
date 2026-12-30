@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardpulse.local/schema/website-rule.schema.json",
+  "title": "GuardPulse Canonical Website Rule",
+  "description": "Single canonical representation for GuardPulse Laptop website rules across C#, Kotlin, TypeScript, MV3 extension, and browser enterprise policies.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "host",
+    "scope",
+    "action"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": ["domain", "path"]
+    },
+    "host": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+(xn--[a-z0-9-]+|[a-z]{2,})$"
+    },
+    "path": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^/[^\\s#]*$"
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["whole_site", "exact_host"],
+      "default": "whole_site"
+    },
+    "action": {
+      "type": "string",
+      "enum": ["block", "allow", "limit"],
+      "default": "block"
+    },
+    "dailyLimitMinutes": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 1440
+    },
+    "startMinute": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 1439
+    },
+    "endMinute": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 1439
+    }
+  },
+  "dependentRequired": {
+    "startMinute": ["endMinute"],
+    "endMinute": ["startMinute"]
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "type": { "const": "path" } },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["path"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 2,
+            "pattern": "^/[^\\s#]+$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "type": { "const": "domain" } },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "path": { "type": "null" }
+        }
+      }
+    }
+  ]
+}

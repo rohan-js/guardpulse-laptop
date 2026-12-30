@@ -20,6 +20,7 @@ import com.guardpulse.parentcontrol.shared.FirebaseServerClock
 import com.guardpulse.parentcontrol.shared.PackageKeys
 import com.guardpulse.parentcontrol.shared.PinHasher
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import com.guardpulse.parentcontrol.shared.lowercaseHostOnly
 import java.time.LocalDate
 
 internal fun encodedPolicyValues(
@@ -582,13 +583,13 @@ class ParentRepository(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val distinct = domains.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+        val distinct = domains.map { lowercaseHostOnly(it) }.filter { it.isNotBlank() }.distinct()
         if (distinct.size > 100) {
             onError("Too many domains (max 100)")
             return
         }
         val registryDistinct = registry
-            ?.map { it.trim().lowercase() }
+            ?.map { lowercaseHostOnly(it) }
             ?.filter { it.isNotBlank() }
             ?.distinct()
             .orEmpty()

@@ -107,6 +107,10 @@ public static class PolicyConstants
     public const string EXTENSION_STATUS = "extensionStatus";
     public const string BROWSER_EXTENSION_CONNECTED = "browserExtensionConnected";
 
+    public const string BROWSER_STATUS_PROTECTED = "protected";
+    public const string BROWSER_STATUS_BASIC_ONLY = "basic_only";
+    public const string BROWSER_STATUS_NOT_PROTECTED = "not_protected";
+
     public const string TAMPER_ADMIN_DISABLE_REQUESTED = "adminDisableRequested";
     public const string TAMPER_ADMIN_DISABLED = "adminDisabled";
     public const string TAMPER_ACCESSIBILITY_DISABLED = "accessibilityDisabled";

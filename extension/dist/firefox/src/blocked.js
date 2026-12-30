@@ -8,6 +8,7 @@ const REASON_LABELS = {
   category: "Category Filter",
   siteRule: "Site Rule",
   siteBudget: "Daily Site Budget",
+  allowlistOnly: "Not on Allowlist",
   youtubeShorts: "YouTube Shorts",
   youtubeChannel: "YouTube Channel",
 };
@@ -51,6 +52,8 @@ if (originalUrl) {
 
 if (reason === "siteBudget") {
   subtitle.textContent = "You have used all of today's allowed time for this site.";
+} else if (reason === "allowlistOnly") {
+  subtitle.textContent = "Only parent-approved websites are allowed right now.";
 } else if (reason === "youtubeShorts") {
   subtitle.textContent = "YouTube Shorts is currently blocked by your GuardPulse policy.";
 } else if (reason === "youtubeChannel") {

@@ -791,12 +791,12 @@ public static class ControlProtocol
     /// </summary>
     private static string? NormalizeCustomDomainWithPath(string raw)
     {
-        var s = raw.Trim().ToLowerInvariant();
-        if (s.StartsWith("http://", StringComparison.Ordinal))
+        var s = raw.Trim();
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
         {
             s = s.Substring(7);
         }
-        else if (s.StartsWith("https://", StringComparison.Ordinal))
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
             s = s.Substring(8);
         }
@@ -807,24 +807,26 @@ public static class ControlProtocol
             return null;
         }
 
-        if (s.Contains("..") || s.StartsWith("-") || s.StartsWith("."))
-        {
-            return null;
-        }
-
         var slash = s.IndexOf('/');
         string domainPart;
         string pathPart;
         if (slash >= 0)
         {
-            domainPart = s.Substring(0, slash);
+            domainPart = s.Substring(0, slash).ToLowerInvariant();
             pathPart = s.Substring(slash + 1);
         }
         else
         {
-            domainPart = s;
+            domainPart = s.ToLowerInvariant();
             pathPart = "";
         }
+
+        if (domainPart.Contains("..") || domainPart.StartsWith("-") || domainPart.StartsWith("."))
+        {
+            return null;
+        }
+
+        s = pathPart.Length > 0 ? domainPart + "/" + pathPart : domainPart;
 
         var labels = domainPart.Split('.');
         if (labels.Length < 2)
@@ -871,7 +873,7 @@ public static class ControlProtocol
         {
             foreach (var ch in pathPart)
             {
-                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '?' || ch == '=' || ch == '&'))
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '?' || ch == '=' || ch == '&'))
                 {
                     return null;
                 }
@@ -1060,7 +1062,8 @@ public static class ControlProtocol
                 endMinute = (int)rawEnd.Value;
             }
 
-            result[domain] = new ControlSiteRule(domain, blocked, dailyLimit, startMinute, endMinute);
+            var exactHost = GetBool(item, "exactHost") ?? false;
+            result[domain] = new ControlSiteRule(domain, blocked, dailyLimit, startMinute, endMinute, exactHost);
         }
 
         return result.Count > 0 ? result : null;
@@ -1118,7 +1121,19 @@ public static class ControlProtocol
             ? (int)rawPomodoro
             : 0;
         var strictBrowserGuard = GetBool(element, "strictBrowserGuard") ?? false;
-        return new ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes, strictBrowserGuard);
+        var websiteAllowlistOnly = GetBool(element, "websiteAllowlistOnly") ?? false;
+        var blockOtherExtensions = GetBool(element, "blockOtherExtensions") ?? false;
+        var blockUnsupportedBrowsers = GetBool(element, "blockUnsupportedBrowsers") ?? false;
+        return new ControlGuardFlags(
+            safeSearch,
+            blockPortableApps,
+            blockUsbExecution,
+            dnsProxy,
+            pomodoroMinutes,
+            strictBrowserGuard,
+            websiteAllowlistOnly,
+            blockOtherExtensions,
+            blockUnsupportedBrowsers);
     }
 
     private static ControlBonusGrants? ParseBonus(JsonElement element)

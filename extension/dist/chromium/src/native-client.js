@@ -22,6 +22,8 @@ export function createEmptyPolicy() {
     exactDomains: [],
     domains: [],
     paths: [],
+    allowDomains: [],
+    websiteAllowlistOnly: false,
     siteRules: {},
     contentFilter: [],
     blockYoutubeShorts: false,
@@ -161,12 +163,17 @@ export class NativeClient {
     }
   }
 
-  sendAck(revisionId, appliedAt = Date.now()) {
-    return this.send({
+  sendAck(revisionId, appliedAt = Date.now(), ok = true, error = null) {
+    const payload = {
       t: "ack",
       revisionId: revisionId ?? null,
       appliedAt,
-    });
+      ok: Boolean(ok),
+    };
+    if (!ok && error) {
+      payload.error = String(error);
+    }
+    return this.send(payload);
   }
 
   sendTabClosed(url, reason = null) {

@@ -27,6 +27,7 @@ import {
   normalizeCustomDomains,
   num,
   parseAppsState,
+  parseBrowserProtection,
   parseControl,
   parseCoOwners,
   parseDiagnosticsLogs,
@@ -41,6 +42,7 @@ import {
   type ActivityCurrent,
   type ActivityHistoryItem,
   type AppUsageState,
+  type BrowserProtectionEntry,
   type BrowserState,
   type ControlAvailability,
   type ControlSnapshot,
@@ -173,6 +175,10 @@ class GuardPulseStore {
 
   pendingUnlocks = $derived<UnlockRequestItem[]>(
     parsePendingUnlocks(this.rawUnlocks, this.labelByPkg, this.serverNow)
+  );
+
+  browserProtection = $derived<BrowserProtectionEntry[]>(
+    parseBrowserProtection(this.security?.browserProtection)
   );
 
   tamperEvents = $derived<TamperEventItem[]>(parseTamperEvents(this.rawTamper));

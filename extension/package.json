@@ -1,13 +1,13 @@
 {
   "name": "guardpulse-extension",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Unified Manifest V3 browser extension for GuardPulse Laptop.",
   "scripts": {
     "build:rulesets": "node scripts/build-rulesets.mjs",
     "build": "node scripts/build-rulesets.mjs && node scripts/package.mjs",
-    "test": "node --test test/matcher.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=20"

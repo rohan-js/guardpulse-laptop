@@ -96,7 +96,8 @@ namespace GuardPulse.Protocol
         bool Blocked = false,
         int? DailyLimitMinutes = null,
         int? StartMinute = null,
-        int? EndMinute = null);
+        int? EndMinute = null,
+        bool ExactHost = false);
 
     /// <summary>Strict focus lockdown state with optional PIN/challenge requirement.</summary>
     public sealed record ControlStrictFocus(
@@ -117,7 +118,10 @@ namespace GuardPulse.Protocol
         bool BlockUsbExecution = false,
         bool DnsProxy = false,
         int PomodoroMinutes = 0,
-        bool StrictBrowserGuard = false);
+        bool StrictBrowserGuard = false,
+        bool WebsiteAllowlistOnly = false,
+        bool BlockOtherExtensions = false,
+        bool BlockUnsupportedBrowsers = false);
 
     /// <summary>Temporary bonus screen-time grants for a given day.</summary>
     public sealed record ControlBonusGrants(

@@ -70,6 +70,7 @@ import com.guardpulse.parentcontrol.parent.ui.components.StatusTone
 import com.guardpulse.parentcontrol.parent.ui.components.SyncStatusBanner
 import com.guardpulse.parentcontrol.parent.ui.components.TonalSurfaceCard
 import com.guardpulse.parentcontrol.parent.ui.theme.GuardPulseTheme
+import com.guardpulse.parentcontrol.shared.BrowserProtectionInfo
 import com.guardpulse.parentcontrol.shared.ControlProtocol
 import com.guardpulse.parentcontrol.shared.DeviceFreshness
 import com.guardpulse.parentcontrol.shared.PinHasher
@@ -334,6 +335,47 @@ fun DiagnosticsScreen(
                     },
                     security.browserExtensionConnected == true
                 )
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    text = "Browser Protection",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                )
+                PolicyConstants.supportedBrowserKeys.forEach { browserKey ->
+                    val info = security.browserProtection[browserKey]
+                    val (badgeLabel, tone) = browserProtectionBadge(info)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = browserDisplayName(browserKey),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurface,
+                                fontWeight = FontWeight.Medium
+                            )
+                            info?.lastAckRevision?.takeIf { it.isNotBlank() }?.let { rev ->
+                                Text(
+                                    text = "Ack: ${rev.take(12)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        StatusPill(
+                            label = badgeLabel,
+                            tone = tone,
+                            pulsing = false
+                        )
+                    }
+                }
+                Spacer(Modifier.size(4.dp))
                 DiagnosticRow("Network Filter", "Not required for app locks", true)
                 DiagnosticRow("PIN", if (security.pinConfigured) "Configured" else "Missing", security.pinConfigured)
                 if (security.pinConfigured && security.pinHashVersion in 1 until PinHasher.CURRENT_VERSION) {
@@ -845,3 +887,19 @@ private fun DiagnosticRow(label: String, value: String, healthy: Boolean) {
         )
     }
 }
+
+internal fun browserDisplayName(browserKey: String): String = when (browserKey.lowercase()) {
+    "chrome" -> "Chrome"
+    "edge" -> "Edge"
+    "brave" -> "Brave"
+    "vivaldi" -> "Vivaldi"
+    "firefox" -> "Firefox"
+    else -> browserKey.replaceFirstChar { it.uppercase() }
+}
+
+internal fun browserProtectionBadge(info: BrowserProtectionInfo?): Pair<String, StatusTone> =
+    when (info?.status) {
+        PolicyConstants.BROWSER_PROTECTION_PROTECTED -> "Protected" to StatusTone.SUCCESS
+        PolicyConstants.BROWSER_PROTECTION_BASIC_ONLY -> "Basic Only" to StatusTone.WARNING
+        else -> "Not Protected" to StatusTone.ERROR
+    }

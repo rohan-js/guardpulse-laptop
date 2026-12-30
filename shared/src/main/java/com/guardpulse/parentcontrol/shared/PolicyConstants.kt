@@ -53,6 +53,18 @@ object PolicyConstants {
     const val ENFORCEMENT_FALLBACK = "fallback"
     const val ENFORCEMENT_UNPROTECTED = "unprotected"
 
+    const val BROWSER_PROTECTION_PROTECTED = "protected"
+    const val BROWSER_PROTECTION_BASIC_ONLY = "basic_only"
+    const val BROWSER_PROTECTION_NOT_PROTECTED = "not_protected"
+
+    val browserProtectionStatuses = setOf(
+        BROWSER_PROTECTION_PROTECTED,
+        BROWSER_PROTECTION_BASIC_ONLY,
+        BROWSER_PROTECTION_NOT_PROTECTED
+    )
+
+    val supportedBrowserKeys = listOf("chrome", "edge", "brave", "vivaldi", "firefox")
+
     const val UNLOCK_PENDING = "pending"
     const val UNLOCK_APPROVED = "approved"
     const val UNLOCK_DENIED = "denied"

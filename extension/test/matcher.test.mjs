@@ -4,13 +4,18 @@ import test from "node:test";
 import { buildCategoryRules, parseBlocklistText } from "../scripts/build-rulesets.mjs";
 import {
   buildDynamicDnrRules,
+  decodePathSafe,
   evaluateSiteBudget,
   extractYouTubeInfo,
+  isLoopbackHost,
   matchUrl,
   matchesExactDomain,
   matchesPathRule,
   matchesSuffixDomain,
   matchesYouTubeRule,
+  normalizeHost,
+  normalizePolicy,
+  normalizeUrl,
 } from "../src/matcher.js";
 
 test("exact domain matching canonicalizes www and never leaks subdomains", () => {
@@ -160,4 +165,98 @@ test("buildCategoryRules deduplicates www pairs from blocklist text", () => {
   assert.deepEqual(rules[0].condition.requestDomains, ["pornhub.com"]);
   assert.deepEqual(rules[1].condition.requestDomains, ["xvideos.com"]);
   assert.equal(rules[0].action.type, "redirect");
+});
+
+test("hostname-only lowercasing preserves path and query case", () => {
+  assert.equal(
+    normalizeUrl("HTTPS://WWW.Example.COM/Watch/MyVideo?Id=AbCdEf&Token=XyZ"),
+    "https://www.example.com/Watch/MyVideo?Id=AbCdEf&Token=XyZ",
+  );
+  assert.equal(decodePathSafe("/Path/Case/%41bC//End"), "/Path/Case/AbC/End");
+  assert.equal(
+    matchesPathRule("https://EXAMPLE.com/MyChannel/Videos/1", ["EXAMPLE.COM/MyChannel"]),
+    "example.com/MyChannel",
+  );
+  assert.equal(normalizeHost("[::1]:8080"), "::1");
+  assert.equal(normalizeHost("::1"), "::1");
+  assert.equal(isLoopbackHost("localhost:3000"), true);
+  assert.equal(isLoopbackHost("127.0.0.1:8080"), true);
+  assert.equal(isLoopbackHost("::1"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost("example.com"), false);
+});
+
+test("whole-site domains block all subdomains while exactDomains stay exact + www", () => {
+  const wholeSite = ["facebook.com"];
+  assert.equal(matchesSuffixDomain("facebook.com", wholeSite), "facebook.com");
+  assert.equal(matchesSuffixDomain("www.facebook.com", wholeSite), "facebook.com");
+  assert.equal(matchesSuffixDomain("m.facebook.com", wholeSite), "facebook.com");
+  assert.equal(matchesSuffixDomain("sub.m.facebook.com", wholeSite), "facebook.com");
+
+  const exact = ["youtube.com"];
+  assert.equal(matchesExactDomain("youtube.com", exact), "youtube.com");
+  assert.equal(matchesExactDomain("www.youtube.com", exact), "youtube.com");
+  assert.equal(matchesExactDomain("music.youtube.com", exact), null);
+});
+
+test("path rule boundary rejects shortsExtra and accepts shorts variants", () => {
+  const paths = ["youtube.com/shorts"];
+  assert.equal(matchesPathRule("https://youtube.com/shorts", paths), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts/", paths), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts/abc", paths), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts?x=1", paths), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shortsExtra", paths), null);
+});
+
+test("allow-only mode blocks unapproved sites and allows approved + loopback + extension pages", () => {
+  const policy = normalizePolicy({
+    revisionId: "rev-allow-1",
+    websiteAllowlistOnly: true,
+    allowDomains: ["khanacademy.org", "wikipedia.org"],
+    exactDomains: ["blocked.wikipedia.org"],
+    paths: ["wikipedia.org/wiki/Distraction"],
+    contentFilter: ["ADULT", "unknown"],
+    blockYoutubeShorts: true,
+    blockedYoutubeChannels: ["@BadChannel"],
+  });
+
+  assert.equal(policy.revisionId, "rev-allow-1");
+  assert.equal(policy.websiteAllowlistOnly, true);
+  assert.deepEqual(policy.allowDomains, ["khanacademy.org", "wikipedia.org"]);
+  assert.deepEqual(policy.contentFilter, ["adult"]);
+  assert.equal(policy.blockYoutubeShorts, true);
+  assert.deepEqual(policy.blockedYoutubeChannels, ["@BadChannel"]);
+
+  assert.equal(matchUrl("https://www.khanacademy.org/math", policy, {}).blocked, false);
+  assert.equal(matchUrl("https://en.wikipedia.org/wiki/Science", policy, {}).blocked, false);
+  assert.equal(matchUrl("https://localhost:5173/", policy, {}).blocked, false);
+  assert.equal(matchUrl("http://127.0.0.1:8080/health", policy, {}).blocked, false);
+  assert.equal(matchUrl("http://[::1]:3000/", policy, {}).blocked, false);
+  assert.equal(matchUrl("chrome-extension://abcdef/src/blocked.html", policy, {}).blocked, false);
+  assert.equal(matchUrl("moz-extension://abcdef/src/blocked.html", policy, {}).blocked, false);
+
+  const denied = matchUrl("https://reddit.com/r/all", policy, {});
+  assert.equal(denied.blocked, true);
+  assert.equal(denied.reason, "allowlistOnly");
+
+  const explicitExact = matchUrl("https://blocked.wikipedia.org/", policy, {});
+  assert.equal(explicitExact.blocked, true);
+  assert.equal(explicitExact.reason, "exactDomain");
+
+  const explicitPath = matchUrl("https://en.wikipedia.org/wiki/Distraction/page", policy, {});
+  assert.equal(explicitPath.blocked, true);
+  assert.equal(explicitPath.reason, "path");
+
+  const dnr = buildDynamicDnrRules(policy);
+  const catchAll = dnr.find((r) => r.action.type === "redirect" && r.action.redirect.extensionPath.includes("reason=allowlistOnly"));
+  assert.ok(catchAll);
+  assert.equal(catchAll.priority, 1);
+
+  const allowRules = dnr.filter((r) => r.action.type === "allow");
+  assert.ok(allowRules.length >= 3);
+  assert.ok(allowRules.every((r) => r.priority === 2));
+
+  const exactBlock = dnr.find((r) => r.action.type === "redirect" && r.action.redirect.extensionPath.includes("reason=exactDomain"));
+  assert.ok(exactBlock);
+  assert.ok(exactBlock.priority > 2);
 });

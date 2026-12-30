@@ -2,6 +2,7 @@
   import { gp } from '../lib/store.svelte';
   import {
     WEEK_DAYS,
+    canonicalDomainKey,
     fmtAge,
     fmtRemaining,
     hhmmToMinute,
@@ -9,6 +10,7 @@
     minuteToHHMM,
     packageKeyEncode,
     validateDomainOrPath,
+    type SiteRule,
     type SyncKind,
     type WeekDay,
   } from '../lib/protocol';
@@ -21,6 +23,7 @@
   } from '../lib/writer';
   import { isValidSixDigitPin } from '../lib/pin';
   import Icon from './Icon.svelte';
+  import BrowserProtectionBadges from './BrowserProtectionBadges.svelte';
 
   let safeDurMs = $state(3_600_000);
   let safeCustomMin = $state('');
@@ -45,6 +48,7 @@
   let srStart = $state('');
   let srEnd = $state('');
   let srBlocked = $state(false);
+  let srExactHost = $state(false);
 
   let pomodoroDraft = $state('0');
   let newDomain = $state('');
@@ -284,7 +288,11 @@
       gp.toast('Enter a valid domain (e.g. youtube.com).', 'err');
       return;
     }
-    const payload: Record<string, unknown> = { domain, blocked: srBlocked };
+    const payload: Record<string, unknown> = {
+      domain,
+      blocked: srBlocked,
+      exactHost: srExactHost,
+    };
     const lim = parseInt(srLimit, 10);
     if (!Number.isNaN(lim) && lim >= 1 && lim <= 1440) payload.dailyLimitMinutes = lim;
     const st = hhmmToMinute(srStart);
@@ -296,6 +304,21 @@
     await savePatch({ siteRules: { [packageKeyEncode(domain)]: payload } }, 'siteRules', domain);
     srDomain = '';
     srLimit = '';
+    srExactHost = false;
+  }
+
+  async function toggleSiteRuleExactHost(rule: SiteRule, exactHost: boolean): Promise<void> {
+    const payload: Record<string, unknown> = {
+      domain: rule.domain,
+      blocked: rule.blocked,
+      exactHost,
+    };
+    if (rule.dailyLimitMinutes != null) payload.dailyLimitMinutes = rule.dailyLimitMinutes;
+    if (rule.startMinute != null && rule.endMinute != null) {
+      payload.startMinute = rule.startMinute;
+      payload.endMinute = rule.endMinute;
+    }
+    await savePatch({ siteRules: { [packageKeyEncode(rule.domain)]: payload } }, 'siteRules', rule.domain);
   }
 
   async function removeSiteRule(domain: string): Promise<void> {
@@ -303,7 +326,14 @@
   }
 
   async function toggleGuardFlag(
-    flag: 'safeSearch' | 'blockPortableApps' | 'blockUsbExecution' | 'strictBrowserGuard',
+    flag:
+      | 'safeSearch'
+      | 'blockPortableApps'
+      | 'blockUsbExecution'
+      | 'strictBrowserGuard'
+      | 'websiteAllowlistOnly'
+      | 'blockOtherExtensions'
+      | 'blockUnsupportedBrowsers',
     checked: boolean
   ): Promise<void> {
     const cur = snap?.guardFlags ?? {
@@ -311,6 +341,9 @@
       blockPortableApps: false,
       blockUsbExecution: false,
       strictBrowserGuard: false,
+      websiteAllowlistOnly: false,
+      blockOtherExtensions: false,
+      blockUnsupportedBrowsers: false,
       pomodoroMinutes: 0,
     };
     await savePatch({ guardFlags: { ...cur, [flag]: checked } }, 'guardFlags');
@@ -323,6 +356,9 @@
       blockPortableApps: false,
       blockUsbExecution: false,
       strictBrowserGuard: false,
+      websiteAllowlistOnly: false,
+      blockOtherExtensions: false,
+      blockUnsupportedBrowsers: false,
       pomodoroMinutes: 0,
     };
     dirtyPomodoro = false;
@@ -337,9 +373,24 @@
     await savePatch({ contentFilter: { ...cur, [cat]: checked } }, 'contentFilter');
   }
 
+  function dedupeDomainsPreservePathCase(items: string[]): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of items) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const normalized = validateDomainOrPath(trimmed) ?? trimmed;
+      const key = canonicalDomainKey(normalized);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(normalized);
+    }
+    return out;
+  }
+
   async function updateCustomSites(nextBlocked: string[], nextRegistry: string[]): Promise<void> {
-    const registry = [...new Set(nextRegistry.map((d) => d.trim().toLowerCase()).filter(Boolean))];
-    const blocked = [...new Set(nextBlocked.map((d) => d.trim().toLowerCase()).filter(Boolean))];
+    const registry = dedupeDomainsPreservePathCase(nextRegistry);
+    const blocked = dedupeDomainsPreservePathCase(nextBlocked);
     if (registry.length > 100) {
       gp.toast('Maximum 100 custom sites.', 'err');
       return;
@@ -358,7 +409,8 @@
       gp.toast('Enter a valid domain or path (e.g. youtube.com/shorts).', 'err');
       return;
     }
-    if (knownSites.includes(d)) {
+    const key = canonicalDomainKey(d);
+    if (knownSites.some((x) => canonicalDomainKey(x) === key)) {
       gp.toast('Already on the list.', 'err');
       return;
     }
@@ -524,6 +576,9 @@
         ['blockPortableApps', 'Block Portable Apps'],
         ['blockUsbExecution', 'Block USB Execution'],
         ['strictBrowserGuard', 'Strict Browser Guard (Extension)'],
+        ['websiteAllowlistOnly', 'Allow-Only Mode — block everything except approved sites'],
+        ['blockOtherExtensions', 'Block Other Extensions / VPN add-ons'],
+        ['blockUnsupportedBrowsers', 'Block Unsupported / Portable Browsers'],
       ] as const as [flag, label]}
         <div class="status-row">
           <span class="label">{label}</span>
@@ -693,6 +748,10 @@
   <div class="card span2">
     <div class="card-head"><h2><Icon name="globe" size={16} /> Per-Website Rules &amp; Custom Blocked Sites</h2></div>
     <div class="card-body">
+      <div class="bp-section">
+        <span class="small muted" style="font-weight: 600;">Browser Protection Status</span>
+        <BrowserProtectionBadges entries={gp.browserProtection} compact />
+      </div>
       {#if siteRulesList.length > 0}
         <div style="margin-bottom: 12px;">
           {#each siteRulesList as r (r.domain)}
@@ -700,12 +759,29 @@
               <span>
                 <span class="mono small">{r.domain}</span>
                 {#if r.blocked}<span class="pill bad" style="margin-left: 6px;">Blocked</span>{/if}
+                {#if r.exactHost}
+                  <span class="pill info" style="margin-left: 6px;">Exact host</span>
+                {:else}
+                  <span class="faint small"> · whole site + subdomains</span>
+                {/if}
                 {#if r.dailyLimitMinutes != null}<span class="muted small"> · {r.dailyLimitMinutes} min/day</span>{/if}
                 {#if r.startMinute != null && r.endMinute != null}
                   <span class="muted small"> · {minuteToHHMM(r.startMinute)}–{minuteToHHMM(r.endMinute)}</span>
                 {/if}
               </span>
-              <button class="mini ghost danger" onclick={() => removeSiteRule(r.domain)} disabled={disabled}>Remove</button>
+              <span class="value" style="gap: 10px;">
+                <label class="switch" title="Exact host only (OFF = whole site + subdomains)">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(r.exactHost)}
+                    disabled={disabled}
+                    onchange={(e) => toggleSiteRuleExactHost(r, (e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span class="track"><span class="knob"></span></span>
+                  <span class="small muted">Exact host only</span>
+                </label>
+                <button class="mini ghost danger" onclick={() => removeSiteRule(r.domain)} disabled={disabled}>Remove</button>
+              </span>
             </div>
           {/each}
         </div>
@@ -718,6 +794,9 @@
         <label class="small" style="display: inline-flex; align-items: center; gap: 4px;">
           <input type="checkbox" bind:checked={srBlocked} /> Blocked
         </label>
+        <label class="small" style="display: inline-flex; align-items: center; gap: 4px;" title="OFF matches whole site + subdomains">
+          <input type="checkbox" bind:checked={srExactHost} /> Exact host only
+        </label>
         <button class="mini" onclick={saveSiteRule} disabled={disabled}>Save rule</button>
       </div>
 
@@ -726,7 +805,8 @@
         {#if knownSites.length > 0}
           <div style="margin: 8px 0;">
             {#each knownSites as d (d)}
-              {@const isBlocked = gp.customDomains.includes(d)}
+              {@const dKey = canonicalDomainKey(d)}
+              {@const isBlocked = gp.customDomains.some((x) => canonicalDomainKey(x) === dKey)}
               <div class="status-row" style="padding: 6px 0;">
                 <span>
                   <span class="mono small">{d}</span>
@@ -742,8 +822,8 @@
                       const yes = await gp.askConfirm(`Remove ${d}?`, 'It will be forgotten and unblocked.', 'Remove', true);
                       if (!yes) return;
                       await updateCustomSites(
-                        gp.customDomains.filter((x) => x !== d),
-                        gp.customSites.filter((x) => x !== d)
+                        gp.customDomains.filter((x) => canonicalDomainKey(x) !== dKey),
+                        gp.customSites.filter((x) => canonicalDomainKey(x) !== dKey)
                       );
                     }}
                   >✕</button>
@@ -755,8 +835,8 @@
                       onchange={(e) => {
                         const allow = (e.currentTarget as HTMLInputElement).checked;
                         const nextBlocked = allow
-                          ? gp.customDomains.filter((x) => x !== d)
-                          : [...new Set([...gp.customDomains, d])];
+                          ? gp.customDomains.filter((x) => canonicalDomainKey(x) !== dKey)
+                          : [...gp.customDomains, d];
                         void updateCustomSites(nextBlocked, knownSites);
                       }}
                     />
@@ -829,11 +909,25 @@
       {:else}
         <p class="muted small" style="margin: 0;">No remote logs fetched yet.</p>
       {/if}
+      <div style="border-top: 1px dashed var(--line); margin-top: 12px; padding-top: 10px;">
+        <b class="small" style="color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;">Per-Browser Protection</b>
+        <div style="margin-top: 6px;">
+          <BrowserProtectionBadges entries={gp.browserProtection} />
+        </div>
+      </div>
     </div>
   </div>
 </div>
 
 <style>
+  .bp-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-bottom: 12px;
+    margin-bottom: 12px;
+    border-bottom: 1px dashed var(--line);
+  }
   .rules-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

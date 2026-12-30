@@ -24,32 +24,12 @@ import com.guardpulse.parentcontrol.shared.ControlSchedule
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.PolicyConstants
+import com.guardpulse.parentcontrol.shared.normalizeCustomDomainWithPath
 import java.util.Locale
 import kotlinx.coroutines.delay
 
-internal fun normalizeCustomDomainForUi(raw: String): String? {
-    var s = raw.trim().lowercase()
-    if (s.startsWith("http://")) s = s.substring(7)
-    else if (s.startsWith("https://")) s = s.substring(8)
-    s = s.trimEnd('/')
-    if (s.isEmpty() || s.length > 253 || s.contains("..") || s.startsWith("-") || s.startsWith(".")) return null
-    val domainPart = if (s.contains("/")) s.substringBefore("/") else s
-    val pathPart = if (s.contains("/")) s.substringAfter("/") else ""
-    val labels = domainPart.split(".")
-    if (labels.size < 2) return null
-    for (label in labels) {
-        if (label.isEmpty() || label.length > 63 || label.startsWith("-") || label.endsWith("-")) return null
-        for (ch in label) if (!(ch in 'a'..'z' || ch in '0'..'9' || ch == '-')) return null
-    }
-    val tld = labels.last()
-    if (tld.length < 2 || tld.any { it !in 'a'..'z' }) return null
-    if (pathPart.isNotEmpty()) {
-        for (ch in pathPart) {
-            if (!(ch in 'a'..'z' || ch in '0'..'9' || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '?' || ch == '=' || ch == '&')) return null
-        }
-    }
-    return s
-}
+internal fun normalizeCustomDomainForUi(raw: String): String? =
+    normalizeCustomDomainWithPath(raw)
 
 internal fun pinValidationMessage(pin: String): String? =
     if (pin.matches(Regex("\\d{6}"))) null else "PIN must be 6 digits"
@@ -239,6 +219,7 @@ internal fun SecurityTab(
                     onSaveContentFilter = { onUpdateContentFilter(it) },
                     onSaveCustomSites = onUpdateCustomBlockedDomains,
                     onSaveSiteRules = onUpdateSiteRules,
+                    browserProtection = security.browserProtection,
                     controlsEnabled = controlsEnabled,
                     modifier = modifier,
                     showPageTitle = false

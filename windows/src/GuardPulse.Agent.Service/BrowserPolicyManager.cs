@@ -7,21 +7,28 @@ using System.IO;
 using System.Linq;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 
 /// <summary>
-/// Manages enterprise URLBlocklist policies for modern browsers (Chrome, Edge, Brave, Firefox)
-/// in HKLM\SOFTWARE\Policies to block granular URL paths (like youtube.com/shorts) natively.
+/// Manages enterprise URLBlocklist / WebsiteFilter policies for modern browsers
+/// (Chrome, Edge, Brave, Vivaldi, Opera, Firefox) in HKLM\SOFTWARE\Policies as a
+/// permanent OS-level baseline safety layer with ownership-tracked restore semantics.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public static class BrowserPolicyManager
 {
-    public static ILogger? Logger { get; set; }
+    public const int FirefoxMaxFilterEntries = 1_000;
+    public const string NativeMessagingHostName = "com.guardpulse.laptop.host";
+    public const string LegacyLoopbackExtensionId = "aicnmgfclmnfpjfbefmbcfjbgeandfjl";
 
     private const string LegacyLoopbackExtensionEntry =
         "aicnmgfclmnfpjfbefmbcfjbgeandfjl;https://127.0.0.1:37846/updates.xml";
+
+    public static ILogger? Logger { get; set; }
+    public static PolicyOwnershipStore OwnershipStore { get; set; } = new();
 
     private static readonly (string Path, string BrowserKey)[] ChromiumPolicyTargets =
     {
@@ -34,25 +41,29 @@ public static class BrowserPolicyManager
 
     private static readonly string[] ChromiumPolicyPaths = ChromiumPolicyTargets.Select(t => t.Path).ToArray();
 
-    private static bool IsBrowserConnected(IReadOnlySet<string>? connectedExtensionBrowsers, string browserKey)
+    private const string FirefoxPolicyPath = @"SOFTWARE\Policies\Mozilla\Firefox";
+    private const string FirefoxDohSubKeyName = "DNSOverHTTPS";
+    private const string FirefoxWebsiteFilterSubKeyName = "WebsiteFilter";
+
+    /// <summary>A single site rule entry with explicit exact-host vs whole-site semantics.</summary>
+    public sealed record BrowserSiteRulePattern(string Raw, bool ExactHost = false);
+
+    /// <summary>Options controlling OS baseline policy enforcement and loophole lockdown.</summary>
+    public sealed record BrowserPolicyOptions(
+        bool FilteringActive = false,
+        bool WebsiteAllowlistOnly = false,
+        IReadOnlyList<string>? AllowUrls = null,
+        bool BlockOtherExtensions = false,
+        string? ChromiumExtensionId = null,
+        string? EdgeExtensionId = null);
+
+    /// <summary>Structured per-family apply result for honest protection telemetry and retry gating.</summary>
+    public sealed record BrowserPolicyApplyResult(
+        bool ChromiumOk,
+        bool FirefoxOk,
+        string? ErrorSummary)
     {
-        if (connectedExtensionBrowsers is null || connectedExtensionBrowsers.Count == 0)
-        {
-            return false;
-        }
-
-        if (connectedExtensionBrowsers.Contains(browserKey)
-            || connectedExtensionBrowsers.Contains(browserKey + ".exe"))
-        {
-            return true;
-        }
-
-        if (browserKey == "edge" && (connectedExtensionBrowsers.Contains("msedge") || connectedExtensionBrowsers.Contains("msedge.exe")))
-        {
-            return true;
-        }
-
-        return false;
+        public bool AllOk => ChromiumOk && FirefoxOk;
     }
 
     private static bool SetStringIfChanged(RegistryKey key, string name, string value)
@@ -79,6 +90,59 @@ public static class BrowserPolicyManager
         return true;
     }
 
+    private static bool SyncNumberedStringSubKey(RegistryKey parentKey, string subKeyName, IReadOnlyList<string> values)
+    {
+        if (values.Count == 0)
+        {
+            using var existingSub = parentKey.OpenSubKey(subKeyName, writable: false);
+            if (existingSub is null)
+            {
+                return false;
+            }
+
+            existingSub.Dispose();
+            parentKey.DeleteSubKeyTree(subKeyName, throwOnMissingSubKey: false);
+            return true;
+        }
+
+        using var subKey = parentKey.CreateSubKey(subKeyName);
+        if (subKey is null)
+        {
+            return false;
+        }
+
+        var existingNames = subKey.GetValueNames();
+        var matches = existingNames.Length == values.Count;
+        if (matches)
+        {
+            for (var i = 0; i < values.Count; i++)
+            {
+                if (!string.Equals(subKey.GetValue((i + 1).ToString()) as string, values[i], StringComparison.Ordinal))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+
+        if (matches)
+        {
+            return false;
+        }
+
+        foreach (var valName in existingNames)
+        {
+            subKey.DeleteValue(valName, throwOnMissingValue: false);
+        }
+
+        for (var i = 0; i < values.Count; i++)
+        {
+            subKey.SetValue((i + 1).ToString(), values[i], RegistryValueKind.String);
+        }
+
+        return true;
+    }
+
     /// <summary>Removes any orphaned 127.0.0.1:37846 ExtensionInstallForcelist entry from Chromium policies.</summary>
     public static void RemoveOrphanedExtensionForcelist()
     {
@@ -88,13 +152,14 @@ public static class BrowserPolicyManager
             try
             {
                 using var forceKey = Registry.LocalMachine.OpenSubKey($@"{basePath}\ExtensionInstallForcelist", writable: true);
-                if (forceKey == null) continue;
+                if (forceKey is null) continue;
 
                 foreach (var valName in forceKey.GetValueNames())
                 {
                     if (forceKey.GetValue(valName) is string s
                         && (string.Equals(s, LegacyLoopbackExtensionEntry, StringComparison.OrdinalIgnoreCase)
-                            || s.Contains("127.0.0.1:37846", StringComparison.OrdinalIgnoreCase)))
+                            || s.Contains("127.0.0.1:37846", StringComparison.OrdinalIgnoreCase)
+                            || s.Contains(LegacyLoopbackExtensionId, StringComparison.OrdinalIgnoreCase)))
                     {
                         forceKey.DeleteValue(valName, throwOnMissingValue: false);
                         changed = true;
@@ -113,180 +178,431 @@ public static class BrowserPolicyManager
         }
     }
 
+    /// <summary>
+    /// Backwards-compatible overload. OS baseline policies are kept permanently active
+    /// even when a browser MV3 extension / NativeHost is connected.
+    /// </summary>
     public static void ApplyUrlBlocklist(
         IEnumerable<string> rawUrls,
         IReadOnlySet<string>? connectedExtensionBrowsers = null)
     {
-        var patterns = rawUrls
-            .SelectMany(ToBrowserPatterns)
+        _ = connectedExtensionBrowsers;
+        var entries = (rawUrls ?? Enumerable.Empty<string>())
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .Select(u => new BrowserSiteRulePattern(u, ExactHost: false))
+            .ToList();
+
+        _ = ApplyUrlBlocklistDetailed(
+            entries,
+            new BrowserPolicyOptions(FilteringActive: entries.Count > 0));
+    }
+
+    /// <summary>
+    /// Applies permanent OS baseline browser policies (URLBlocklist/URLAllowlist, Firefox
+    /// WebsiteFilter numbered REG_SZ subkeys, DoH/QUIC, loophole lockdown, optional
+    /// ExtensionInstallBlocklist) while tracking ownership of every pre-existing value
+    /// in <see cref="PolicyOwnershipStore"/>. Never clears policies just because NativeHost connected.
+    /// </summary>
+    public static BrowserPolicyApplyResult ApplyUrlBlocklistDetailed(
+        IEnumerable<BrowserSiteRulePattern> rules,
+        BrowserPolicyOptions options,
+        RegistryKey? rootKeyOverride = null,
+        string hiveLabel = "HKLM",
+        PolicyOwnershipStore? ownershipStoreOverride = null)
+    {
+        var rootKey = rootKeyOverride ?? Registry.LocalMachine;
+        var store = ownershipStoreOverride ?? OwnershipStore;
+        var ruleList = (rules ?? Enumerable.Empty<BrowserSiteRulePattern>())
+            .Where(r => !string.IsNullOrWhiteSpace(r.Raw))
+            .ToList();
+        var allowRaw = (options.AllowUrls ?? Array.Empty<string>())
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .ToList();
+
+        var chromiumBlockPatterns = options.WebsiteAllowlistOnly
+            ? new List<string> { "*" }
+            : ruleList
+                .SelectMany(r => ToBrowserPatterns(r.Raw, r.ExactHost))
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        var chromiumAllowPatterns = allowRaw
+            .SelectMany(u => ToBrowserPatterns(u, exactHost: false))
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        var firefoxBlockPatterns = options.WebsiteAllowlistOnly
+            ? new List<string> { "*://*/*" }
+            : ruleList
+                .SelectMany(r => ToFirefoxPatterns(r.Raw, r.ExactHost))
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(FirefoxMaxFilterEntries)
+                .ToList();
+
+        var firefoxAllowPatterns = allowRaw
+            .SelectMany(u => ToFirefoxPatterns(u, exactHost: false))
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(FirefoxMaxFilterEntries)
+            .ToList();
+
+        var filteringActive = options.FilteringActive
+            || options.WebsiteAllowlistOnly
+            || chromiumBlockPatterns.Count > 0
+            || firefoxBlockPatterns.Count > 0
+            || chromiumAllowPatterns.Count > 0
+            || firefoxAllowPatterns.Count > 0;
+
         var changed = false;
+        var chromiumOk = true;
+        var firefoxOk = true;
+        var errors = new List<string>();
 
         // 1. Apply to Chromium browsers (Chrome, Edge, Brave, Opera, Vivaldi)
         foreach (var (basePath, browserKey) in ChromiumPolicyTargets)
         {
             try
             {
-                // Clear URLBlocklist/DoH/QUIC when either there are no patterns OR the live MV3
-                // extension owns enforcement for this browser.
-                var clearForBrowser = patterns.Count == 0 || IsBrowserConnected(connectedExtensionBrowsers, browserKey);
-                if (clearForBrowser)
-                {
-                    using var existingBase = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
-                    if (existingBase == null) continue;
-
-                    if (existingBase.GetValue("DnsOverHttpsMode") != null)
-                    {
-                        existingBase.DeleteValue("DnsOverHttpsMode", throwOnMissingValue: false);
-                        changed = true;
-                    }
-                    if (existingBase.GetValue("QuicAllowed") != null)
-                    {
-                        existingBase.DeleteValue("QuicAllowed", throwOnMissingValue: false);
-                        changed = true;
-                    }
-
-                    using var existingBlock = existingBase.OpenSubKey("URLBlocklist", writable: false);
-                    if (existingBlock != null)
-                    {
-                        existingBlock.Dispose();
-                        existingBase.DeleteSubKeyTree("URLBlocklist", throwOnMissingSubKey: false);
-                        changed = true;
-                    }
-
-                    continue;
-                }
-
-                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
-                if (baseKey == null) continue;
-
-                // Force the system resolver and disable QUIC only while actively enforcing
-                // OS-level blocks for this browser so normal browsing/HTTP3/DoH is unaffected.
-                changed |= SetStringIfChanged(baseKey, "DnsOverHttpsMode", "off");
-                changed |= SetDWordIfChanged(baseKey, "QuicAllowed", 0);
-
-                using var blockKey = baseKey.CreateSubKey("URLBlocklist");
-                if (blockKey == null) continue;
-
-                var existingNames = blockKey.GetValueNames();
-                var matches = existingNames.Length == patterns.Count;
-                if (matches)
-                {
-                    for (var i = 0; i < patterns.Count; i++)
-                    {
-                        if (!string.Equals(blockKey.GetValue((i + 1).ToString()) as string, patterns[i], StringComparison.Ordinal))
-                        {
-                            matches = false;
-                            break;
-                        }
-                    }
-                }
-
-                if (!matches)
-                {
-                    foreach (var valName in existingNames)
-                    {
-                        blockKey.DeleteValue(valName, false);
-                    }
-
-                    for (var i = 0; i < patterns.Count; i++)
-                    {
-                        blockKey.SetValue((i + 1).ToString(), patterns[i], RegistryValueKind.String);
-                    }
-
-                    changed = true;
-                }
+                changed |= ApplyChromiumTarget(
+                    rootKey,
+                    hiveLabel,
+                    store,
+                    basePath,
+                    browserKey,
+                    filteringActive,
+                    chromiumBlockPatterns,
+                    chromiumAllowPatterns,
+                    options);
             }
             catch (Exception ex)
             {
-                Logger?.LogDebug(ex, "ApplyUrlBlocklist failed for {Path}", basePath);
+                chromiumOk = false;
+                errors.Add($"{browserKey}: {ex.Message}");
+                Logger?.LogWarning(ex, "ApplyUrlBlocklistDetailed failed for {Path}", basePath);
             }
         }
 
-        // 2. Apply to Mozilla Firefox (WebsiteFilter + DoH off only while actively enforcing)
+        // 2. Apply to Mozilla Firefox (WebsiteFilter\Block & Allow as numbered REG_SZ subkeys)
         try
         {
-            var ffPatterns = rawUrls
-                .SelectMany(ToFirefoxPatterns)
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            var clearFirefox = ffPatterns.Length == 0 || IsBrowserConnected(connectedExtensionBrowsers, "firefox");
-            if (clearFirefox)
-            {
-                using var ffBase = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Mozilla\Firefox", writable: true);
-                if (ffBase != null)
-                {
-                    if (ffBase.GetValue("DNSOverHTTPS") != null)
-                    {
-                        ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
-                        changed = true;
-                    }
-
-                    using var existingDoh = ffBase.OpenSubKey("DNSOverHTTPS", writable: false);
-                    if (existingDoh != null)
-                    {
-                        existingDoh.Dispose();
-                        ffBase.DeleteSubKeyTree("DNSOverHTTPS", throwOnMissingSubKey: false);
-                        changed = true;
-                    }
-
-                    using var existingFilter = ffBase.OpenSubKey("WebsiteFilter", writable: false);
-                    if (existingFilter != null)
-                    {
-                        existingFilter.Dispose();
-                        ffBase.DeleteSubKeyTree("WebsiteFilter", throwOnMissingSubKey: false);
-                        changed = true;
-                    }
-                }
-            }
-            else
-            {
-                using var ffBase = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox");
-                if (ffBase != null)
-                {
-                    // Mozilla's policy schema maps DNSOverHTTPS to an object subkey with
-                    // Enabled=0 and Locked=1 (REG_DWORD); a top-level value is ignored.
-                    if (ffBase.GetValue("DNSOverHTTPS") != null)
-                    {
-                        ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
-                        changed = true;
-                    }
-
-                    using var dohKey = ffBase.CreateSubKey("DNSOverHTTPS");
-                    if (dohKey != null)
-                    {
-                        changed |= SetDWordIfChanged(dohKey, "Enabled", 0);
-                        changed |= SetDWordIfChanged(dohKey, "Locked", 1);
-                    }
-
-                    using var filterKey = ffBase.CreateSubKey("WebsiteFilter");
-                    if (filterKey != null)
-                    {
-                        var existing = filterKey.GetValue("Block") as string[];
-                        if (existing is null || !existing.SequenceEqual(ffPatterns, StringComparer.Ordinal))
-                        {
-                            filterKey.SetValue("Block", ffPatterns, RegistryValueKind.MultiString);
-                            changed = true;
-                        }
-                    }
-                }
-            }
+            changed |= ApplyFirefoxTarget(
+                rootKey,
+                hiveLabel,
+                store,
+                filteringActive,
+                firefoxBlockPatterns,
+                firefoxAllowPatterns);
         }
         catch (Exception ex)
         {
-            Logger?.LogDebug(ex, "ApplyUrlBlocklist failed for Firefox");
+            firefoxOk = false;
+            errors.Add($"firefox: {ex.Message}");
+            Logger?.LogWarning(ex, "ApplyUrlBlocklistDetailed failed for Firefox");
         }
 
-        // Notify running Chromium browsers to reload machine Group Policy only when changed.
-        if (changed)
+        if (changed && rootKeyOverride is null)
         {
             TryRefreshPolicy();
         }
+
+        return new BrowserPolicyApplyResult(
+            ChromiumOk: chromiumOk,
+            FirefoxOk: firefoxOk,
+            ErrorSummary: errors.Count > 0 ? string.Join("; ", errors) : null);
+    }
+
+    private static bool ApplyChromiumTarget(
+        RegistryKey rootKey,
+        string hiveLabel,
+        PolicyOwnershipStore store,
+        string basePath,
+        string browserKey,
+        bool filteringActive,
+        IReadOnlyList<string> blockPatterns,
+        IReadOnlyList<string> allowPatterns,
+        BrowserPolicyOptions options)
+    {
+        var changed = false;
+        var isEdge = string.Equals(browserKey, "edge", StringComparison.OrdinalIgnoreCase);
+        var isBrave = string.Equals(browserKey, "brave", StringComparison.OrdinalIgnoreCase);
+
+        if (!filteringActive)
+        {
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "DnsOverHttpsMode"), rootKey, basePath, "DnsOverHttpsMode");
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "QuicAllowed"), rootKey, basePath, "QuicAllowed");
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "IncognitoModeAvailability"), rootKey, basePath, "IncognitoModeAvailability");
+            if (isEdge)
+            {
+                changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "InPrivateModeAvailability"), rootKey, basePath, "InPrivateModeAvailability");
+            }
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "BrowserGuestModeEnabled"), rootKey, basePath, "BrowserGuestModeEnabled");
+            if (isBrave)
+            {
+                changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "TorDisabled"), rootKey, basePath, "TorDisabled");
+            }
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{basePath}\URLBlocklist"), rootKey, $@"{basePath}\URLBlocklist");
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{basePath}\URLAllowlist"), rootKey, $@"{basePath}\URLAllowlist");
+        }
+        else
+        {
+            using var existingBase = rootKey.OpenSubKey(basePath, writable: false);
+            store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "DnsOverHttpsMode"), existingBase, "DnsOverHttpsMode");
+            store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "QuicAllowed"), existingBase, "QuicAllowed");
+            store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "IncognitoModeAvailability"), existingBase, "IncognitoModeAvailability");
+            if (isEdge)
+            {
+                store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "InPrivateModeAvailability"), existingBase, "InPrivateModeAvailability");
+            }
+            store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "BrowserGuestModeEnabled"), existingBase, "BrowserGuestModeEnabled");
+            if (isBrave)
+            {
+                store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "TorDisabled"), existingBase, "TorDisabled");
+            }
+            existingBase?.Dispose();
+
+            store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{basePath}\URLBlocklist"), rootKey, $@"{basePath}\URLBlocklist");
+            if (allowPatterns.Count > 0)
+            {
+                store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{basePath}\URLAllowlist"), rootKey, $@"{basePath}\URLAllowlist");
+            }
+
+            using var baseKey = rootKey.CreateSubKey(basePath);
+            if (baseKey is null)
+            {
+                throw new InvalidOperationException($"Could not open/create registry key {hiveLabel}\\{basePath}");
+            }
+
+            // Force system resolver + disable QUIC + browser loophole lockdown while active.
+            changed |= SetStringIfChanged(baseKey, "DnsOverHttpsMode", "off");
+            changed |= SetDWordIfChanged(baseKey, "QuicAllowed", 0);
+            changed |= SetDWordIfChanged(baseKey, "IncognitoModeAvailability", 1);
+            if (isEdge)
+            {
+                changed |= SetDWordIfChanged(baseKey, "InPrivateModeAvailability", 1);
+            }
+            changed |= SetDWordIfChanged(baseKey, "BrowserGuestModeEnabled", 0);
+            if (isBrave)
+            {
+                changed |= SetDWordIfChanged(baseKey, "TorDisabled", 1);
+            }
+
+            changed |= SyncNumberedStringSubKey(baseKey, "URLBlocklist", blockPatterns);
+            if (allowPatterns.Count > 0)
+            {
+                changed |= SyncNumberedStringSubKey(baseKey, "URLAllowlist", allowPatterns);
+            }
+            else
+            {
+                changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{basePath}\URLAllowlist"), rootKey, $@"{basePath}\URLAllowlist");
+            }
+        }
+
+        // ExtensionInstallBlocklist (managed independently by blockOtherExtensions flag)
+        var extBlockPath = $@"{basePath}\ExtensionInstallBlocklist";
+        var extAllowPath = $@"{basePath}\ExtensionInstallAllowlist";
+        var extId = isEdge ? (options.EdgeExtensionId ?? options.ChromiumExtensionId) : options.ChromiumExtensionId;
+        var validExtId = IsValidChromiumExtensionId(extId) ? extId!.Trim() : null;
+
+        if (options.BlockOtherExtensions)
+        {
+            store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, extBlockPath), rootKey, extBlockPath);
+            using var baseKey = rootKey.CreateSubKey(basePath);
+            if (baseKey is not null)
+            {
+                changed |= SyncNumberedStringSubKey(baseKey, "ExtensionInstallBlocklist", new[] { "*" });
+                if (validExtId is not null)
+                {
+                    store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, extAllowPath), rootKey, extAllowPath);
+                    changed |= EnsureValueInNumberedSubKey(baseKey, "ExtensionInstallAllowlist", validExtId);
+                }
+            }
+        }
+        else
+        {
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, extBlockPath), rootKey, extBlockPath);
+        }
+
+        return changed;
+    }
+
+    private static bool EnsureValueInNumberedSubKey(RegistryKey parentKey, string subKeyName, string value)
+    {
+        using var subKey = parentKey.CreateSubKey(subKeyName);
+        if (subKey is null) return false;
+
+        var existingNames = subKey.GetValueNames();
+        var maxIdx = 0;
+        foreach (var name in existingNames)
+        {
+            if (string.Equals(subKey.GetValue(name) as string, value, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (int.TryParse(name, out var idx) && idx > maxIdx)
+            {
+                maxIdx = idx;
+            }
+        }
+
+        subKey.SetValue((maxIdx + 1).ToString(), value, RegistryValueKind.String);
+        return true;
+    }
+
+    private static bool ApplyFirefoxTarget(
+        RegistryKey rootKey,
+        string hiveLabel,
+        PolicyOwnershipStore store,
+        bool filteringActive,
+        IReadOnlyList<string> blockPatterns,
+        IReadOnlyList<string> allowPatterns)
+    {
+        var changed = false;
+        var dohSubKeyPath = $@"{FirefoxPolicyPath}\{FirefoxDohSubKeyName}";
+        var filterSubKeyPath = $@"{FirefoxPolicyPath}\{FirefoxWebsiteFilterSubKeyName}";
+
+        if (!filteringActive)
+        {
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, FirefoxPolicyPath, "DNSOverHTTPS"), rootKey, FirefoxPolicyPath, "DNSOverHTTPS");
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, dohSubKeyPath), rootKey, dohSubKeyPath);
+            changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, FirefoxPolicyPath, "DisablePrivateBrowsing"), rootKey, FirefoxPolicyPath, "DisablePrivateBrowsing");
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{filterSubKeyPath}\Block"), rootKey, $@"{filterSubKeyPath}\Block");
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{filterSubKeyPath}\Allow"), rootKey, $@"{filterSubKeyPath}\Allow");
+
+            // Remove empty WebsiteFilter container only if no values or subkeys remain.
+            using var filterCheck = rootKey.OpenSubKey(filterSubKeyPath, writable: false);
+            if (filterCheck is not null && filterCheck.ValueCount == 0 && filterCheck.SubKeyCount == 0)
+            {
+                filterCheck.Dispose();
+                rootKey.DeleteSubKey(filterSubKeyPath, throwOnMissingSubKey: false);
+                changed = true;
+            }
+
+            return changed;
+        }
+
+        using var existingBase = rootKey.OpenSubKey(FirefoxPolicyPath, writable: false);
+        store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, FirefoxPolicyPath, "DNSOverHTTPS"), existingBase, "DNSOverHTTPS");
+        store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, FirefoxPolicyPath, "DisablePrivateBrowsing"), existingBase, "DisablePrivateBrowsing");
+        existingBase?.Dispose();
+
+        store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, dohSubKeyPath), rootKey, dohSubKeyPath);
+        store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{filterSubKeyPath}\Block"), rootKey, $@"{filterSubKeyPath}\Block");
+        if (allowPatterns.Count > 0)
+        {
+            store.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{filterSubKeyPath}\Allow"), rootKey, $@"{filterSubKeyPath}\Allow");
+        }
+
+        using var ffBase = rootKey.CreateSubKey(FirefoxPolicyPath);
+        if (ffBase is null)
+        {
+            throw new InvalidOperationException($"Could not open/create registry key {hiveLabel}\\{FirefoxPolicyPath}");
+        }
+
+        // Mozilla's policy schema maps DNSOverHTTPS to an object subkey with Enabled=0 and Locked=1.
+        if (ffBase.GetValue("DNSOverHTTPS") is not null)
+        {
+            ffBase.DeleteValue("DNSOverHTTPS", throwOnMissingValue: false);
+            changed = true;
+        }
+
+        using (var dohKey = ffBase.CreateSubKey(FirefoxDohSubKeyName))
+        {
+            if (dohKey is not null)
+            {
+                changed |= SetDWordIfChanged(dohKey, "Enabled", 0);
+                changed |= SetDWordIfChanged(dohKey, "Locked", 1);
+            }
+        }
+
+        changed |= SetDWordIfChanged(ffBase, "DisablePrivateBrowsing", 1);
+        changed |= WriteFirefoxWebsiteFilter(ffBase, blockPatterns, allowPatterns);
+
+        if (allowPatterns.Count == 0)
+        {
+            changed |= store.RestoreAndReleaseSubKey(PolicyOwnershipStore.MakeSubKeyKey(hiveLabel, $@"{filterSubKeyPath}\Allow"), rootKey, $@"{filterSubKeyPath}\Allow");
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Writes Firefox <c>WebsiteFilter\Block</c> and <c>WebsiteFilter\Allow</c> as subkeys
+    /// with numbered <c>REG_SZ</c> values (<c>"1"</c>, <c>"2"</c>, ...), capped at 1000 entries,
+    /// and deletes any legacy <c>REG_MULTI_SZ</c> values directly under <c>WebsiteFilter</c>.
+    /// </summary>
+    public static bool WriteFirefoxWebsiteFilter(
+        RegistryKey ffBaseKey,
+        IReadOnlyList<string> blockPatterns,
+        IReadOnlyList<string> allowPatterns)
+    {
+        var cappedBlock = (blockPatterns ?? Array.Empty<string>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(FirefoxMaxFilterEntries)
+            .ToList();
+        var cappedAllow = (allowPatterns ?? Array.Empty<string>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(FirefoxMaxFilterEntries)
+            .ToList();
+
+        var changed = false;
+        using var existingFilter = ffBaseKey.OpenSubKey(FirefoxWebsiteFilterSubKeyName, writable: true);
+        if (existingFilter is not null)
+        {
+            // Clean up legacy REG_MULTI_SZ Block/Allow values directly under WebsiteFilter.
+            if (existingFilter.GetValue("Block") is not null)
+            {
+                existingFilter.DeleteValue("Block", throwOnMissingValue: false);
+                changed = true;
+            }
+            if (existingFilter.GetValue("Allow") is not null)
+            {
+                existingFilter.DeleteValue("Allow", throwOnMissingValue: false);
+                changed = true;
+            }
+
+            if (cappedBlock.Count == 0 && cappedAllow.Count == 0)
+            {
+                changed |= SyncNumberedStringSubKey(existingFilter, "Block", Array.Empty<string>());
+                changed |= SyncNumberedStringSubKey(existingFilter, "Allow", Array.Empty<string>());
+                if (existingFilter.ValueCount == 0 && existingFilter.SubKeyCount == 0)
+                {
+                    existingFilter.Dispose();
+                    ffBaseKey.DeleteSubKey(FirefoxWebsiteFilterSubKeyName, throwOnMissingSubKey: false);
+                    return true;
+                }
+                return changed;
+            }
+        }
+        else if (cappedBlock.Count == 0 && cappedAllow.Count == 0)
+        {
+            return false;
+        }
+
+        using var filterKey = ffBaseKey.CreateSubKey(FirefoxWebsiteFilterSubKeyName);
+        if (filterKey is null)
+        {
+            return changed;
+        }
+
+        if (filterKey.GetValue("Block") is not null)
+        {
+            filterKey.DeleteValue("Block", throwOnMissingValue: false);
+            changed = true;
+        }
+        if (filterKey.GetValue("Allow") is not null)
+        {
+            filterKey.DeleteValue("Allow", throwOnMissingValue: false);
+            changed = true;
+        }
+
+        changed |= SyncNumberedStringSubKey(filterKey, "Block", cappedBlock);
+        changed |= SyncNumberedStringSubKey(filterKey, "Allow", cappedAllow);
+        return changed;
     }
 
     private static void TryRefreshPolicy()
@@ -339,45 +655,73 @@ public static class BrowserPolicyManager
     }
 
     /// <summary>
-    /// Chromium URLBlocklist grammar (components/url_matcher/url_util.cc, verified in
-    /// source 2026-11-14): a BARE host sets match_subdomains=true (host + ALL subdomains),
-    /// while a LEADING DOT sets match_subdomains=false → HOST_EQUALS (exact host only).
-    /// So parent-typed domains emit dot-prefixed exact patterns for the apex and the
-    /// canonical www host — blocking youtube.com must not take down music.youtube.com.
-    /// Path entries (youtube.com/shorts) intentionally keep bare-host subtree matching.
+    /// Chromium URLBlocklist grammar (components/url_matcher/url_util.cc):
+    /// a BARE host sets match_subdomains=true (host + ALL subdomains), while a
+    /// LEADING DOT sets match_subdomains=false (exact host only).
     /// </summary>
-    public static IReadOnlyList<string> ToBrowserPatterns(string raw)
+    public static IReadOnlyList<string> ToBrowserPatterns(string raw) =>
+        ToBrowserPatterns(raw, exactHost: false);
+
+    public static IReadOnlyList<string> ToBrowserPatterns(string raw, bool exactHost)
     {
         var s = ToBrowserPattern(raw);
         if (string.IsNullOrWhiteSpace(s)) return Array.Empty<string>();
         if (!s.Contains('/'))
         {
+            if (!exactHost)
+            {
+                return new[] { s };
+            }
+
             return s.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
                 ? new[] { "." + s }
                 : new[] { "." + s, ".www." + s };
         }
+
+        if (s.Contains('?'))
+        {
+            return new[] { s };
+        }
+
         return s.EndsWith("/*", StringComparison.Ordinal) ? new[] { s } : new[] { s, s + "/*" };
     }
 
     /// <summary>
-    /// Firefox WebsiteFilter\Block requires WebExtension Match Patterns:
-    /// *://host/*, *://www.host/* for domains, and *://host/path* for path rules.
+    /// Firefox WebsiteFilter match patterns:
+    /// whole-site emits <c>*://*.host/*</c> and <c>*://host/*</c>;
+    /// exact-host emits <c>*://host/*</c> and <c>*://www.host/*</c>.
     /// </summary>
-    public static IReadOnlyList<string> ToFirefoxPatterns(string raw)
+    public static IReadOnlyList<string> ToFirefoxPatterns(string raw) =>
+        ToFirefoxPatterns(raw, exactHost: false);
+
+    public static IReadOnlyList<string> ToFirefoxPatterns(string raw, bool exactHost)
     {
         var s = ToBrowserPattern(raw);
         if (string.IsNullOrWhiteSpace(s)) return Array.Empty<string>();
         if (!s.Contains('/'))
         {
+            if (exactHost)
+            {
+                return s.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+                    ? new[] { $"*://{s}/*" }
+                    : new[] { $"*://{s}/*", $"*://www.{s}/*" };
+            }
+
             return s.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
                 ? new[] { $"*://{s}/*" }
-                : new[] { $"*://{s}/*", $"*://www.{s}/*" };
+                : new[] { $"*://*.{s}/*", $"*://{s}/*" };
         }
-        return s.EndsWith("*", StringComparison.Ordinal)
+
+        return (s.EndsWith("*", StringComparison.Ordinal) || s.Contains('?'))
             ? new[] { $"*://{s}" }
             : new[] { $"*://{s}*" };
     }
 
+    /// <summary>
+    /// Normalizes a site/URL entry for browser policies: strips scheme and leading wildcards,
+    /// lowercases ONLY the hostname segment (before the first <c>/</c> or <c>?</c>), and
+    /// preserves path and query case verbatim.
+    /// </summary>
     public static string ToBrowserPattern(string raw)
     {
         var s = raw.Trim();
@@ -389,28 +733,39 @@ public static class BrowserPolicyManager
         s = s.TrimStart('*', '.', '/').TrimEnd('/');
         if (string.IsNullOrWhiteSpace(s)) return "";
 
-        // Patterns land in HKLM policies; keep them canonical lowercase like every
-        // other site rule surface (hosts, tab rules, the phone's normalizer).
-        return s.ToLowerInvariant();
+        var splitIdx = s.IndexOfAny(['/', '?']);
+        if (splitIdx < 0)
+        {
+            return s.TrimEnd('.').ToLowerInvariant();
+        }
+
+        var host = s[..splitIdx].TrimEnd('.').ToLowerInvariant();
+        var rest = s[splitIdx..];
+        if (string.IsNullOrEmpty(host)) return "";
+        return host + rest;
     }
 
     /// <summary>
-    /// Builds the per-tab rule set for the session agent's real-time UIA tab-close
-    /// enforcement, in three groups: parent-typed domains are EXACT (host equality,
-    /// www-canonical — the agent must not suffix-walk them); curated category lists
-    /// stay whole-domain rules (subdomains covered by the agent's suffix walk);
-    /// parent-typed path entries keep their host/prefix prefix matching.
+    /// Builds the per-tab rule set for real-time tab enforcement, separating exact-host
+    /// custom domains, subdomain-walking domains, and case-preserving path entries.
     /// </summary>
     public static (IReadOnlyList<string> ExactDomains, IReadOnlyList<string> Domains, IReadOnlyList<string> Paths)
-        BuildTabRules(IEnumerable<string> customEntries, IEnumerable<string> categoryDomains)
+        BuildTabRules(IEnumerable<string> customEntries, IEnumerable<string> categoryDomains) =>
+        BuildTabRules(customEntries, wholeSiteEntries: Array.Empty<string>(), categoryDomains);
+
+    public static (IReadOnlyList<string> ExactDomains, IReadOnlyList<string> Domains, IReadOnlyList<string> Paths)
+        BuildTabRules(
+            IEnumerable<string> exactEntries,
+            IEnumerable<string> wholeSiteEntries,
+            IEnumerable<string> categoryDomains)
     {
         var exactDomains = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         var domains = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         var paths = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var raw in customEntries ?? Enumerable.Empty<string>())
+        void AddEntry(string raw, bool exactHost)
         {
-            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (string.IsNullOrWhiteSpace(raw)) return;
             var entry = raw.Trim();
             if (entry.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) entry = entry[7..];
             else if (entry.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) entry = entry[8..];
@@ -420,18 +775,30 @@ public static class BrowserPolicyManager
             var q = prefix.IndexOf('?');
             if (q >= 0) prefix = prefix[..q];
             if (prefix.Length <= 1) prefix = "";
-            if (host.Length == 0 || host.Length > 253 || host.Contains("..", StringComparison.Ordinal)) continue;
-            if (!HostCharsValid(host)) continue;
+            if (host.Length == 0 || host.Length > 253 || host.Contains("..", StringComparison.Ordinal)) return;
+            if (!HostCharsValid(host)) return;
             if (prefix.Length > 0)
             {
-                // Path entries keep prefix matching (their intent is a subtree, not a site);
-                // the agent's path rules still walk subdomains for these.
                 paths.Add(host + prefix);
             }
-            else
+            else if (exactHost)
             {
                 exactDomains.Add(host);
             }
+            else
+            {
+                domains.Add(host);
+            }
+        }
+
+        foreach (var raw in exactEntries ?? Enumerable.Empty<string>())
+        {
+            AddEntry(raw, exactHost: true);
+        }
+
+        foreach (var raw in wholeSiteEntries ?? Enumerable.Empty<string>())
+        {
+            AddEntry(raw, exactHost: false);
         }
 
         foreach (var raw in categoryDomains ?? Enumerable.Empty<string>())
@@ -474,59 +841,133 @@ public static class BrowserPolicyManager
     }
 
     /// <summary>
-    /// Enforces or clears Google SafeSearch (<c>ForceGoogleSafeSearch = 1</c>) and YouTube
+    /// Enforces or restores Google SafeSearch (<c>ForceGoogleSafeSearch = 1</c>) and YouTube
     /// Restricted Mode (<c>ForceYouTubeRestrict = 1</c>) across Chromium-based browsers
-    /// (Chrome, Edge, Brave, Opera, Vivaldi) in HKLM\SOFTWARE\Policies, then refreshes policy.
+    /// using <see cref="PolicyOwnershipStore"/>. Returns true when all targets succeeded.
     /// </summary>
-    public static void ApplySafeSearchPolicies(bool enabled)
+    public static bool ApplySafeSearchPolicies(
+        bool enabled,
+        RegistryKey? rootKeyOverride = null,
+        string hiveLabel = "HKLM",
+        PolicyOwnershipStore? ownershipStoreOverride = null)
     {
+        var rootKey = rootKeyOverride ?? Registry.LocalMachine;
+        var store = ownershipStoreOverride ?? OwnershipStore;
         var changed = false;
+        var ok = true;
+
         foreach (var basePath in ChromiumPolicyPaths)
         {
             try
             {
                 if (enabled)
                 {
-                    using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
-                    if (baseKey == null) continue;
+                    using var existing = rootKey.OpenSubKey(basePath, writable: false);
+                    store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "ForceGoogleSafeSearch"), existing, "ForceGoogleSafeSearch");
+                    store.SaveValueBaselineIfUnowned(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "ForceYouTubeRestrict"), existing, "ForceYouTubeRestrict");
+                    existing?.Dispose();
+
+                    using var baseKey = rootKey.CreateSubKey(basePath);
+                    if (baseKey is null) continue;
                     changed |= SetDWordIfChanged(baseKey, "ForceGoogleSafeSearch", 1);
                     changed |= SetDWordIfChanged(baseKey, "ForceYouTubeRestrict", 1);
                 }
                 else
                 {
-                    using var baseKey = Registry.LocalMachine.OpenSubKey(basePath, writable: true);
-                    if (baseKey == null) continue;
-                    if (baseKey.GetValue("ForceGoogleSafeSearch") != null)
-                    {
-                        baseKey.DeleteValue("ForceGoogleSafeSearch", throwOnMissingValue: false);
-                        changed = true;
-                    }
-                    if (baseKey.GetValue("ForceYouTubeRestrict") != null)
-                    {
-                        baseKey.DeleteValue("ForceYouTubeRestrict", throwOnMissingValue: false);
-                        changed = true;
-                    }
+                    changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "ForceGoogleSafeSearch"), rootKey, basePath, "ForceGoogleSafeSearch");
+                    changed |= store.RestoreAndReleaseValue(PolicyOwnershipStore.MakeValueKey(hiveLabel, basePath, "ForceYouTubeRestrict"), rootKey, basePath, "ForceYouTubeRestrict");
                 }
             }
             catch (Exception ex)
             {
-                Logger?.LogDebug(ex, "ApplySafeSearchPolicies failed for {Path}", basePath);
+                ok = false;
+                Logger?.LogWarning(ex, "ApplySafeSearchPolicies failed for {Path}", basePath);
             }
         }
 
-        if (changed)
+        if (changed && rootKeyOverride is null)
         {
             TryRefreshPolicy();
         }
+
+        return ok;
     }
 
-    public const string NativeMessagingHostName = "com.guardpulse.laptop.host";
+    /// <summary>Validates that a string is a 32-character Chromium extension ID and not the dead legacy loopback ID.</summary>
+    public static bool IsValidChromiumExtensionId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        var trimmed = id.Trim();
+        if (trimmed.Length != 32) return false;
+        if (string.Equals(trimmed, LegacyLoopbackExtensionId, StringComparison.OrdinalIgnoreCase)) return false;
+        foreach (var ch in trimmed)
+        {
+            if (ch is < 'a' or > 'p') return false;
+        }
+        return true;
+    }
+
+    /// <summary>Validates that an extension update URL is a non-loopback HTTPS URL.</summary>
+    public static bool IsValidUpdateUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        if (uri.IsLoopback) return false;
+        if (string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
 
     /// <summary>
-    /// Applies browser extension force-install, native messaging allowlist, and anti-bypass
-    /// hardening policies (incognito/InPrivate/guest/DevTools/Brave VPN) across Chromium
-    /// browsers and writes Firefox <c>policies.json</c> when a Firefox extension ID is supplied.
-    /// Safe to call with null/empty extension IDs (leaves URLBlocklist untouched).
+    /// Attempts to read a real, non-legacy Chromium extension ID from the installed
+    /// <c>com.guardpulse.laptop.host.chrome.json</c> Native Messaging manifest.
+    /// </summary>
+    public static string? TryReadInstalledChromiumExtensionId(string? baseDirectory = null)
+    {
+        try
+        {
+            var dir = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
+            var manifestPath = Path.Combine(dir, "com.guardpulse.laptop.host.chrome.json");
+            if (!File.Exists(manifestPath))
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            if (!doc.RootElement.TryGetProperty("allowed_origins", out var origins) || origins.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var originEl in origins.EnumerateArray())
+            {
+                if (originEl.ValueKind != JsonValueKind.String) continue;
+                var origin = originEl.GetString() ?? "";
+                const string prefix = "chrome-extension://";
+                if (!origin.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                var id = origin[prefix.Length..].TrimEnd('/');
+                if (IsValidChromiumExtensionId(id))
+                {
+                    return id;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger?.LogDebug(ex, "TryReadInstalledChromiumExtensionId failed");
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Applies browser extension force-install and native messaging allowlist policies across
+    /// Chromium browsers (and Firefox <c>policies.json</c>) only when valid, non-legacy,
+    /// non-loopback extension IDs/update URLs are supplied.
     /// </summary>
     public static void ApplyExtensionPolicies(
         string? chromiumExtensionId,
@@ -543,59 +984,62 @@ public static class BrowserPolicyManager
             ? "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
             : edgeUpdateUrl.Trim();
 
+        var validChromeId = IsValidChromiumExtensionId(chromiumExtensionId) ? chromiumExtensionId!.Trim() : null;
+        var validEdgeId = IsValidChromiumExtensionId(edgeExtensionId) ? edgeExtensionId!.Trim() : validChromeId;
+        var chromeUrlOk = IsValidUpdateUrl(defaultChromiumUpdateUrl);
+        var edgeUrlOk = IsValidUpdateUrl(defaultEdgeUpdateUrl);
+        var changed = false;
+
         foreach (var basePath in ChromiumPolicyPaths)
         {
             try
             {
-                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
-                if (baseKey == null) continue;
-
                 var isEdge = basePath.Contains("Microsoft\\Edge", StringComparison.OrdinalIgnoreCase);
-                var isBrave = basePath.Contains("BraveSoftware", StringComparison.OrdinalIgnoreCase);
-                var extId = isEdge ? (edgeExtensionId ?? chromiumExtensionId) : chromiumExtensionId;
+                var extId = isEdge ? validEdgeId : validChromeId;
                 var updateUrl = isEdge ? defaultEdgeUpdateUrl : defaultChromiumUpdateUrl;
+                var urlOk = isEdge ? edgeUrlOk : chromeUrlOk;
 
-                // Anti-bypass browser hardening
-                baseKey.SetValue("IncognitoModeAvailability", 1, RegistryValueKind.DWord);
-                if (isEdge)
+                if (extId is null || !urlOk)
                 {
-                    baseKey.SetValue("InPrivateModeAvailability", 1, RegistryValueKind.DWord);
+                    continue;
                 }
 
-                baseKey.SetValue("BrowserGuestModeEnabled", 0, RegistryValueKind.DWord);
-                baseKey.SetValue("DeveloperToolsAvailability", 2, RegistryValueKind.DWord);
-                if (isBrave)
-                {
-                    baseKey.SetValue("BraveVPNDisabled", 1, RegistryValueKind.DWord);
-                }
+                using var baseKey = Registry.LocalMachine.CreateSubKey(basePath);
+                if (baseKey is null) continue;
 
                 // Native Messaging host allowlist
                 using (var nmKey = baseKey.CreateSubKey("NativeMessagingAllowlist"))
                 {
-                    nmKey?.SetValue("1", NativeMessagingHostName, RegistryValueKind.String);
+                    if (nmKey is not null)
+                    {
+                        changed |= SetStringIfChanged(nmKey, "1", NativeMessagingHostName);
+                    }
                 }
 
-                // ExtensionInstallForcelist
-                if (!string.IsNullOrWhiteSpace(extId))
-                {
-                    using var forceKey = baseKey.CreateSubKey("ExtensionInstallForcelist");
-                    forceKey?.SetValue("1", $"{extId.Trim()};{updateUrl}", RegistryValueKind.String);
-                }
+                // Track ownership before writing ExtensionInstallForcelist.
+                var forcePath = $@"{basePath}\ExtensionInstallForcelist";
+                OwnershipStore.SaveSubKeyBaselineIfUnowned(PolicyOwnershipStore.MakeSubKeyKey("HKLM", forcePath), Registry.LocalMachine, forcePath);
+                changed |= EnsureValueInNumberedSubKey(baseKey, "ExtensionInstallForcelist", $"{extId};{updateUrl}");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Logger?.LogDebug(ex, "ApplyExtensionPolicies failed for {Path}", basePath);
+            }
         }
 
-        // Firefox enterprise policies.json helper
-        ApplyFirefoxPoliciesJson(firefoxExtensionId, firefoxInstallUrl);
-
-        try
+        // Firefox enterprise policies.json helper only when a real install URL is configured.
+        if (!string.IsNullOrWhiteSpace(firefoxExtensionId) && IsValidUpdateUrl(firefoxInstallUrl))
         {
-            NativeMethods.RefreshPolicyEx(true, NativeMethods.RP_FORCE);
+            ApplyFirefoxPoliciesJson(firefoxExtensionId.Trim(), firefoxInstallUrl!.Trim());
         }
-        catch { }
+
+        if (changed)
+        {
+            TryRefreshPolicy();
+        }
     }
 
-    private static void ApplyFirefoxPoliciesJson(string? firefoxExtensionId, string? firefoxInstallUrl)
+    private static void ApplyFirefoxPoliciesJson(string firefoxExtensionId, string firefoxInstallUrl)
     {
         try
         {
@@ -607,31 +1051,15 @@ public static class BrowserPolicyManager
 
             var policies = new JsonObject
             {
-                ["DisablePrivateBrowsing"] = true,
-                ["DisableDeveloperTools"] = true,
-                ["DNSOverHTTPS"] = new JsonObject
+                ["ExtensionSettings"] = new JsonObject
                 {
-                    ["Enabled"] = false,
-                    ["Locked"] = true,
+                    [firefoxExtensionId] = new JsonObject
+                    {
+                        ["installation_mode"] = "force_installed",
+                        ["install_url"] = firefoxInstallUrl,
+                    },
                 },
             };
-
-            if (!string.IsNullOrWhiteSpace(firefoxExtensionId))
-            {
-                var settings = new JsonObject
-                {
-                    ["installation_mode"] = "force_installed",
-                };
-                if (!string.IsNullOrWhiteSpace(firefoxInstallUrl))
-                {
-                    settings["install_url"] = firefoxInstallUrl.Trim();
-                }
-
-                policies["ExtensionSettings"] = new JsonObject
-                {
-                    [firefoxExtensionId.Trim()] = settings,
-                };
-            }
 
             var root = new JsonObject { ["policies"] = policies };
             var json = root.ToJsonString(ServiceJsonContext.RelaxedOptions);
@@ -648,9 +1076,9 @@ public static class BrowserPolicyManager
                 GuardPulse.Agent.Core.AtomicFile.WriteAllText(Path.Combine(dir, "policies.json"), json);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // best-effort Firefox policy deployment
+            Logger?.LogDebug(ex, "ApplyFirefoxPoliciesJson failed");
         }
     }
 
