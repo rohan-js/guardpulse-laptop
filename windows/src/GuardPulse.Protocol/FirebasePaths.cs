@@ -79,6 +79,8 @@ public static class FirebasePaths
 
     public static string DeviceControlV2Bonus(string deviceId) => $"devices/{deviceId}/control/v2/bonus";
 
+    public static string DeviceControlV2InstantLock(string deviceId) => $"devices/{deviceId}/control/v2/instantLock";
+
     public static string DeviceControlV2Schedule(string deviceId) => $"devices/{deviceId}/control/v2/schedule";
 
     public static string DeviceControlV2Budget(string deviceId) => $"devices/{deviceId}/control/v2/budget";
@@ -89,7 +91,7 @@ public static class FirebasePaths
 
     public static string DeviceControlV2CustomBlockedDomains(string deviceId) => $"devices/{deviceId}/control/v2/customBlockedDomains";
 
-    public static string DeviceE2eeKeys(string deviceId) => $"devices/{deviceId}/e2ee/keys";
+    public static string DeviceE2eeKeys(string deviceId) => $"devices/{deviceId}/e2eeKeys";
 
     public static string UserPushTokens(string parentUid) => $"users/{parentUid}/pushTokens";
 

@@ -133,8 +133,29 @@
         </div>
         {#if gp.syncRuntime?.pipelineLatencyMs != null}
           <div class="status-row">
-            <span class="label">Latency</span>
-            <span class="chip">{gp.syncRuntime.pipelineLatencyMs} ms</span>
+            <span class="label">Pipeline Latency</span>
+            <span class="chip">
+              {gp.syncRuntime.pipelineLatencyMs} ms
+              {#if gp.syncRuntime.pipelineLatencyMs < 2000}
+                (fast)
+              {:else if gp.syncRuntime.pipelineLatencyMs < 6000}
+                (normal)
+              {:else}
+                (slow)
+              {/if}
+            </span>
+          </div>
+        {/if}
+        {#if gp.syncRuntime?.lastPolicyAppliedAt}
+          <div class="status-row">
+            <span class="label">Last Policy Apply</span>
+            <span class="small">{new Date(gp.syncRuntime.lastPolicyAppliedAt).toLocaleTimeString()}</span>
+          </div>
+        {/if}
+        {#if gp.syncRuntime?.lastError}
+          <div class="status-row">
+            <span class="label">Sync Error</span>
+            <span class="err-text small">{gp.syncRuntime.lastError}</span>
           </div>
         {/if}
         {#if gp.syncApplied?.appliedAt}
@@ -222,6 +243,17 @@
           <span class="label">Allowlist</span>
           <span class="pill" class:info={Boolean(gp.snapshot?.allowlist?.enabled)}>
             <span class="dot"></span>{gp.snapshot?.allowlist?.enabled ? 'On' : 'Off'}
+          </span>
+        </div>
+        <div class="status-row">
+          <span class="label">Browser Extension</span>
+          <span
+            class="pill"
+            class:on={gp.security?.browserExtensionConnected === true}
+            class:warn={gp.security?.browserExtensionConnected !== true}
+          >
+            <span class="dot"></span>
+            {gp.security?.browserExtensionConnected === true ? 'Connected' : 'Not Installed'}
           </span>
         </div>
         <div class="status-row">

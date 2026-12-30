@@ -158,19 +158,33 @@ data class ControlStrictFocus(
     )
 }
 
+data class ControlInstantLock(
+    val enabled: Boolean = false,
+    val until: Long = 0L,
+    val reason: String? = null
+) {
+    fun toFirebaseMap(): Map<String, Any?> = buildMap {
+        put("enabled", enabled)
+        put("until", until)
+        reason?.takeIf { it.isNotBlank() }?.let { put("reason", it) }
+    }
+}
+
 data class ControlGuardFlags(
     val safeSearch: Boolean = false,
     val blockPortableApps: Boolean = false,
     val blockUsbExecution: Boolean = false,
     val dnsProxy: Boolean = false,
-    val pomodoroMinutes: Int = 0
+    val pomodoroMinutes: Int = 0,
+    val strictBrowserGuard: Boolean = false
 ) {
     fun toFirebaseMap(): Map<String, Any?> = mapOf(
         "safeSearch" to safeSearch,
         "blockPortableApps" to blockPortableApps,
         "blockUsbExecution" to blockUsbExecution,
         "dnsProxy" to dnsProxy,
-        "pomodoroMinutes" to pomodoroMinutes
+        "pomodoroMinutes" to pomodoroMinutes,
+        "strictBrowserGuard" to strictBrowserGuard
     )
 }
 
@@ -207,6 +221,7 @@ data class ControlSnapshotV2(
     val autoModes: List<ControlAutoModeRule>? = null,
     val siteRules: Map<String, ControlSiteRule>? = null,
     val strictFocus: ControlStrictFocus? = null,
+    val instantLock: ControlInstantLock? = null,
     val guardFlags: ControlGuardFlags? = null,
     val bonus: ControlBonusGrants? = null
 ) {
@@ -247,6 +262,7 @@ data class ControlSnapshotV2(
             )
         }
         strictFocus?.let { put("strictFocus", it.toFirebaseMap()) }
+        instantLock?.let { put("instantLock", it.toFirebaseMap()) }
         guardFlags?.let { put("guardFlags", it.toFirebaseMap()) }
         bonus?.let { put("bonus", it.toFirebaseMap()) }
     }
@@ -316,6 +332,7 @@ object ControlProtocol {
         PolicyConstants.REVISION_AUTO_MODES,
         PolicyConstants.REVISION_SITE_RULES,
         PolicyConstants.REVISION_STRICT_FOCUS,
+        PolicyConstants.REVISION_INSTANT_LOCK,
         PolicyConstants.REVISION_GUARD_FLAGS,
         PolicyConstants.REVISION_BONUS
     )
@@ -410,7 +427,7 @@ object ControlProtocol {
             } else {
                 val salt = pinSnapshot.child("salt").getValue(String::class.java)?.takeIf { it.isNotBlank() }
                 val hash = pinSnapshot.child("hash").getValue(String::class.java)?.takeIf { it.isNotBlank() }
-                if (salt == null || hash == null) {
+                if (salt == null || hash == null || !salt.matches(saltShape) || !hash.matches(hashShape)) {
                     null
                 } else {
                     val version = pinSnapshot.child("version").getValue(Long::class.java)?.toInt() ?: PinHasher.LEGACY_VERSION
@@ -419,8 +436,7 @@ object ControlProtocol {
                     if (version != PinHasher.LEGACY_VERSION && version != PinHasher.CURRENT_VERSION) {
                         null
                     } else if (version == PinHasher.CURRENT_VERSION) {
-                        if (!salt.matches(saltShape) || !hash.matches(hashShape)
-                            || algorithm != PinHasher.CURRENT_ALGORITHM || iterations == null
+                        if (algorithm != PinHasher.CURRENT_ALGORITHM || iterations == null
                             || iterations !in PinHasher.MIN_V2_ITERATIONS..1_000_000) {
                             null
                         } else {
@@ -523,6 +539,7 @@ object ControlProtocol {
         val autoModes = parseAutoModes(snapshot.child("autoModes"))
         val siteRules = parseSiteRules(snapshot.child("siteRules"))
         val strictFocus = parseStrictFocus(snapshot.child("strictFocus"))
+        val instantLock = parseInstantLock(snapshot.child("instantLock"))
         val guardFlags = parseGuardFlags(snapshot.child("guardFlags"))
         val bonus = parseBonus(snapshot.child("bonus"))
         ControlSnapshotV2(
@@ -544,6 +561,7 @@ object ControlProtocol {
             autoModes = autoModes,
             siteRules = siteRules,
             strictFocus = strictFocus,
+            instantLock = instantLock,
             guardFlags = guardFlags,
             bonus = bonus
         )
@@ -686,6 +704,16 @@ object ControlProtocol {
         } catch (_: Exception) { null }
     }
 
+    private fun parseInstantLock(snapshot: DataSnapshot): ControlInstantLock? {
+        if (!snapshot.exists()) return null
+        return try {
+            val enabled = snapshot.child("enabled").getValue(Boolean::class.java) ?: false
+            val until = snapshot.child("until").getValue(Long::class.java) ?: 0L
+            val reason = snapshot.child("reason").getValue(String::class.java)?.takeIf { it.isNotBlank() }
+            ControlInstantLock(enabled, until, reason)
+        } catch (_: Exception) { null }
+    }
+
     private fun parseGuardFlags(snapshot: DataSnapshot): ControlGuardFlags? {
         if (!snapshot.exists()) return null
         return try {
@@ -697,7 +725,8 @@ object ControlProtocol {
             val pomodoroMinutes = if (rawPomodoro in 0L..240L) {
                 rawPomodoro.toInt()
             } else 0
-            ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes)
+            val strictBrowserGuard = snapshot.child("strictBrowserGuard").getValue(Boolean::class.java) ?: false
+            ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes, strictBrowserGuard)
         } catch (_: Exception) { null }
     }
 

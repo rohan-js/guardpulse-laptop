@@ -46,6 +46,8 @@ object PolicyConstants {
     const val BLOCK_REASON_SCHEDULE = "schedule"
     const val BLOCK_REASON_BUDGET = "budget"
     const val BLOCK_REASON_NOT_APPROVED = "notApproved"
+    const val BLOCK_REASON_INSTANT_LOCK = "instantLock"
+    const val BLOCK_REASON_STRICT_FOCUS = "strictFocus"
 
     const val ENFORCEMENT_DEVICE_OWNER = "deviceOwner"
     const val ENFORCEMENT_FALLBACK = "fallback"
@@ -92,6 +94,7 @@ object PolicyConstants {
     const val REVISION_AUTO_MODES = "autoModes"
     const val REVISION_SITE_RULES = "siteRules"
     const val REVISION_STRICT_FOCUS = "strictFocus"
+    const val REVISION_INSTANT_LOCK = "instantLock"
     const val REVISION_GUARD_FLAGS = "guardFlags"
     const val REVISION_BONUS = "bonus"
 

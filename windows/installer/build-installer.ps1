@@ -166,6 +166,44 @@ else {
     throw "content-blocklists not found at $BlSrc - the installer would ship without content filtering"
 }
 
+# Bundle MV3 browser extensions (Chromium + Firefox) into {app}\extension\
+$ExtSrcChromium = Join-Path $Root "extension\dist\chromium"
+$ExtSrcFirefox = Join-Path $Root "extension\dist\firefox"
+$ExtDstRoot = Join-Path $PublishDir "extension"
+if (Test-Path $ExtSrcChromium) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $ExtDstRoot "chromium") | Out-Null
+    Copy-Item -Path "$ExtSrcChromium\*" -Destination (Join-Path $ExtDstRoot "chromium") -Recurse -Force
+}
+if (Test-Path $ExtSrcFirefox) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $ExtDstRoot "firefox") | Out-Null
+    Copy-Item -Path "$ExtSrcFirefox\*" -Destination (Join-Path $ExtDstRoot "firefox") -Recurse -Force
+}
+
+# Derive pinned Chromium extension origin automatically from manifest "key" when present
+$ChromiumExtensionOrigin = ""
+$ChromiumManifestPath = Join-Path $ExtSrcChromium "manifest.json"
+if (Test-Path $ChromiumManifestPath) {
+    try {
+        $manifestJson = Get-Content $ChromiumManifestPath -Raw | ConvertFrom-Json
+        if ($manifestJson.key) {
+            $keyBytes = [Convert]::FromBase64String([string]$manifestJson.key)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $hash = $sha.ComputeHash($keyBytes)
+            $extIdChars = New-Object char[] 32
+            for ($i = 0; $i -lt 16; $i++) {
+                $b = $hash[$i]
+                $extIdChars[$i * 2] = [char]([int][char]'a' + (($b -shr 4) -band 0x0F))
+                $extIdChars[$i * 2 + 1] = [char]([int][char]'a' + ($b -band 0x0F))
+            }
+            $extId = -join $extIdChars
+            $ChromiumExtensionOrigin = "chrome-extension://$extId/"
+            Write-Host "  Chromium extension origin: $ChromiumExtensionOrigin" -ForegroundColor DarkGray
+        }
+    } catch {
+        Write-Host "  note: could not derive Chromium extension origin from manifest key: $_" -ForegroundColor DarkGray
+    }
+}
+
 Write-Host "  OK ($((Get-ChildItem $PublishDir -File).Count) files)" -ForegroundColor Green
 
 # --- 3. Verify setup icon (matches SetupIconFile=..\..\docs\assets\neutral.ico in installer.iss) ---
@@ -179,7 +217,16 @@ Write-Host "[5/5] Building installer with Inno Setup..." -ForegroundColor Yellow
 $IssFile = Join-Path $InstallerDir "installer.iss"
 if (-not (Test-Path $Issc)) { throw "ISCC.exe not found at $Issc" }
 
-& $Issc /O"$OutputDir" /DAppVersion="$VersionName" /DAppVersionCode="$VersionCode" "$IssFile"
+$isscArgs = @(
+    "/O$OutputDir",
+    "/DAppVersion=$VersionName",
+    "/DAppVersionCode=$VersionCode"
+)
+if (-not [string]::IsNullOrWhiteSpace($ChromiumExtensionOrigin)) {
+    $isscArgs += "/DChromiumExtensionOrigin=$ChromiumExtensionOrigin"
+}
+$isscArgs += $IssFile
+& $Issc @isscArgs
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 
 $ExePath = Join-Path $OutputDir "DeviceServiceSetup-$VersionName.exe"

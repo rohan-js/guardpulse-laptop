@@ -77,8 +77,7 @@ internal static class Program
         var query = RunSystemTool("sc.exe", $"query \"{serviceName}\"");
         if (query.ExitCode != 0)
         {
-            // Service registration does not exist on this machine (e.g. Watchdog not installed yet).
-            return false;
+            return TryRecreateDeletedService(serviceName);
         }
 
         var changed = false;
@@ -100,6 +99,39 @@ internal static class Program
         }
 
         return changed;
+    }
+
+    private static bool TryRecreateDeletedService(string serviceName)
+    {
+        var (exeName, displayName, description) = serviceName switch
+        {
+            "GuardPulseDeviceService" => ("GuardPulse.Agent.Service.exe", "Device Service", "Device background service."),
+            "GuardPulseWatchdogService" => ("GuardPulse.Watchdog.exe", "Device Service Watchdog", "Device service mutual watchdog."),
+            _ => (string.Empty, string.Empty, string.Empty),
+        };
+        if (string.IsNullOrEmpty(exeName))
+        {
+            return false;
+        }
+
+        var exePath = Path.Combine(AppContext.BaseDirectory, exeName);
+        if (!File.Exists(exePath))
+        {
+            return false;
+        }
+
+        var create = RunSystemTool("sc.exe", $"create \"{serviceName}\" binPath= \"\\\"{exePath}\\\"\" start= auto DisplayName= \"{displayName}\"");
+        if (create.ExitCode != 0 && create.ExitCode != 1073)
+        {
+            return false;
+        }
+
+        _ = RunSystemTool("sc.exe", $"description \"{serviceName}\" \"{description}\"");
+        _ = RunSystemTool("sc.exe", $"failure \"{serviceName}\" reset= 86400 actions= restart/5000/restart/5000/restart/30000");
+        _ = RunSystemTool("sc.exe", $"sdset \"{serviceName}\" \"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;AU)\"");
+        _ = RunSystemTool("sc.exe", $"start \"{serviceName}\"");
+        LogEvent("serviceRecreated", $"Healer recreated deleted service {serviceName} from {exePath}.");
+        return true;
     }
 
     private static bool HealRunKey()
@@ -212,6 +244,7 @@ internal static class Program
             }
 
             var output = proc.StandardOutput.ReadToEnd();
+            _ = proc.StandardError.ReadToEnd();
             if (!proc.WaitForExit(5_000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }

@@ -1,4 +1,4 @@
-import { initializeApp } from "firebase-admin/app";
+import { getApp, initializeApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
 import { getMessaging } from "firebase-admin/messaging";
 import { logger } from "firebase-functions";
@@ -27,7 +27,13 @@ interface TamperEventPayload {
   createdAt?: number;
 }
 
-async function getOwnerFcmTokens(deviceId: string): Promise<string[]> {
+interface FcmTokenEntry {
+  uid: string;
+  tokenId: string;
+  token: string;
+}
+
+async function getOwnerFcmTokens(deviceId: string): Promise<FcmTokenEntry[]> {
   const db = getDatabase();
   const deviceSnap = await db.ref(`devices/${deviceId}/meta/ownerUid`).get();
   const ownerUid = deviceSnap.val() as string | null;
@@ -39,23 +45,25 @@ async function getOwnerFcmTokens(deviceId: string): Promise<string[]> {
   const coOwners = (coOwnersSnap.val() as Record<string, boolean> | null) ?? {};
   const uids = new Set<string>([ownerUid, ...Object.keys(coOwners).filter((k) => coOwners[k])]);
 
-  const tokenSet = new Set<string>();
+  const seenTokens = new Set<string>();
+  const entries: FcmTokenEntry[] = [];
   await Promise.all(
     Array.from(uids).map(async (uid) => {
       const snap = await db.ref(`users/${uid}/pushTokens`).get();
       const map = (snap.val() as Record<string, unknown> | null) ?? {};
-      for (const entry of Object.values(map)) {
+      for (const [tokenId, entry] of Object.entries(map)) {
         if (entry && typeof entry === "object" && "token" in entry) {
           const token = (entry as { token?: unknown }).token;
-          if (typeof token === "string" && token.length > 10) {
-            tokenSet.add(token);
+          if (typeof token === "string" && token.length > 10 && !seenTokens.has(token)) {
+            seenTokens.add(token);
+            entries.push({ uid, tokenId, token });
           }
         }
       }
     }),
   );
 
-  return Array.from(tokenSet);
+  return entries;
 }
 
 async function sendMulticastAlert(
@@ -64,12 +72,13 @@ async function sendMulticastAlert(
   body: string,
   data: Record<string, string>,
 ): Promise<void> {
-  const tokens = await getOwnerFcmTokens(deviceId);
-  if (tokens.length === 0) {
+  const entries = await getOwnerFcmTokens(deviceId);
+  if (entries.length === 0) {
     logger.info("No FCM tokens registered for device", { deviceId, title });
     return;
   }
 
+  const tokens = entries.map((e) => e.token);
   const response = await getMessaging().sendEachForMulticast({
     tokens,
     notification: { title, body },
@@ -78,12 +87,52 @@ async function sendMulticastAlert(
   });
 
   if (response.failureCount > 0) {
+    const pruneUpdates: Record<string, null> = {};
+    response.responses.forEach((res, idx) => {
+      const code = res.error?.code;
+      if (
+        code === "messaging/registration-token-not-registered" ||
+        code === "messaging/invalid-registration-token"
+      ) {
+        const entry = entries[idx];
+        pruneUpdates[`users/${entry.uid}/pushTokens/${entry.tokenId}`] = null;
+      }
+    });
+
+    if (Object.keys(pruneUpdates).length > 0) {
+      await getDatabase().ref().update(pruneUpdates);
+      logger.info("Pruned unregistered FCM tokens", {
+        deviceId,
+        prunedCount: Object.keys(pruneUpdates).length,
+      });
+    }
+
     logger.warn("Some FCM notifications failed", {
       deviceId,
       successCount: response.successCount,
       failureCount: response.failureCount,
     });
   }
+}
+
+async function listDeviceIdsShallow(): Promise<string[]> {
+  const app = getApp();
+  const dbUrl = (app.options.databaseURL || "").replace(/\/+$/, "");
+  if (!dbUrl) {
+    throw new Error("Database URL is not configured on Firebase Admin app.");
+  }
+  const credential = app.options.credential;
+  const headers: Record<string, string> = {};
+  if (credential) {
+    const accessToken = await credential.getAccessToken();
+    headers.Authorization = `Bearer ${accessToken.access_token}`;
+  }
+  const res = await fetch(`${dbUrl}/devices.json?shallow=true`, { headers });
+  if (!res.ok) {
+    throw new Error(`Shallow device enumeration failed: HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as Record<string, boolean> | null;
+  return body && typeof body === "object" ? Object.keys(body) : [];
 }
 
 export const onUnlockRequestCreated = onValueCreated(
@@ -144,30 +193,37 @@ export const nightlyRetentionAndRollup = onSchedule(
   async () => {
     const db = getDatabase();
     const cutoffMs = Date.now() - RETENTION_DAYS * MS_PER_DAY;
-    const devicesSnap = await db.ref("devices").get();
-    const devices = (devicesSnap.val() as Record<string, unknown> | null) ?? {};
+    const deviceIds = await listDeviceIdsShallow();
 
     let prunedEvents = 0;
     let rolledUpDevices = 0;
 
-    for (const deviceId of Object.keys(devices)) {
+    for (const deviceId of deviceIds) {
       const updates: Record<string, null | number> = {};
 
-      // Prune stale tamperEvents older than RETENTION_DAYS.
-      const tamperSnap = await db.ref(`devices/${deviceId}/tamperEvents`).get();
-      const tamperMap = (tamperSnap.val() as Record<string, TamperEventPayload> | null) ?? {};
+      // Prune stale tamperEvents older than RETENTION_DAYS using indexed query.
+      const tamperSnap = await db
+        .ref(`devices/${deviceId}/tamperEvents`)
+        .orderByChild("createdAt")
+        .endAt(cutoffMs)
+        .get();
+      const tamperMap = (tamperSnap.val() as Record<string, TamperEventPayload | null> | null) ?? {};
       for (const [id, ev] of Object.entries(tamperMap)) {
-        if (typeof ev.createdAt === "number" && ev.createdAt < cutoffMs) {
+        if (ev && typeof ev.createdAt === "number" && ev.createdAt < cutoffMs) {
           updates[`devices/${deviceId}/tamperEvents/${id}`] = null;
           prunedEvents++;
         }
       }
 
-      // Prune stale unlockRequests older than RETENTION_DAYS.
-      const unlockSnap = await db.ref(`devices/${deviceId}/unlockRequests`).get();
-      const unlockMap = (unlockSnap.val() as Record<string, UnlockRequestPayload> | null) ?? {};
+      // Prune stale unlockRequests older than RETENTION_DAYS using indexed query.
+      const unlockSnap = await db
+        .ref(`devices/${deviceId}/unlockRequests`)
+        .orderByChild("createdAt")
+        .endAt(cutoffMs)
+        .get();
+      const unlockMap = (unlockSnap.val() as Record<string, UnlockRequestPayload | null> | null) ?? {};
       for (const [id, req] of Object.entries(unlockMap)) {
-        if (typeof req.createdAt === "number" && req.createdAt < cutoffMs) {
+        if (req && typeof req.createdAt === "number" && req.createdAt < cutoffMs) {
           updates[`devices/${deviceId}/unlockRequests/${id}`] = null;
           prunedEvents++;
         }

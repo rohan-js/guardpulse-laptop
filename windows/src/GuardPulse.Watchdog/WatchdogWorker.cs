@@ -2,6 +2,8 @@ namespace GuardPulse.Watchdog;
 
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -96,6 +98,12 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(PipeTimeout);
             await pipe.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
+
+            if (!VerifyPipeServerIsTrustedService(pipe, out var serverPid))
+            {
+                logger.LogWarning("Watchdog rejected untrusted server on pipe {Pipe} (pid={Pid})", WatchdogPipeName, serverPid);
+                return (false, null);
+            }
 
             using var writer = new StreamWriter(pipe, new UTF8Encoding(false), bufferSize: 256, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 512, leaveOpen: true);
@@ -295,6 +303,7 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
             });
             if (proc is null) return "";
             var output = proc.StandardOutput.ReadToEnd();
+            _ = proc.StandardError.ReadToEnd();
             if (!proc.WaitForExit(5_000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
@@ -306,6 +315,60 @@ public sealed class WatchdogWorker(ILogger<WatchdogWorker> logger) : BackgroundS
         {
             return "";
         }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafeHandle pipe, out uint serverProcessId);
+
+    private static bool VerifyPipeServerIsTrustedService(NamedPipeClientStream pipe, out int serverPid)
+    {
+        serverPid = 0;
+        if (!OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        try
+        {
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) || pid == 0)
+            {
+                return false;
+            }
+
+            serverPid = (int)pid;
+            using var proc = Process.GetProcessById(serverPid);
+            var exePath = proc.MainModule?.FileName;
+            var expectedPath = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
+            if (string.IsNullOrWhiteSpace(exePath)
+                || !string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            using var identity = WindowsIdentity.GetCurrent();
+            using var tokenHandle = OpenProcessTokenHandle(proc.Handle);
+            if (tokenHandle is null)
+            {
+                return false;
+            }
+
+            using var serverIdentity = new WindowsIdentity(tokenHandle.DangerousGetHandle());
+            return serverIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private const uint TokenQuery = 0x0008;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out Microsoft.Win32.SafeHandles.SafeAccessTokenHandle tokenHandle);
+
+    private static Microsoft.Win32.SafeHandles.SafeAccessTokenHandle? OpenProcessTokenHandle(IntPtr processHandle)
+    {
+        return OpenProcessToken(processHandle, TokenQuery, out var handle) ? handle : null;
     }
 
     private void AppendEvent(string type, string message)

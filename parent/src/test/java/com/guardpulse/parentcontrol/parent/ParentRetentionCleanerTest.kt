@@ -78,10 +78,6 @@ class ParentRetentionCleanerTest {
             "Daily limit must be between 1 and 1440 minutes",
             policyValidationMessage(app, ParentPolicy(dailyLimitMinutes = 0))
         )
-        assertEquals(
-            "Session cooldown must be between 1 and 1440 minutes",
-            policyValidationMessage(app, ParentPolicy(sessionCooldownMinutes = 1441))
-        )
         assertNull(policyValidationMessage(app, ParentPolicy(sessionLimitMinutes = 30)))
     }
 

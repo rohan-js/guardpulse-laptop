@@ -26,6 +26,7 @@ internal sealed unsafe class WfpController : IDisposable
     private const uint FWP_DATA_TYPE_UINT32 = 3;
     private const uint FWP_DATA_TYPE_BYTE_BLOB = 12;      // FWP_BYTE_BLOB_TYPE (fwptypes.h)
     private const uint FWP_DATA_TYPE_V4_ADDR_MASK = 0x100; // FWP_V4_ADDR_MASK = FWP_SINGLE_DATA_TYPE_MAX + 1 (fwptypes.h)
+    private const uint FWP_DATA_TYPE_V6_ADDR_MASK = 0x101; // FWP_V6_ADDR_MASK = FWP_SINGLE_DATA_TYPE_MAX + 2 (fwptypes.h)
 
     private const byte IPPROTO_TCP = 6;
     private const byte IPPROTO_UDP = 17;
@@ -45,6 +46,16 @@ internal sealed unsafe class WfpController : IDisposable
         "9.9.9.9", "149.112.112.112",
         "94.140.14.14", "94.140.15.15",
         "208.67.222.222", "208.67.220.220",
+    ];
+
+    // Well-known public DoH resolver IPv6 addresses (Cloudflare, Google, Quad9, AdGuard, OpenDNS).
+    private static readonly string[] KnownDohResolverIpv6 =
+    [
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2620:fe::fe", "2620:fe::9",
+        "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
+        "2620:119:35::35", "2620:119:53::53",
     ];
 
     private readonly ILogger _logger;
@@ -139,6 +150,12 @@ internal sealed unsafe class WfpController : IDisposable
             {
                 _baselineFilterIds.Add(id);
             }
+        }
+
+        // IPv6 loopback (::1/128) weight-15 permit
+        if (TryAddV6SubnetFilterLocked(FWPM_LAYER_ALE_AUTH_CONNECT_V6, "GuardPulse Permit ::1/128", "::1", 128, FWP_ACTION_PERMIT, 15, out var loopbackV6Id))
+        {
+            _baselineFilterIds.Add(loopbackV6Id);
         }
     }
 
@@ -252,12 +269,26 @@ internal sealed unsafe class WfpController : IDisposable
                 }
             }
 
-            // Known public DoH resolvers on TCP 443
+            // Known public DoH resolvers on TCP 443 and UDP 443 (QUIC/HTTP3 DoH)
             foreach (var ip in KnownDohResolverIpv4)
             {
-                if (TryAddV4HostPortBlockFilterLocked(FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"GuardPulse Block DoH {ip}:443", ip, IPPROTO_TCP, 443, 10, out var id))
+                foreach (var proto in new[] { IPPROTO_TCP, IPPROTO_UDP })
                 {
-                    _encryptedDnsFilterIds.Add(id);
+                    if (TryAddV4HostPortBlockFilterLocked(FWPM_LAYER_ALE_AUTH_CONNECT_V4, $"GuardPulse Block DoH {ip} {proto}:443", ip, proto, 443, 10, out var id))
+                    {
+                        _encryptedDnsFilterIds.Add(id);
+                    }
+                }
+            }
+
+            foreach (var ip in KnownDohResolverIpv6)
+            {
+                foreach (var proto in new[] { IPPROTO_TCP, IPPROTO_UDP })
+                {
+                    if (TryAddV6HostPortBlockFilterLocked(FWPM_LAYER_ALE_AUTH_CONNECT_V6, $"GuardPulse Block DoH6 {ip} {proto}:443", ip, proto, 443, 10, out var id))
+                    {
+                        _encryptedDnsFilterIds.Add(id);
+                    }
                 }
             }
 
@@ -360,6 +391,79 @@ internal sealed unsafe class WfpController : IDisposable
         };
 
         return AddFilterLocked(layerKey, name, conds, 3, FWP_ACTION_BLOCK, weight, out filterId);
+    }
+
+    private bool TryAddV6SubnetFilterLocked(
+        Guid layerKey,
+        string name,
+        string addrStr,
+        byte prefixLength,
+        uint actionType,
+        byte weight,
+        out ulong filterId)
+    {
+        filterId = 0;
+        var addrMask = BuildV6AddrMask(addrStr, prefixLength);
+        var cond = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0
+            {
+                type = FWP_DATA_TYPE_V6_ADDR_MASK,
+                value = (nint)(&addrMask),
+            },
+        };
+
+        return AddFilterLocked(layerKey, name, &cond, 1, actionType, weight, out filterId);
+    }
+
+    private bool TryAddV6HostPortBlockFilterLocked(
+        Guid layerKey,
+        string name,
+        string ipStr,
+        byte protocol,
+        ushort port,
+        byte weight,
+        out ulong filterId)
+    {
+        filterId = 0;
+        var addrMask = BuildV6AddrMask(ipStr, 128);
+        var conds = stackalloc FWPM_FILTER_CONDITION0[3];
+        conds[0] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE_V6_ADDR_MASK, value = (nint)(&addrMask) },
+        };
+        conds[1] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = FWPM_CONDITION_IP_PROTOCOL,
+            matchType = FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE_UINT8, value = protocol },
+        };
+        conds[2] = new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = FWPM_CONDITION_IP_REMOTE_PORT,
+            matchType = FWP_MATCH_EQUAL,
+            conditionValue = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE_UINT16, value = port },
+        };
+
+        return AddFilterLocked(layerKey, name, conds, 3, FWP_ACTION_BLOCK, weight, out filterId);
+    }
+
+    private static FWP_V6_ADDR_AND_MASK BuildV6AddrMask(string ipv6, byte prefixLength)
+    {
+        var ip = IPAddress.Parse(ipv6);
+        if (ip.AddressFamily != AddressFamily.InterNetworkV6)
+        {
+            throw new ArgumentException($"Not an IPv6 address: {ipv6}", nameof(ipv6));
+        }
+
+        FWP_V6_ADDR_AND_MASK result = default;
+        ip.TryWriteBytes(new Span<byte>(result.addr, 16), out _);
+        result.prefixLength = prefixLength;
+        return result;
     }
 
     private bool TryAddAppBlockFilterLocked(Guid layerKey, string appExePath, IntPtr appIdBlob, out ulong filterId)
@@ -523,6 +627,13 @@ internal sealed unsafe class WfpController : IDisposable
     {
         public uint addr;
         public uint mask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FWP_V6_ADDR_AND_MASK
+    {
+        public fixed byte addr[16];
+        public byte prefixLength;
     }
 
     [StructLayout(LayoutKind.Sequential)]

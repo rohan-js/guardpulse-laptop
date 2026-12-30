@@ -34,7 +34,11 @@ object ParentBiometricGate {
         ) {
             return WEAK_WITH_CREDENTIAL_AUTHENTICATORS
         }
-        return STRONG_AUTHENTICATORS
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            STRONG_AUTHENTICATORS
+        }
     }
 
     private fun stateFor(activity: FragmentActivity): AtomicBoolean = synchronized(lock) {
@@ -81,6 +85,9 @@ object ParentBiometricGate {
             if (weakResult == BiometricManager.BIOMETRIC_SUCCESS) return null
             weakResult
         } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                manager.canAuthenticate(BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
+            ) return null
             strongResult
         }
         return when (result) {
@@ -113,7 +120,6 @@ object ParentBiometricGate {
         }
         val inFlight = stateFor(activity)
         if (!inFlight.compareAndSet(false, true)) {
-            onError("Authentication prompt is already open.")
             return
         }
         try {

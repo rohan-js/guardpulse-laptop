@@ -1,6 +1,7 @@
 ﻿package com.guardpulse.parentcontrol.parent
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.auth.FirebaseAuth
@@ -8,6 +9,7 @@ import com.google.firebase.database.FirebaseDatabase
 import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
 import com.guardpulse.parentcontrol.shared.ControlContentFilter
 import com.guardpulse.parentcontrol.shared.ControlGuardFlags
+import com.guardpulse.parentcontrol.shared.ControlInstantLock
 import com.guardpulse.parentcontrol.shared.ControlPin
 import com.guardpulse.parentcontrol.shared.ControlProtocol
 import com.guardpulse.parentcontrol.shared.ControlSchedule
@@ -20,6 +22,7 @@ import com.guardpulse.parentcontrol.shared.PinHasher
 import com.guardpulse.parentcontrol.shared.PolicyConstants
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private sealed interface ControlOperation {
     data class UpdatePolicy(val packageName: String, val policy: ParentPolicy) : ControlOperation
@@ -51,6 +55,7 @@ private sealed interface ControlOperation {
     data class UpdateAutoModes(val rules: List<ControlAutoModeRule>?) : ControlOperation
     data class UpdateSiteRules(val rules: Map<String, ControlSiteRule>?) : ControlOperation
     data class UpdateStrictFocus(val strictFocus: ControlStrictFocus?) : ControlOperation
+    data class UpdateInstantLock(val instantLock: ControlInstantLock?) : ControlOperation
     data class UpdateGuardFlags(val guardFlags: ControlGuardFlags?) : ControlOperation
     data class GrantBonus(val appKey: String?, val minutes: Int) : ControlOperation
     data object ResetBonus : ControlOperation
@@ -85,7 +90,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     val isOwner: StateFlow<Boolean> = _isOwner.asStateFlow()
 
     private var activeUid: String? = auth.currentUser?.uid
-    private var optimisticBonus: OptimisticBonusEntry? = null
+    private var pendingDeviceBonusDelta: Int = 0
+    private val pendingAppBonusDeltas = mutableMapOf<String, Int>()
     private var authTimeoutJob: Job? = null
 
     private var legacyPoliciesLoaded = false
@@ -139,26 +145,16 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         viewModelScope.launch {
             while (isActive) {
                 delay(SERVER_NOW_TICK_MS)
-                val nowWall = System.currentTimeMillis()
+                val nowMono = SystemClock.elapsedRealtime()
                 val nowServer = serverClock.now()
                 _serverClockFlow.value = nowServer
-                val bonusEntry = optimisticBonus
-                if (bonusEntry != null && bonusEntry.expiresAtMs <= nowWall) {
-                    optimisticBonus = null
-                }
                 setState { current ->
                     current.copy(
                         serverNow = nowServer,
-                        optimisticPolicies = pruneOptimisticPolicies(current.optimisticPolicies, nowServer),
-                        optimisticPolicyEntries = pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, nowWall)
+                        optimisticPolicyEntries = pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, nowMono)
                     )
                 }
             }
-        }
-        if (auth.currentUser != null) {
-            attachDeviceList()
-            resumePairRequestObserver()
-            GuardPulseMessagingService.syncCurrentToken(application)
         }
         fetchLatestLaptopVersion()
     }
@@ -166,9 +162,10 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     private fun fetchLatestLaptopVersion() {
         setState { it.copy(checkingUpdate = true) }
         viewModelScope.launch {
-            val latest = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val latest = withContext(Dispatchers.IO) {
+                var conn: java.net.HttpURLConnection? = null
                 try {
-                    val conn = java.net.URL("https://github.com/rohan-js/guardpulse-laptop/releases/latest/download/manifest.json")
+                    conn = java.net.URL("https://github.com/rohan-js/guardpulse-laptop/releases/latest/download/manifest.json")
                         .openConnection() as java.net.HttpURLConnection
                     conn.connectTimeout = 5000
                     conn.readTimeout = 5000
@@ -179,6 +176,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     }
                 } catch (_: Exception) {
                     null
+                } finally {
+                    conn?.disconnect()
                 }
             }
             setState {
@@ -261,6 +260,11 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     }
 
     fun signOut() {
+        val app = getApplication<Application>()
+        auth.currentUser?.uid?.let { uid ->
+            GuardPulseMessagingService.removeCurrentToken(app, uid)
+        }
+        ParentAlertWorker.clearSeenIds(app)
         syncRepository?.close()
         auth.signOut()
     }
@@ -308,20 +312,18 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         policyValidationMessage(app, policy)?.let { return setMessage(it) }
         // Optimistic switch: the toggle responds on tap; it is confirmed (cleared)
         // when the laptop acks, or reverts after the TTL if the write never lands.
-        val now = serverClock.now()
-        val nowWall = System.currentTimeMillis()
+        val nowMono = SystemClock.elapsedRealtime()
         setState {
             it.copy(
-                optimisticPolicies = it.optimisticPolicies + (packageName to OptimisticPolicy(policy, now)),
                 optimisticPolicyEntries = it.optimisticPolicyEntries + (
                     packageName to OptimisticPolicyEntry(
                         policy = policy,
-                        expiresAtMs = nowWall + OPTIMISTIC_POLICY_TTL_MS
+                        expiresAtMs = nowMono + OPTIMISTIC_POLICY_TTL_MS
                     )
                 )
             )
         }
-        scheduleOptimisticPolicyCleanup(packageName, now)
+        scheduleOptimisticPolicyCleanup(packageName, nowMono)
         submitControlOperation(ControlOperation.UpdatePolicy(packageName, policy))
     }
 
@@ -336,17 +338,27 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         if (current.security.pinConfigured && !biometricVerified) {
             val existingPin = current.desiredControl?.pin ?: legacyPin ?: current.confirmedControl?.pin
             if (existingPin != null) {
-                if (currentPin.isNullOrBlank() || !PinHasher.verify(
-                        currentPin,
-                        existingPin.salt,
-                        existingPin.hash,
-                        existingPin.version,
-                        existingPin.algorithm,
-                        existingPin.iterations
-                    )
-                ) {
+                if (currentPin.isNullOrBlank()) {
                     return setMessage("Current PIN is incorrect")
                 }
+                viewModelScope.launch {
+                    val ok = withContext(Dispatchers.Default) {
+                        PinHasher.verify(
+                            currentPin,
+                            existingPin.salt,
+                            existingPin.hash,
+                            existingPin.version,
+                            existingPin.algorithm,
+                            existingPin.iterations
+                        )
+                    }
+                    if (!ok) {
+                        setMessage("Current PIN is incorrect")
+                    } else {
+                        submitControlOperation(ControlOperation.SetPin(pin))
+                    }
+                }
+                return
             } else if (currentPin.isNullOrBlank()) {
                 return setMessage("Current PIN data is still loading — wait a moment or use biometrics before changing the PIN")
             }
@@ -487,6 +499,11 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
     fun updateStrictFocus(strictFocus: ControlStrictFocus?) {
         state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
         submitControlOperation(ControlOperation.UpdateStrictFocus(strictFocus))
+    }
+
+    fun setInstantLock(instantLock: ControlInstantLock?) {
+        state.value.selectedDeviceId ?: return setMessage("Select a laptop first")
+        submitControlOperation(ControlOperation.UpdateInstantLock(instantLock))
     }
 
     fun updateGuardFlags(guardFlags: ControlGuardFlags?) {
@@ -708,7 +725,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
             legacySafeMode,
             legacyPin,
             onSuccess = { setMessage("Repair sent; waiting for laptop validation") },
-            onError = ::setMessage
+            onError = ::setMessage,
+            existingControl = current.desiredControl ?: current.confirmedControl
         )
     }
 
@@ -737,7 +755,13 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                         clearUnpairPending(id)
                     }
                 }
-                setState { current -> current.copy(devices = reconciled, loadingDevices = false) }
+                setState { current ->
+                    current.copy(
+                        devices = reconciled,
+                        pendingUnpairIds = pending,
+                        loadingDevices = false
+                    )
+                }
                 val selected = preferredDeviceId(
                     devices = devices,
                     currentId = state.value.selectedDeviceId,
@@ -814,12 +838,43 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 setState {
                     it.copy(
                         states = value,
-                        optimisticPolicies = pruneOptimisticPolicies(it.optimisticPolicies, serverClock.now())
+                        optimisticPolicyEntries = pruneExpiredOptimisticPolicies(
+                            it.optimisticPolicyEntries,
+                            SystemClock.elapsedRealtime()
+                        )
                     )
                 }
                 promoteConfirmedRuntimeStates()
             }
             override fun onSecurity(value: SecurityRuntime) = setState { it.copy(security = value) }
+            override fun onHeartbeat(
+                online: Boolean,
+                lastSeen: Long?,
+                stoppedBy: String?,
+                protectionHealthy: Boolean?,
+                pinHashVersion: Int?,
+                browserExtensionConnected: Boolean?
+            ) {
+                setState { current ->
+                    val updatedDevices = current.devices.map { d ->
+                        if (d.deviceId != deviceId) d else {
+                            val fresherLastSeen = if (lastSeen != null && (d.lastSeen == null || lastSeen >= d.lastSeen)) lastSeen else d.lastSeen
+                            d.copy(
+                                online = online,
+                                lastSeen = fresherLastSeen,
+                                stoppedBy = stoppedBy ?: d.stoppedBy,
+                                protectionHealthy = protectionHealthy ?: d.protectionHealthy
+                            )
+                        }
+                    }
+                    val nextSecurity = current.security.copy(
+                        protectionHealthy = protectionHealthy ?: current.security.protectionHealthy,
+                        pinHashVersion = pinHashVersion?.takeIf { it > 0 } ?: current.security.pinHashVersion,
+                        browserExtensionConnected = browserExtensionConnected ?: current.security.browserExtensionConnected
+                    )
+                    current.copy(devices = updatedDevices, security = nextSecurity)
+                }
+            }
             override fun onUnlockRequests(value: List<UnlockRequest>) = setState { it.copy(unlockRequests = value) }
             override fun onTamperEvents(value: List<TamperEvent>) = setState { it.copy(tamperEvents = value) }
             override fun onCommands(value: List<ParentCommand>) = setState { it.copy(commands = value) }
@@ -842,6 +897,13 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 val owner = ownerUid != null && ownerUid == uid
                 _isOwner.value = owner
                 setState { it.copy(isOwner = owner) }
+                if (uid != null && (owner || state.value.coOwners.contains(uid))) {
+                    viewModelScope.launch(Dispatchers.Default) {
+                        val kp = E2eeCrypto.getOrCreateKeyPair(getApplication())
+                        val pubB64 = E2eeCrypto.encodePublicKey(kp.publicKey)
+                        writer?.publishE2eePublicKey(deviceId, uid, pubB64)
+                    }
+                }
             }
 
             override fun onAppVersion(version: String?) =
@@ -855,33 +917,25 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
 
             override fun onAppliedRevision(value: com.guardpulse.parentcontrol.shared.SyncAppliedRevision) {
                 val failed = value.status == PolicyConstants.SYNC_STATUS_FAILED
-                if (failed) cancelAllOptimisticPolicyCleanupJobs()
                 setState { current ->
                     val matchesDesired = current.desiredRevision?.revisionId == value.revisionId
                     val rolledBackEntries = if (failed) {
                         val failedTarget = if (matchesDesired) current.desiredRevision?.target else null
                         current.optimisticPolicyEntries.filterNot { (pkg, entry) ->
-                            entry.revisionId == value.revisionId ||
+                            (entry.revisionId != null && entry.revisionId == value.revisionId) ||
                                 (matchesDesired && entry.revisionId == null && pkg == failedTarget)
                         }
                     } else {
-                        pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, System.currentTimeMillis())
+                        pruneExpiredOptimisticPolicies(current.optimisticPolicyEntries, SystemClock.elapsedRealtime())
                     }
                     if (failed && matchesDesired && current.desiredRevision?.kind == PolicyConstants.REVISION_BONUS) {
-                        val optBonus = optimisticBonus
-                        if (optBonus == null || optBonus.revisionId == null || optBonus.revisionId == value.revisionId) {
-                            optimisticBonus = null
-                        }
+                        pendingDeviceBonusDelta = 0
+                        pendingAppBonusDeltas.clear()
                     }
                     current.copy(
                         appliedRevision = value,
                         failedRevisionId = if (failed) value.revisionId else null,
                         lastSyncError = if (failed) value.error else null,
-                        optimisticPolicies = if (failed) {
-                            emptyMap()
-                        } else {
-                            pruneOptimisticPolicies(current.optimisticPolicies, serverClock.now())
-                        },
                         optimisticPolicyEntries = rolledBackEntries
                     )
                 }
@@ -963,7 +1017,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         latestRuntimeStates = emptyMap()
         migrationRequested = false
         pendingControlOperations.clear()
-        optimisticBonus = null
+        pendingDeviceBonusDelta = 0
+        pendingAppBonusDeltas.clear()
         _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         setState {
@@ -1016,7 +1071,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         selectionPrefs.edit().remove("selectedDeviceId").apply()
         writer?.clearQueue()
         pendingControlOperations.clear()
-        optimisticBonus = null
+        pendingDeviceBonusDelta = 0
+        pendingAppBonusDeltas.clear()
         _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         syncRepository?.clearSelectedDevice()
@@ -1086,7 +1142,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
         latestRuntimeStates = emptyMap()
         migrationRequested = false
         pendingControlOperations.clear()
-        optimisticBonus = null
+        pendingDeviceBonusDelta = 0
+        pendingAppBonusDeltas.clear()
         _isOwner.value = false
         cancelAllOptimisticPolicyCleanupJobs()
         selectionPrefs.edit()
@@ -1178,7 +1235,8 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
             applied.status != PolicyConstants.SYNC_STATUS_APPLIED
         ) return
         cancelAllOptimisticPolicyCleanupJobs()
-        optimisticBonus = null
+        pendingDeviceBonusDelta = 0
+        pendingAppBonusDeltas.clear()
         setState {
             it.copy(
                 confirmedControl = desired,
@@ -1256,8 +1314,13 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                     }
                 )
             }
-            is ControlOperation.SetPin ->
-                repository.setPin(deviceId, operation.pin, ::controlSent, ::setMessage)
+            is ControlOperation.SetPin -> {
+                viewModelScope.launch {
+                    withContext(Dispatchers.Default) {
+                        repository.setPin(deviceId, operation.pin, ::controlSent, ::setMessage)
+                    }
+                }
+            }
             is ControlOperation.CreateMode ->
                 repository.createMode(deviceId, operation.name, ::controlSent, ::setMessage)
             is ControlOperation.RenameMode ->
@@ -1301,11 +1364,44 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
                 repository.updateSiteRules(deviceId, operation.rules, ::controlSent, ::setMessage)
             is ControlOperation.UpdateStrictFocus ->
                 repository.updateStrictFocus(deviceId, operation.strictFocus, ::controlSent, ::setMessage)
+            is ControlOperation.UpdateInstantLock ->
+                repository.setInstantLock(deviceId, operation.instantLock, ::controlSent, ::setMessage)
             is ControlOperation.UpdateGuardFlags ->
                 repository.updateGuardFlags(deviceId, operation.guardFlags, ::controlSent, ::setMessage)
             is ControlOperation.GrantBonus -> {
-                val currentBonus = state.value.desiredControl?.bonus ?: state.value.confirmedControl?.bonus
-                repository.grantBonus(deviceId, currentBonus, operation.appKey, operation.minutes, ::controlSent, ::setMessage)
+                val baseBonus = state.value.desiredControl?.bonus ?: state.value.confirmedControl?.bonus
+                val totalMinutes = if (operation.appKey.isNullOrBlank()) {
+                    pendingDeviceBonusDelta += operation.minutes
+                    pendingDeviceBonusDelta
+                } else {
+                    val next = (pendingAppBonusDeltas[operation.appKey] ?: 0) + operation.minutes
+                    pendingAppBonusDeltas[operation.appKey] = next
+                    next
+                }
+                repository.grantBonus(
+                    deviceId,
+                    baseBonus,
+                    operation.appKey,
+                    totalMinutes.coerceIn(1, 1440),
+                    onSuccess = {
+                        if (operation.appKey.isNullOrBlank()) {
+                            pendingDeviceBonusDelta = (pendingDeviceBonusDelta - totalMinutes).coerceAtLeast(0)
+                        } else {
+                            val rem = (pendingAppBonusDeltas[operation.appKey] ?: 0) - totalMinutes
+                            if (rem <= 0) pendingAppBonusDeltas.remove(operation.appKey) else pendingAppBonusDeltas[operation.appKey] = rem
+                        }
+                        controlSent()
+                    },
+                    onError = { msg ->
+                        if (operation.appKey.isNullOrBlank()) {
+                            pendingDeviceBonusDelta = (pendingDeviceBonusDelta - operation.minutes).coerceAtLeast(0)
+                        } else {
+                            val rem = (pendingAppBonusDeltas[operation.appKey] ?: 0) - operation.minutes
+                            if (rem <= 0) pendingAppBonusDeltas.remove(operation.appKey) else pendingAppBonusDeltas[operation.appKey] = rem
+                        }
+                        setMessage(msg)
+                    }
+                )
             }
             ControlOperation.ResetBonus ->
                 repository.resetBonus(deviceId, ::controlSent, ::setMessage)
@@ -1328,14 +1424,14 @@ class ParentSyncViewModel @Inject constructor(application: Application) : Androi
 
     fun reportMessage(msg: String) = setMessage(msg)
 
-    private fun scheduleOptimisticPolicyCleanup(packageName: String, writtenAt: Long) {
+    private fun scheduleOptimisticPolicyCleanup(packageName: String, writtenAtMono: Long) {
         optimisticPolicyCleanupJobs.remove(packageName)?.cancel()
         optimisticPolicyCleanupJobs[packageName] = viewModelScope.launch {
             delay(OPTIMISTIC_POLICY_TTL_MS)
             setState { current ->
-                val entry = current.optimisticPolicies[packageName]
-                if (entry != null && entry.timestamp == writtenAt) {
-                    current.copy(optimisticPolicies = current.optimisticPolicies - packageName)
+                val entry = current.optimisticPolicyEntries[packageName]
+                if (entry != null && entry.expiresAtMs <= SystemClock.elapsedRealtime()) {
+                    current.copy(optimisticPolicyEntries = current.optimisticPolicyEntries - packageName)
                 } else {
                     current
                 }

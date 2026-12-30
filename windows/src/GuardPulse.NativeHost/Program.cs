@@ -5,8 +5,12 @@
 // as newline-delimited JSON.
 
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace GuardPulse.NativeHost;
 
@@ -29,6 +33,12 @@ internal static class Program
         catch
         {
             return 1;
+        }
+
+        if (!VerifyPipeServerIsTrustedService(pipe))
+        {
+            await WriteNativeMessageAsync(stdout, "{\"ok\":false,\"error\":\"untrusted_pipe_server\"}", cts.Token).ConfigureAwait(false);
+            return 3;
         }
 
         using var pipeWriter = new StreamWriter(pipe, new UTF8Encoding(false), bufferSize: 4096, leaveOpen: true)
@@ -102,8 +112,18 @@ internal static class Program
             }
 
             var bytes = Encoding.UTF8.GetBytes(line);
-            if (bytes.Length == 0 || bytes.Length > MaxMessageBytes)
+            if (bytes.Length == 0)
             {
+                continue;
+            }
+
+            if (bytes.Length > MaxMessageBytes)
+            {
+                var errBytes = "{\"ok\":false,\"error\":\"reply_too_large\"}"u8.ToArray();
+                BinaryPrimitives.WriteUInt32LittleEndian(lenBuf, (uint)errBytes.Length);
+                await stdout.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+                await stdout.WriteAsync(errBytes, ct).ConfigureAwait(false);
+                await stdout.FlushAsync(ct).ConfigureAwait(false);
                 continue;
             }
 
@@ -111,6 +131,64 @@ internal static class Program
             await stdout.WriteAsync(lenBuf, ct).ConfigureAwait(false);
             await stdout.WriteAsync(bytes, ct).ConfigureAwait(false);
             await stdout.FlushAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task WriteNativeMessageAsync(Stream stdout, string json, CancellationToken ct)
+    {
+        var bytes = Encoding.UTF8.GetBytes(json);
+        var lenBuf = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(lenBuf, (uint)bytes.Length);
+        await stdout.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+        await stdout.WriteAsync(bytes, ct).ConfigureAwait(false);
+        await stdout.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private const uint TokenQuery = 0x0008;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafeHandle pipe, out uint serverProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out SafeAccessTokenHandle tokenHandle);
+
+    private static bool VerifyPipeServerIsTrustedService(NamedPipeClientStream pipe)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        try
+        {
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) || pid == 0)
+            {
+                return false;
+            }
+
+            using var proc = Process.GetProcessById((int)pid);
+            var exePath = proc.MainModule?.FileName;
+            var expectedPath = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
+            if (string.IsNullOrWhiteSpace(exePath)
+                || !string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!OpenProcessToken(proc.Handle, TokenQuery, out var tokenHandle))
+            {
+                return false;
+            }
+
+            using (tokenHandle)
+            using (var serverIdentity = new WindowsIdentity(tokenHandle.DangerousGetHandle()))
+            {
+                return serverIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
+            }
+        }
+        catch
+        {
+            return false;
         }
     }
 

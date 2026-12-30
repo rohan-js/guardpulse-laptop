@@ -7,6 +7,16 @@ const USAGE_CACHE_KEY = "gp_usage_cache";
 const BACKOFF_INITIAL_MS = 500;
 const BACKOFF_MAX_MS = 30_000;
 
+export function detectBrowserName() {
+  const ua = String(globalThis.navigator?.userAgent ?? "").toLowerCase();
+  if (ua.includes("firefox")) return "firefox";
+  if (ua.includes("edg/")) return "edge";
+  if (ua.includes("vivaldi")) return "vivaldi";
+  if (globalThis.navigator?.brave || ua.includes("brave")) return "brave";
+  if (ua.includes("chrome/")) return "chrome";
+  return "chromium";
+}
+
 export function createEmptyPolicy() {
   return {
     exactDomains: [],
@@ -103,9 +113,17 @@ export class NativeClient {
       });
 
       this.send({
-        type: "hello",
+        t: "hello",
+        browser: detectBrowserName(),
         extensionVersion: ext.runtime.getManifest?.().version ?? "0.0.0",
         userAgent: globalThis.navigator?.userAgent ?? "",
+        ts: Date.now(),
+      });
+
+      // Immediately request live policy so newly connected/reloaded extensions sync in <20ms.
+      this.send({
+        t: "policyGet",
+        req: `policy-${Date.now()}`,
         ts: Date.now(),
       });
 
@@ -150,12 +168,39 @@ export class NativeClient {
     }
   }
 
+  sendAck(revisionId, appliedAt = Date.now()) {
+    return this.send({
+      t: "ack",
+      revisionId: revisionId ?? null,
+      appliedAt,
+    });
+  }
+
+  sendTabClosed(url, reason = null) {
+    if (!url) return false;
+    return this.send({
+      t: "tabClosed",
+      url,
+      reason,
+      ts: Date.now(),
+    });
+  }
+
+  sendBrowserState(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return false;
+    return this.send({
+      t: "browser",
+      ...snapshot,
+      ts: Date.now(),
+    });
+  }
+
   flushTelemetry() {
     if (this.pendingTelemetry.length === 0) return false;
     if (!this.connected) return false;
     const batch = this.pendingTelemetry.splice(0, this.pendingTelemetry.length);
     const ok = this.send({
-      type: "usageBatch",
+      t: "usageBatch",
       items: batch,
       ts: Date.now(),
     });

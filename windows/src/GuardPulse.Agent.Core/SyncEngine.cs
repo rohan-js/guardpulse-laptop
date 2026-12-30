@@ -16,7 +16,8 @@ using GuardPulse.Protocol;
 /// </summary>
 public sealed class SyncEngine : IDisposable
 {
-    private const int ControlDebounceMs = 20;
+    private const int ControlDebounceMs = 0;
+    private const int ControlCoalesceMs = 10;
     private const int DesiredSettleRetryMs = 25;
     private const int DesiredSettleMaxAttempts = 40; // ~1s, then apply the validated snapshot anyway
     private const int ReapplyRetryMs = 5_000;
@@ -70,6 +71,7 @@ public sealed class SyncEngine : IDisposable
     private string? _currentControlRaw;
     private long _serverOffsetMs;
     private int _dispatchGeneration;
+    private int _dispatchScheduled;
     private bool _started;
     private bool _disposed;
     // Per-stream liveness: RTDB over REST has NO .info/connected events (the attach
@@ -238,10 +240,12 @@ public sealed class SyncEngine : IDisposable
         // (keep-alives arrive every ~30s even when nothing changes).
         // PairRequests stays separate (only while unpaired; broad auth fan-out), and
         // unlockRequests already has its own stream in the host.
-        StartStream(FirebasePaths.DeviceControlV2(_deviceId), HandleControlData, ct);
-        StartStream(FirebasePaths.DeviceSyncDesired(_deviceId), HandleDesiredData, ct);
-        StartStream(FirebasePaths.DeviceCommands(_deviceId), raw => CommandReceived?.Invoke(raw), ct);
-        StartStream(FirebasePaths.PairRequests(_deviceId), raw => PairRequestReceived?.Invoke(raw), ct);
+        await Task.WhenAll(
+            StartStreamAsync(FirebasePaths.DeviceControlV2(_deviceId), HandleControlData, ct),
+            StartStreamAsync(FirebasePaths.DeviceSyncDesired(_deviceId), HandleDesiredData, ct),
+            StartStreamAsync(FirebasePaths.DeviceCommands(_deviceId), raw => CommandReceived?.Invoke(raw), ct),
+            StartStreamAsync(FirebasePaths.PairRequests(_deviceId), raw => PairRequestReceived?.Invoke(raw), ct))
+            .ConfigureAwait(false);
 
         _ = RefreshOffsetLoopAsync(ct);
         _ = ControlPollLoopAsync(ct);
@@ -547,16 +551,16 @@ public sealed class SyncEngine : IDisposable
 
     // ----------------------------------------------------------------- streams
 
-    private void StartStream(string path, Action<string?> onData, CancellationToken ct)
+    private async Task StartStreamAsync(string path, Action<string?> onData, CancellationToken ct)
     {
         try
         {
-            var stream = _firebase.StreamAsync(
+            var stream = await _firebase.StreamAsync(
                 path,
                 onData,
                 error => StreamError?.Invoke(path, error),
                 ct,
-                onActivity: () => NoteStreamActivity(path));
+                onActivity: () => NoteStreamActivity(path)).ConfigureAwait(false);
             var shouldDispose = false;
             lock (_gate)
             {
@@ -716,32 +720,20 @@ public sealed class SyncEngine : IDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            try
-            {
-                HandleDesiredData(await _firebase.GetAsync(FirebasePaths.DeviceSyncDesired(_deviceId), ct).ConfigureAwait(false));
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                // transient REST failure; the next cycle retries
-                ReportDiagnosticError("Reconcile.Desired", ex);
-            }
-
-            try
-            {
-                HandleControlData(await _firebase.GetAsync(FirebasePaths.DeviceControlV2(_deviceId), ct).ConfigureAwait(false));
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            var desiredTask = FetchAndHandleAsync(
+                FirebasePaths.DeviceSyncDesired(_deviceId),
+                HandleDesiredData,
+                "Reconcile.Desired",
+                ct);
+            var controlTask = FetchAndHandleAsync(
+                FirebasePaths.DeviceControlV2(_deviceId),
+                HandleControlData,
+                "Reconcile.Control",
+                ct);
+            await Task.WhenAll(desiredTask, controlTask).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
             {
                 return;
-            }
-            catch (Exception ex)
-            {
-                // transient REST failure; the next cycle retries
-                ReportDiagnosticError("Reconcile.Control", ex);
             }
 
             string? target;
@@ -827,31 +819,24 @@ public sealed class SyncEngine : IDisposable
         if (result.Status == ControlParseStatus.Valid && result.Snapshot != null)
         {
             var snapshot = result.Snapshot;
+            bool coalesce;
             lock (_gate)
             {
-                // The valid snapshot becomes durable immediately (fail-closed offline
-                // protection) even before the debounce decides on dispatch/ack.
+                // Update in-memory state immediately so SSE reader thread never blocks on
+                // DPAPI/disk fsync; persistence runs asynchronously after ControlApplied.
                 _pendingSnapshot = snapshot;
                 _v2Activated = true;
                 _lastValidRevision = snapshot.RevisionId;
                 LastValidSnapshot = snapshot;
                 _pendingRaw = raw;
                 _currentControlRaw = raw;
-                try
-                {
-                    _secrets.Set(SnapshotSecretKey, raw!);
-                }
-                catch (Exception ex)
-                {
-                    // secret store hiccup; in-memory snapshot still enforces
-                    ReportDiagnosticError("PersistSnapshot", ex);
-                }
 
                 _dispatchGeneration++;
                 _pendingControlGen = _dispatchGeneration;
+                coalesce = Volatile.Read(ref _dispatchScheduled) != 0;
             }
 
-            ScheduleDispatch(ControlDebounceMs);
+            ScheduleDispatch(coalesce ? ControlCoalesceMs : ControlDebounceMs);
             return;
         }
 
@@ -884,6 +869,7 @@ public sealed class SyncEngine : IDisposable
     internal void HandleDesiredData(string? raw)
     {
         var parsed = ControlProtocol.ParseDesired(raw ?? "null");
+        bool coalesce;
         lock (_gate)
         {
             // Reconcile replays of the same desired revision (or of "no desired")
@@ -897,9 +883,10 @@ public sealed class SyncEngine : IDisposable
             _pendingDesired = parsed;
             _dispatchGeneration++;
             _pendingDesiredGen = _dispatchGeneration;
+            coalesce = Volatile.Read(ref _dispatchScheduled) != 0;
         }
 
-        ScheduleDispatch(ControlDebounceMs);
+        ScheduleDispatch(coalesce ? ControlCoalesceMs : ControlDebounceMs);
     }
 
     private void Reject(string? revisionId, string error, bool notifyFailed = true)
@@ -929,11 +916,16 @@ public sealed class SyncEngine : IDisposable
     private void ScheduleDispatch(int delayMs)
     {
         var generation = Volatile.Read(ref _dispatchGeneration);
+        Interlocked.Exchange(ref _dispatchScheduled, 1);
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delayMs).ConfigureAwait(false);
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs).ConfigureAwait(false);
+                }
+
                 if (generation != Volatile.Read(ref _dispatchGeneration))
                 {
                     return; // a newer control/desired event rescheduled the dispatch
@@ -945,6 +937,13 @@ public sealed class SyncEngine : IDisposable
             {
                 // dispatch must never crash the engine; rejection paths log via events
                 ReportDiagnosticError("Dispatch", ex);
+            }
+            finally
+            {
+                if (generation == Volatile.Read(ref _dispatchGeneration))
+                {
+                    Interlocked.Exchange(ref _dispatchScheduled, 0);
+                }
             }
         });
     }
@@ -993,6 +992,7 @@ public sealed class SyncEngine : IDisposable
                 // apply + ack anyway so the parent UI can recover from a stuck desired.
             }
 
+            string? rawToPersist;
             lock (_gate)
             {
                 // The engine writes state/applied back into the same devices/{id} node it
@@ -1009,9 +1009,26 @@ public sealed class SyncEngine : IDisposable
 
                 _lastDispatchedSnapshot = snapshot;
                 _lastDispatchedRaw = _pendingRaw;
+                rawToPersist = _pendingRaw;
             }
 
             ControlApplied?.Invoke(snapshot);
+            if (rawToPersist != null)
+            {
+                var captured = rawToPersist;
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        _secrets.Set(SnapshotSecretKey, captured);
+                    }
+                    catch (Exception ex)
+                    {
+                        // secret store hiccup; in-memory snapshot still enforces
+                        ReportDiagnosticError("PersistSnapshot", ex);
+                    }
+                });
+            }
             return;
         }
     }
@@ -1031,6 +1048,23 @@ public sealed class SyncEngine : IDisposable
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private async Task FetchAndHandleAsync(string path, Action<string?> handler, string context, CancellationToken ct)
+    {
+        try
+        {
+            handler(await _firebase.GetAsync(path, ct).ConfigureAwait(false));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            // transient REST failure; the next cycle retries
+            ReportDiagnosticError(context, ex);
+        }
+    }
 
     private void PersistAppliedLocked()
     {

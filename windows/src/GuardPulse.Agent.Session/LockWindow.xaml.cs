@@ -114,6 +114,7 @@ public partial class LockWindow : Window
 
     public event Action? DesktopMinimized;
     public event Action<string, string?>? AskParentRequested;
+    private readonly object _minimizedLock = new();
     private readonly Dictionary<int, string> _minimizedByPid = new();
     private volatile bool _isMinimizingBlockedApp;
     private long _minimizeGuardUntilTick;
@@ -158,8 +159,7 @@ public partial class LockWindow : Window
         }
 
         InstallKeyboardHook();
-        Topmost = false;
-        Topmost = true;
+        SetWindowTopmostNoActivate();
         Activate();
         Focus();
     }
@@ -179,44 +179,72 @@ public partial class LockWindow : Window
     }
 
     /// <summary>Drops minimized-window entries whose process has exited, so the
-    /// table never grows with dead PIDs across repeated hide paths.</summary>
+    /// table never grows with dead PIDs across repeated hide paths. Runs off the UI thread.</summary>
     private void PruneMinimized()
     {
-        if (_minimizedByPid.Count == 0) return;
-        var dead = new List<int>();
-        foreach (var pid in _minimizedByPid.Keys)
+        List<int> pids;
+        lock (_minimizedLock)
         {
-            bool alive;
-            try
-            {
-                using var proc = System.Diagnostics.Process.GetProcessById(pid);
-                alive = !proc.HasExited;
-            }
-            catch
-            {
-                alive = false;
-            }
-
-            if (!alive) dead.Add(pid);
+            if (_minimizedByPid.Count == 0) return;
+            pids = _minimizedByPid.Keys.ToList();
         }
 
-        foreach (var pid in dead) _minimizedByPid.Remove(pid);
+        _ = Task.Run(() =>
+        {
+            var dead = new List<int>();
+            foreach (var pid in pids)
+            {
+                bool alive;
+                try
+                {
+                    using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                    alive = !proc.HasExited;
+                }
+                catch
+                {
+                    alive = false;
+                }
+
+                if (!alive) dead.Add(pid);
+            }
+
+            if (dead.Count == 0) return;
+            lock (_minimizedLock)
+            {
+                foreach (var pid in dead) _minimizedByPid.Remove(pid);
+            }
+        });
     }
 
     /// <summary>Clears all tracked minimized windows (explicit service unlock):
     /// every entry is restored-or-dead, so nothing must survive the unlock.</summary>
     public void ClearMinimized()
     {
-        _minimizedByPid.Clear();
+        lock (_minimizedLock)
+        {
+            _minimizedByPid.Clear();
+        }
     }
 
     /// <summary>Uncloaks and restores EVERY minimized blocked app (used on unlock while
     /// the wall was in HoldDesktop, where CurrentAppKey is empty and per-key restore
-    /// would leave the blocked app cloaked and invisible).</summary>
+    /// would leave the blocked app cloaked and invisible). Runs off the UI thread.</summary>
     public void RestoreAllMinimized()
     {
-        if (_minimizedByPid.Count == 0) return;
-        foreach (var pid in _minimizedByPid.Keys.ToList())
+        List<int> pids;
+        lock (_minimizedLock)
+        {
+            if (_minimizedByPid.Count == 0) return;
+            pids = _minimizedByPid.Keys.ToList();
+            _minimizedByPid.Clear();
+        }
+
+        _ = Task.Run(() => RestorePids(pids));
+    }
+
+    private static void RestorePids(List<int> pids)
+    {
+        foreach (var pid in pids)
         {
             try
             {
@@ -256,8 +284,6 @@ public partial class LockWindow : Window
                 // pid gone: nothing to restore
             }
         }
-
-        _minimizedByPid.Clear();
     }
 
     /// <summary>
@@ -285,8 +311,7 @@ public partial class LockWindow : Window
         }
 
         InstallKeyboardHook();
-        Topmost = false;
-        Topmost = true;
+        SetWindowTopmostNoActivate();
         Activate();
         Focus();
     }
@@ -307,8 +332,7 @@ public partial class LockWindow : Window
 
             WindowState = WindowState.Normal;
             CoverVirtualDesktop();
-            Topmost = false;
-            Topmost = true;
+            SetWindowTopmostNoActivate();
             Activate();
             Focus();
         }
@@ -317,8 +341,7 @@ public partial class LockWindow : Window
             // Manual/Normal: re-snap over the virtual desktop instead of restoring
             // a single-monitor Maximized state.
             CoverVirtualDesktop();
-            Topmost = false;
-            Topmost = true;
+            SetWindowTopmostNoActivate();
             Activate();
             Focus();
         }
@@ -329,34 +352,26 @@ public partial class LockWindow : Window
         if (string.IsNullOrEmpty(appKey)) return;
         _minimizeGuardUntilTick = Environment.TickCount64 + 400;
         _isMinimizingBlockedApp = true;
-        try
+        _ = Task.Run(() =>
         {
-            foreach (var process in System.Diagnostics.Process.GetProcesses())
+            try
             {
-                using (process)
+                foreach (var process in System.Diagnostics.Process.GetProcesses())
                 {
-                    if (!MatchesAppKey(process, appKey)) continue;
-                    if (process.HasExited) continue;
-                    var pid = process.Id;
-                    _minimizedByPid[pid] = appKey;
-
-                    try
+                    using (process)
                     {
-                        var hwnd = process.MainWindowHandle;
-                        if (hwnd != IntPtr.Zero && IsWindowVisible(hwnd))
+                        if (!MatchesAppKey(process, appKey)) continue;
+                        if (process.HasExited) continue;
+                        var pid = process.Id;
+                        lock (_minimizedLock)
                         {
-                            CloakWindow(hwnd, true);
-                            ShowWindow(hwnd, SwMinimize);
+                            _minimizedByPid[pid] = appKey;
                         }
-                    }
-                    catch { }
 
-                    EnumWindows((hwnd, _) =>
-                    {
                         try
                         {
-                            GetWindowThreadProcessId(hwnd, out var winPid);
-                            if (winPid == (uint)pid && IsWindowVisible(hwnd))
+                            var hwnd = process.MainWindowHandle;
+                            if (hwnd != IntPtr.Zero && IsWindowVisible(hwnd))
                             {
                                 CloakWindow(hwnd, true);
                                 ShowWindow(hwnd, SwMinimize);
@@ -364,59 +379,48 @@ public partial class LockWindow : Window
                         }
                         catch { }
 
-                        return true;
-                    }, IntPtr.Zero);
+                        EnumWindows((hwnd, _) =>
+                        {
+                            try
+                            {
+                                GetWindowThreadProcessId(hwnd, out var winPid);
+                                if (winPid == (uint)pid && IsWindowVisible(hwnd))
+                                {
+                                    CloakWindow(hwnd, true);
+                                    ShowWindow(hwnd, SwMinimize);
+                                }
+                            }
+                            catch { }
+
+                            return true;
+                        }, IntPtr.Zero);
+                    }
                 }
             }
-        }
-        catch { }
-        finally
-        {
-            _isMinimizingBlockedApp = false;
-        }
+            catch { }
+            finally
+            {
+                _isMinimizingBlockedApp = false;
+            }
+        });
     }
 
     public void RestoreMinimized(string appKey)
     {
-        if (string.IsNullOrEmpty(appKey) || _minimizedByPid.Count == 0) return;
-        var pids = _minimizedByPid.Where(kv => string.Equals(kv.Value, appKey, StringComparison.OrdinalIgnoreCase))
-            .Select(kv => kv.Key).ToList();
-        foreach (var pid in pids)
+        if (string.IsNullOrEmpty(appKey)) return;
+        List<int> pids;
+        lock (_minimizedLock)
         {
-            try
-            {
-                try
-                {
-                    using var proc = System.Diagnostics.Process.GetProcessById(pid);
-                    var hwnd = proc.MainWindowHandle;
-                    if (hwnd != IntPtr.Zero)
-                    {
-                        CloakWindow(hwnd, false);
-                        ShowWindow(hwnd, SwRestore);
-                    }
-                }
-                catch { }
-
-                EnumWindows((hwnd, _) =>
-                {
-                    try
-                    {
-                        GetWindowThreadProcessId(hwnd, out var winPid);
-                        if (winPid == (uint)pid)
-                        {
-                            CloakWindow(hwnd, false);
-                            ShowWindow(hwnd, SwRestore);
-                        }
-                    }
-                    catch { }
-
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { }
-
-            _minimizedByPid.Remove(pid);
+            if (_minimizedByPid.Count == 0) return;
+            pids = _minimizedByPid
+                .Where(kv => string.Equals(kv.Value, appKey, StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var pid in pids) _minimizedByPid.Remove(pid);
         }
+
+        if (pids.Count == 0) return;
+        _ = Task.Run(() => RestorePids(pids));
     }
 
     /// <summary>Win+D / Escape shell gesture: cloak + minimize the blocked app's
@@ -494,15 +498,21 @@ public partial class LockWindow : Window
             var bypassNames = appKey switch
             {
                 "guardpulse.windows.taskmgr" => new[] { "taskmgr.exe" },
-                "guardpulse.windows.commandline" => new[] { "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe", "conhost.exe" },
+                "guardpulse.windows.commandline" => new[] { "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe", "wsl.exe", "wscript.exe", "cscript.exe", "mshta.exe" },
                 "guardpulse.windows.registry" => new[] { "regedit.exe", "regedt32.exe" },
-                "guardpulse.windows.settings" => new[] { "systemsettings.exe" },
+                "guardpulse.windows.settings" => new[] { "systemsettings.exe", "control.exe" },
                 "guardpulse.windows.installers" => new[] { "msiexec.exe" },
                 _ => Array.Empty<string>()
             };
             foreach (var n in bypassNames)
             {
                 if (string.Equals(fileName, n, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+
+            if (string.Equals(appKey, "guardpulse.windows.installers", StringComparison.OrdinalIgnoreCase)
+                && fileName.StartsWith("unins", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
 
             return false;
@@ -533,10 +543,25 @@ public partial class LockWindow : Window
         }
 
         CoverVirtualDesktop();
-        Topmost = false;
-        Topmost = true;
+        SetWindowTopmostNoActivate();
         Activate();
         Focus();
+    }
+
+    private void SetWindowTopmostNoActivate()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                _ = SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+                return;
+            }
+        }
+        catch { }
+
+        Topmost = true;
     }
 
     public void UpdatePinState(bool configured, long blockedUntilMs)
@@ -760,7 +785,8 @@ public partial class LockWindow : Window
                     {
                         using var target = System.Diagnostics.Process.GetProcessById(pid);
                         if (target.HasExited) continue;
-                        if (target.CloseMainWindow())
+                        // Suspended processes cannot pump WM_CLOSE, so skip CloseMainWindow() + 1s wait.
+                        if (!IsProcessSuspended(target) && target.CloseMainWindow())
                         {
                             if (target.WaitForExit(1000)) continue;
                         }
@@ -876,10 +902,40 @@ public partial class LockWindow : Window
         CloseBlockedApp(key);
     }
 
+    private static readonly IntPtr HwndTopmost = new(-1);
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoActivate = 0x0010;
     private const int SwMinimize = 6;
     private const int SwRestore = 9;
     private const int DwmwaCloak = 13;
     private const int DwmwaForceIconicRepresentation = 7;
+
+    private static bool IsProcessSuspended(System.Diagnostics.Process process)
+    {
+        try
+        {
+            var threads = process.Threads;
+            if (threads.Count == 0) return false;
+            foreach (System.Diagnostics.ProcessThread thread in threads)
+            {
+                if (thread.ThreadState != System.Diagnostics.ThreadState.Wait
+                    || thread.WaitReason != System.Diagnostics.ThreadWaitReason.Suspended)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     private static void CloakWindow(IntPtr hwnd, bool cloak)
     {

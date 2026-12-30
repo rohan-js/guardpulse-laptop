@@ -76,6 +76,20 @@ public static class HostsFileRewriter
         bool includeSafeSearch = false,
         int maxDomains = DefaultMaxDomains)
     {
+        return BuildBlock(categoriesToDomains, exactCustomDomains: null, includeSafeSearch, maxDomains);
+    }
+
+    /// <summary>
+    /// Builds the marked hosts block with an optional set of exact host-only custom domains.
+    /// Each exact custom domain emits <c>host</c> and <c>www.host</c> (never wildcard subdomains,
+    /// never path entries, never <see cref="NeverBlockDomains"/>), respecting <paramref name="maxDomains"/>.
+    /// </summary>
+    public static string BuildBlock(
+        IReadOnlyDictionary<string, IEnumerable<string>> categoriesToDomains,
+        IEnumerable<string>? exactCustomDomains,
+        bool includeSafeSearch = false,
+        int maxDomains = DefaultMaxDomains)
+    {
         if (maxDomains < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(maxDomains), "maxDomains cannot be negative.");
@@ -122,6 +136,56 @@ public static class HostsFileRewriter
             foreach (var domain in categoryEntries)
             {
                 builder.Append("0.0.0.0 ").Append(domain).Append('\n');
+            }
+        }
+
+        if (exactCustomDomains is not null && blockedDomains.Count < maxDomains)
+        {
+            var customEntries = new List<string>();
+            foreach (var raw in exactCustomDomains)
+            {
+                if (blockedDomains.Count >= maxDomains)
+                {
+                    break;
+                }
+
+                var host = raw?.Trim().ToLowerInvariant().TrimEnd('.');
+                if (string.IsNullOrEmpty(host)
+                    || host.Contains('/')
+                    || host.Contains('*')
+                    || host.StartsWith('.'))
+                {
+                    continue;
+                }
+
+                var baseHost = host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host;
+                if (string.IsNullOrEmpty(baseHost) || !baseHost.Contains('.'))
+                {
+                    continue;
+                }
+
+                foreach (var candidate in new[] { baseHost, "www." + baseHost })
+                {
+                    if (blockedDomains.Count >= maxDomains)
+                    {
+                        break;
+                    }
+
+                    if (!NeverBlockDomains.Contains(candidate) && blockedDomains.Add(candidate))
+                    {
+                        customEntries.Add(candidate);
+                    }
+                }
+            }
+
+            if (customEntries.Count > 0)
+            {
+                hasEntries = true;
+                builder.Append("# custom\n");
+                foreach (var domain in customEntries)
+                {
+                    builder.Append("0.0.0.0 ").Append(domain).Append('\n');
+                }
             }
         }
 

@@ -308,21 +308,35 @@ fun DiagnosticsScreen(
                     !updateAvailable
                 )
                 DiagnosticRow("Enforcement Mode", security.enforcementMode, security.enforcementMode != PolicyConstants.ENFORCEMENT_UNPROTECTED)
+                val isWindowsLaptop = syncState.devices
+                    .firstOrNull { it.deviceId == selectedDeviceId }
+                    ?.platform != PolicyConstants.PLATFORM_ANDROID_TV
+                if (!isWindowsLaptop) {
+                    DiagnosticRow(
+                        if (security.deviceAdminSetupAvailable) "Device Admin" else "Device Admin unavailable",
+                        if (security.deviceAdmin) "Active" else if (!security.deviceAdminSetupAvailable) "Unavailable" else "Needs setup",
+                        security.deviceAdmin || !security.deviceAdminSetupAvailable
+                    )
+                    DiagnosticRow("Accessibility", if (security.accessibility) "Active" else "Needs action", security.accessibility)
+                    DiagnosticRow("Usage Access", if (security.usageAccess) "Active" else "Needs action", security.usageAccess)
+                    DiagnosticRow(
+                        "Background Access",
+                        if (security.backgroundUnrestricted) "Unrestricted" else "Battery restricted",
+                        security.backgroundUnrestricted
+                    )
+                }
                 DiagnosticRow(
-                    if (security.deviceAdminSetupAvailable) "Device Admin" else "Device Admin unavailable",
-                    if (security.deviceAdmin) "Active" else if (!security.deviceAdminSetupAvailable) "Unavailable" else "Needs setup",
-                    security.deviceAdmin || !security.deviceAdminSetupAvailable
+                    "Browser Extension",
+                    when (security.browserExtensionConnected) {
+                        true -> "Connected"
+                        false -> "Disconnected"
+                        null -> "Not Installed"
+                    },
+                    security.browserExtensionConnected == true
                 )
-                DiagnosticRow("Accessibility", if (security.accessibility) "Active" else "Needs action", security.accessibility)
-                DiagnosticRow("Usage Access", if (security.usageAccess) "Active" else "Needs action", security.usageAccess)
                 DiagnosticRow("Network Filter", "Not required for app locks", true)
-                DiagnosticRow(
-                    "Background Access",
-                    if (security.backgroundUnrestricted) "Unrestricted" else "Battery restricted",
-                    security.backgroundUnrestricted
-                )
                 DiagnosticRow("PIN", if (security.pinConfigured) "Configured" else "Missing", security.pinConfigured)
-                if (security.pinConfigured && security.pinHashVersion in 0 until PinHasher.CURRENT_VERSION) {
+                if (security.pinConfigured && security.pinHashVersion in 1 until PinHasher.CURRENT_VERSION) {
                     Text(
                         text = "PIN security upgrade required. Re-set the PIN in PIN & App Lock.",
                         style = MaterialTheme.typography.bodySmall,
@@ -405,7 +419,21 @@ fun DiagnosticsScreen(
                     DiagnosticRow("Policy applied", formatTimestamp(it), true)
                 }
                 computePipelineLatencyMs(syncState.syncRuntime, syncState.desiredRevision, syncState.appliedRevision)?.let { ms ->
-                    DiagnosticRow("Pipeline latency", "$ms ms", ms < 5_000L)
+                    val tier = when {
+                        ms < 1_000L -> "Fast"
+                        ms < 3_000L -> "Normal"
+                        else -> "Slow"
+                    }
+                    DiagnosticRow("Pipeline latency", "$ms ms ($tier)", ms < 5_000L)
+                }
+                val reqAt = syncState.desiredRevision?.requestedAt
+                val recAt = syncState.syncRuntime.lastPolicyReceivedAt
+                val appAt = syncState.syncRuntime.lastPolicyAppliedAt
+                if (reqAt != null && recAt != null && recAt >= reqAt) {
+                    DiagnosticRow("Delivery delay", "${recAt - reqAt} ms", (recAt - reqAt) < 3_000L)
+                }
+                if (recAt != null && appAt != null && appAt >= recAt) {
+                    DiagnosticRow("Local apply", "${appAt - recAt} ms", (appAt - recAt) < 2_000L)
                 }
                 syncState.syncRuntime.lastUsageWriteAt?.let {
                     DiagnosticRow("Usage updated", formatTimestamp(it), true)
@@ -709,11 +737,15 @@ private fun ScreenSnapshotCard(
     onCaptureSnapshot: () -> Unit,
     onClearSnapshot: () -> Unit
 ) {
+    val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
-    val bitmap = remember(snapshot?.imageBase64, snapshot?.encryptedEnvelope) {
+    val recipientPrivateKey = remember(context) {
+        runCatching { E2eeCrypto.getOrCreateKeyPair(context).privateKey }.getOrNull()
+    }
+    val bitmap = remember(snapshot?.imageBase64, snapshot?.encryptedEnvelope, recipientPrivateKey) {
         snapshot?.let { snap ->
             runCatching {
-                val bytes = E2eeCrypto.decodeSnapshotBytes(snap) ?: return@runCatching null
+                val bytes = E2eeCrypto.decodeSnapshotBytes(snap, recipientPrivateKey) ?: return@runCatching null
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
             }.getOrNull()
         }

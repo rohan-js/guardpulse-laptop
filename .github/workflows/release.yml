@@ -126,6 +126,14 @@ jobs:
             Write-Host "Copied content blocklists to $blocklistsDst"
           }
 
+          $extDistSrc = "extension/dist"
+          if (Test-Path $extDistSrc) {
+            $extDistDst = Join-Path $stage "extension"
+            New-Item -ItemType Directory -Path $extDistDst -Force | Out-Null
+            Copy-Item -Path "$extDistSrc\*" -Destination $extDistDst -Recurse -Force
+            Write-Host "Copied extension/dist to $extDistDst"
+          }
+
       # Windows Authenticode signing:
       # - Current path: PFX signing when WINDOWS_PFX_BASE64 / WINDOWS_PFX_PASSWORD secrets are set.
       # - $0 OSS alternative: SignPath Foundation (https://signpath.org/) — free code signing for
@@ -167,14 +175,19 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Materialize firebase-local.iss (optional)
+      - name: Build MV3 browser extension
+        shell: pwsh
+        run: |
+          npm --prefix extension run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Materialize firebase-local.iss
         shell: pwsh
         env:
           WINDOWS_FIREBASE_API_KEY: ${{ secrets.WINDOWS_FIREBASE_API_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_FIREBASE_API_KEY)) {
-            Write-Host "WINDOWS_FIREBASE_API_KEY not configured; installer.iss will use placeholder key."
-            exit 0
+            throw "WINDOWS_FIREBASE_API_KEY secret is required for release builds (refusing to ship placeholder key)."
           }
           $escaped = $env:WINDOWS_FIREBASE_API_KEY.Trim().Replace('"', '""')
           $content = "#define FirebaseApiKey `"$escaped`"`n"
@@ -254,28 +267,28 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Materialize firebase.local.properties (optional)
+      - name: Materialize firebase.local.properties
         env:
           ANDROID_FIREBASE_API_KEY: ${{ secrets.ANDROID_FIREBASE_API_KEY }}
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
           ANDROID_PARENT_APP_ID: ${{ secrets.ANDROID_PARENT_APP_ID }}
         run: |
-          if [ -n "$ANDROID_FIREBASE_API_KEY" ] && [ -n "$FIREBASE_PROJECT_ID" ] && [ -n "$FIREBASE_DATABASE_URL" ]; then
-            {
-              echo "firebase.apiKey=${ANDROID_FIREBASE_API_KEY}"
-              echo "firebase.projectId=${FIREBASE_PROJECT_ID}"
-              echo "firebase.databaseUrl=${FIREBASE_DATABASE_URL}"
-              if [ -n "$ANDROID_PARENT_APP_ID" ]; then
-                echo "parent.appId=${ANDROID_PARENT_APP_ID}"
-              fi
-            } > firebase.local.properties
-            echo "Materialized firebase.local.properties"
-          else
-            echo "Android Firebase secrets not configured; skipping firebase.local.properties."
+          if [ -z "$ANDROID_FIREBASE_API_KEY" ] || [ -z "$FIREBASE_PROJECT_ID" ] || [ -z "$FIREBASE_DATABASE_URL" ]; then
+            echo "ERROR: ANDROID_FIREBASE_API_KEY, FIREBASE_PROJECT_ID, and FIREBASE_DATABASE_URL secrets are required for release builds." >&2
+            exit 1
           fi
+          {
+            echo "firebase.apiKey=${ANDROID_FIREBASE_API_KEY}"
+            echo "firebase.projectId=${FIREBASE_PROJECT_ID}"
+            echo "firebase.databaseUrl=${FIREBASE_DATABASE_URL}"
+            if [ -n "$ANDROID_PARENT_APP_ID" ]; then
+              echo "parent.appId=${ANDROID_PARENT_APP_ID}"
+            fi
+          } > firebase.local.properties
+          echo "Materialized firebase.local.properties"
 
-      - name: Materialize keystore and signing.local.properties (optional)
+      - name: Materialize keystore and signing.local.properties
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -283,21 +296,21 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_EXPECTED_SHA256: ${{ secrets.ANDROID_EXPECTED_SHA256 }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
-            {
-              echo "storeFile=release.keystore"
-              echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
-              echo "keyAlias=${ANDROID_KEY_ALIAS}"
-              echo "keyPassword=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-              if [ -n "$ANDROID_EXPECTED_SHA256" ]; then
-                echo "expectedSha256=${ANDROID_EXPECTED_SHA256}"
-              fi
-            } > signing.local.properties
-            echo "Materialized release.keystore and signing.local.properties"
-          else
-            echo "Android signing secrets not configured; building unsigned release APK."
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets are required for release builds (refusing to ship unsigned APK)." >&2
+            exit 1
           fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+          {
+            echo "storeFile=release.keystore"
+            echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            if [ -n "$ANDROID_EXPECTED_SHA256" ]; then
+              echo "expectedSha256=${ANDROID_EXPECTED_SHA256}"
+            fi
+          } > signing.local.properties
+          echo "Materialized release.keystore and signing.local.properties"
 
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
@@ -350,47 +363,40 @@ jobs:
           name: android-apk
           path: release-assets
 
-      - name: Generate manifest.json
+      - name: Generate manifest.json (with inline ECDSA P-256 signature)
         env:
           VERSION: ${{ needs.build-windows.outputs.version }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          OTA_ECDSA_PRIVATE_KEY_PEM: ${{ secrets.OTA_ECDSA_PRIVATE_KEY_PEM }}
         run: |
           EXE="release-assets/DeviceServiceSetup-${VERSION}.exe"
           SHA=$(sha256sum "$EXE" | awk '{print $1}')
           URL="https://github.com/${REPO}/releases/download/${TAG}/DeviceServiceSetup-${VERSION}.exe"
-          SHA="$SHA" URL="$URL" node -e '
+          EXE="$EXE" SHA="$SHA" URL="$URL" node -e '
             const fs = require("fs");
+            const crypto = require("crypto");
             const manifest = {
               version: process.env.VERSION,
               sha256: process.env.SHA,
               url: process.env.URL
             };
+            const pem = (process.env.OTA_ECDSA_PRIVATE_KEY_PEM || "").trim();
+            if (pem) {
+              const privateKey = crypto.createPrivateKey(pem.replace(/\\n/g, "\n"));
+              const exeBytes = fs.readFileSync(process.env.EXE);
+              const sig = crypto.sign("sha256", exeBytes, {
+                key: privateKey,
+                dsaEncoding: "ieee-p1363"
+              });
+              manifest.signature = sig.toString("base64");
+              console.log("Signed installer EXE bytes with ECDSA P-256 (inline signature in manifest.json).");
+            } else {
+              console.log("OTA_ECDSA_PRIVATE_KEY_PEM not configured; manifest.json written without inline signature.");
+            }
             fs.writeFileSync("release-assets/manifest.json", JSON.stringify(manifest, null, 2) + "\n");
           '
           cat release-assets/manifest.json
-
-      - name: Sign manifest.json with Ed25519 (optional)
-        env:
-          ED25519_PRIVATE_KEY_BASE64: ${{ secrets.ED25519_PRIVATE_KEY_BASE64 }}
-        run: |
-          if [ -z "$ED25519_PRIVATE_KEY_BASE64" ]; then
-            echo "ED25519_PRIVATE_KEY_BASE64 not configured; skipping manifest.json.sig."
-            exit 0
-          fi
-          node -e '
-            const fs = require("fs");
-            const crypto = require("crypto");
-            const raw = Buffer.from(process.env.ED25519_PRIVATE_KEY_BASE64.trim(), "base64");
-            const text = raw.toString("utf8");
-            const privateKey = text.includes("BEGIN PRIVATE KEY")
-              ? crypto.createPrivateKey(text)
-              : crypto.createPrivateKey({ key: raw, format: "der", type: "pkcs8" });
-            const manifest = fs.readFileSync("release-assets/manifest.json");
-            const sig = crypto.sign(null, manifest, privateKey);
-            fs.writeFileSync("release-assets/manifest.json.sig", sig.toString("base64") + "\n");
-          '
-          echo "Generated release-assets/manifest.json.sig"
 
       - name: Upload combined release artifacts
         uses: actions/upload-artifact@v4

@@ -29,6 +29,7 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(ShowMessageBroadcast))]
 [JsonSerializable(typeof(FocusStateBroadcast))]
 [JsonSerializable(typeof(CaptureSnapshotBroadcast))]
+[JsonSerializable(typeof(ExtensionPolicyPayload))]
 [JsonSerializable(typeof(WatchdogPingReply))]
 [JsonSerializable(typeof(PinRetryState))]
 [JsonSerializable(typeof(JsonObject))]
@@ -92,6 +93,17 @@ internal sealed record ShowMessageBroadcast(string T, string Text);
 internal sealed record FocusStateBroadcast(string T, bool StrictActive, long UntilMs, bool ChallengeRequired);
 
 internal sealed record CaptureSnapshotBroadcast(string T, string Req, bool ShowNotice = false);
+
+internal sealed record ExtensionPolicyPayload(
+    string T,
+    string Revision,
+    IReadOnlyList<string> ExactDomains,
+    IReadOnlyList<string> Domains,
+    IReadOnlyList<string> Paths,
+    bool SafeSearch,
+    bool YouTubeShortsBlocked,
+    IReadOnlyList<string> BlockedYouTubeChannels,
+    int BlockPagePort);
 
 internal sealed record WatchdogPingReply(string T, bool Ok, int Pid, long UptimeMs);
 

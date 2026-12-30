@@ -83,6 +83,7 @@ import com.guardpulse.parentcontrol.shared.ControlBudget
 import com.guardpulse.parentcontrol.shared.ControlBonusGrants
 import com.guardpulse.parentcontrol.shared.ControlContentFilter
 import com.guardpulse.parentcontrol.shared.ControlGuardFlags
+import com.guardpulse.parentcontrol.shared.ControlInstantLock
 import com.guardpulse.parentcontrol.shared.ControlSchedule
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
@@ -104,6 +105,7 @@ class MainActivity : FragmentActivity() {
     private var appUnlocked by mutableStateOf(true)
     private var biometricError by mutableStateOf<String?>(null)
     private var pendingDeepLinkRoute by mutableStateOf<GuardPulseRoute?>(null)
+    private var pendingDeepLinkDeviceId by mutableStateOf<String?>(null)
     private var skipNextRelock = false
     private var stoppedAtElapsedMs = 0L
 
@@ -136,6 +138,13 @@ class MainActivity : FragmentActivity() {
             val state by syncViewModel.state.collectAsStateWithLifecycle(
                 lifecycleOwner = this@MainActivity
             )
+            LaunchedEffect(state.signedIn, pendingDeepLinkDeviceId) {
+                val targetId = pendingDeepLinkDeviceId
+                if (state.signedIn && !targetId.isNullOrBlank()) {
+                    syncViewModel.selectDevice(targetId)
+                    pendingDeepLinkDeviceId = null
+                }
+            }
             val themeMode by parentPreferences.themeMode.collectAsStateWithLifecycle(
                 lifecycleOwner = this@MainActivity
             )
@@ -233,16 +242,16 @@ class MainActivity : FragmentActivity() {
                                     if (durationMinutes != null) {
                                         state.serverNow + durationMinutes * 60_000L
                                     } else {
-                                        state.serverNow + 365L * 86_400_000L
+                                        0L
                                     }
                                 } else {
                                     0L
                                 }
-                                syncViewModel.updateStrictFocus(
-                                    ControlStrictFocus(
+                                syncViewModel.setInstantLock(
+                                    ControlInstantLock(
                                         enabled = enabled,
                                         until = until,
-                                        challengeRequired = true
+                                        reason = if (enabled) "Paused by parent" else null
                                     )
                                 )
                             },
@@ -302,7 +311,11 @@ class MainActivity : FragmentActivity() {
         intent ?: return
         val deviceId = intent.getStringExtra(ParentNotifications.EXTRA_DEVICE_ID)
         if (!deviceId.isNullOrBlank()) {
-            syncViewModel.selectDevice(deviceId)
+            if (syncViewModel.state.value.signedIn) {
+                syncViewModel.selectDevice(deviceId)
+            } else {
+                pendingDeepLinkDeviceId = deviceId
+            }
         }
         val openTab = intent.getStringExtra(ParentNotifications.EXTRA_OPEN_TAB)
         if (!openTab.isNullOrBlank()) {
@@ -640,6 +653,7 @@ private fun ParentDashboard(
 
     val effectiveControl = syncState.desiredControl ?: syncState.confirmedControl
     val effectiveStrictFocus = effectiveControl?.strictFocus ?: ControlStrictFocus()
+    val effectiveInstantLock = effectiveControl?.instantLock ?: ControlInstantLock()
     val effectiveSchedule = effectiveControl?.schedule ?: ControlSchedule()
     val effectiveBudget: ControlBudget? = effectiveControl?.budget
     val effectiveBonus: ControlBonusGrants = effectiveControl?.bonus ?: ControlBonusGrants()
@@ -716,12 +730,14 @@ private fun ParentDashboard(
                     selectedDeviceId = selectedDeviceId,
                     serverNow = syncState.serverNow,
                     strictFocus = effectiveStrictFocus,
+                    instantLock = effectiveInstantLock,
                     unlockRequests = unlockRequests,
                     apps = apps,
                     appVersion = syncState.appVersion,
                     latestLaptopVersion = syncState.latestLaptopVersion,
                     checkingUpdate = syncState.checkingUpdate,
                     instantLockPending = controlPending,
+                    pendingUnpairIds = syncState.pendingUnpairIds,
                     onSetInstantLock = onSetInstantLock,
                     onApproveUnlock = onApproveUnlock,
                     onDenyUnlock = onDenyUnlock,
@@ -744,7 +760,7 @@ private fun ParentDashboard(
                     isRefreshing = loadingDevices,
                     onConfirmAction = confirm,
                     onError = { err ->
-                        confirm("Could not open link", err, "OK", false) {}
+                        confirm("Action failed", err, "OK", false) {}
                     }
                 )
             }

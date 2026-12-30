@@ -9,9 +9,11 @@ import com.guardpulse.parentcontrol.shared.ControlAutoModeRule
 import com.guardpulse.parentcontrol.shared.ControlBonusGrants
 import com.guardpulse.parentcontrol.shared.ControlContentFilter
 import com.guardpulse.parentcontrol.shared.ControlGuardFlags
+import com.guardpulse.parentcontrol.shared.ControlInstantLock
 import com.guardpulse.parentcontrol.shared.ControlPin
 import com.guardpulse.parentcontrol.shared.ControlSchedule
 import com.guardpulse.parentcontrol.shared.ControlSiteRule
+import com.guardpulse.parentcontrol.shared.ControlSnapshotV2
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.FirebasePaths
 import com.guardpulse.parentcontrol.shared.FirebaseServerClock
@@ -158,12 +160,16 @@ class ParentRepository(
         activeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         activeTimeoutRunnable = null
         controlWriteInFlight = false
+        val discarded = controlWriteQueue.toList()
         controlWriteQueue.clear()
+        discarded.forEach { it.onError("Cancelled: device changed") }
     }
 
     fun onConnectionChanged(connected: Boolean) {
         if (!connected && controlWriteInFlight) {
             releaseInFlight(controlWriteGeneration)
+        } else if (connected && !controlWriteInFlight && controlWriteQueue.isNotEmpty()) {
+            startNextControlWrite()
         }
     }
 
@@ -179,13 +185,24 @@ class ParentRepository(
         onError: (String) -> Unit
     ) {
         val uid = requireUid(onError) ?: return
-        val ref = database.child(FirebasePaths.pairRequests(deviceId)).push()
+        val cleanDeviceId = deviceId.trim()
+        if (cleanDeviceId.isEmpty() || !PAIR_DEVICE_ID_REGEX.matches(cleanDeviceId)) {
+            onError("Invalid device ID format")
+            return
+        }
+        val cleanCode = manualCode.trim()
+        if (secret.isNullOrBlank() && !cleanCode.matches(Regex("^\\d{6}$"))) {
+            onError("Enter a valid 6-digit pairing code or scan the QR code")
+            return
+        }
+        val ref = runCatching { database.child(FirebasePaths.pairRequests(cleanDeviceId)).push() }
+            .getOrElse { return onError(it.message ?: "Invalid device ID") }
         val requestId = ref.key ?: return onError("Could not create pair request")
         ref.setValue(
             mapOf(
                 "parentUid" to uid,
                 "secret" to secret,
-                "code" to manualCode.ifBlank { null },
+                "code" to cleanCode.ifBlank { null },
                 "createdAt" to ServerValue.TIMESTAMP,
                 "expiresAt" to serverClock.now() + PolicyConstants.PAIRING_TTL_MS,
                 "status" to PolicyConstants.COMMAND_PENDING
@@ -202,32 +219,33 @@ class ParentRepository(
         safeMode: SafeModeState,
         pin: ControlPin?,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        existingControl: ControlSnapshotV2? = null
     ) {
         val uid = requireUid(onError) ?: return
         enqueueControlWrite(onError) { generation ->
             val revisionId = newRevisionId(deviceId)
-            val control = mapOf<String, Any?>(
-                "schemaVersion" to PolicyConstants.SYNC_PROTOCOL_VERSION,
-                "revisionId" to revisionId,
-                "updatedAt" to ServerValue.TIMESTAMP,
-                "updatedBy" to uid,
-                "apps" to encodedPolicyValues(policies, ::appPolicyValue),
-                "modes" to modes.associate { mode -> mode.modeId to modeValue(mode) },
-                "activeMode" to activeMode.modeId?.let {
+            val control = buildMap<String, Any?> {
+                put("schemaVersion", PolicyConstants.SYNC_PROTOCOL_VERSION)
+                put("revisionId", revisionId)
+                put("updatedAt", ServerValue.TIMESTAMP)
+                put("updatedBy", uid)
+                put("apps", encodedPolicyValues(policies, ::appPolicyValue))
+                put("modes", modes.associate { mode -> mode.modeId to modeValue(mode) })
+                put("activeMode", activeMode.modeId?.let {
                     mapOf(
                         "modeId" to it,
                         "modeName" to activeMode.modeName,
                         "activatedAt" to activeMode.activatedAt
                     )
-                },
-                "safeMode" to mapOf(
+                })
+                put("safeMode", mapOf(
                     "enabled" to safeMode.enabled,
                     "until" to (safeMode.until ?: 0L),
                     "startedAt" to safeMode.startedAt,
                     "startedBy" to safeMode.startedBy
-                ),
-                "pin" to pin?.let {
+                ))
+                put("pin", pin?.let {
                     mapOf(
                         "salt" to it.salt,
                         "hash" to it.hash,
@@ -236,8 +254,27 @@ class ParentRepository(
                         "iterations" to it.iterations,
                         "updatedAt" to it.updatedAt
                     )
+                })
+                existingControl?.schedule?.let { put("schedule", it.toFirebaseMap()) }
+                existingControl?.budget?.let { put("budget", it.toFirebaseMap()) }
+                existingControl?.contentFilter?.let { put("contentFilter", it.toFirebaseMap()) }
+                existingControl?.allowlist?.let { put("allowlist", it.toFirebaseMap()) }
+                existingControl?.customBlockedDomains?.let { put("customBlockedDomains", it.domains) }
+                existingControl?.exemptAdmins?.let { put("exemptAdmins", it.toFirebaseMap()) }
+                existingControl?.disableTaskManager?.let { put("disableTaskManager", it.toFirebaseMap()) }
+                existingControl?.autoModes?.let { put("autoModes", it.map { r -> r.toFirebaseMap() }) }
+                existingControl?.siteRules?.let { rules ->
+                    put(
+                        "siteRules",
+                        rules.mapKeys { PackageKeys.encode(it.key) }
+                            .mapValues { it.value.toFirebaseMap() }
+                    )
                 }
-            )
+                existingControl?.strictFocus?.let { put("strictFocus", it.toFirebaseMap()) }
+                existingControl?.instantLock?.let { put("instantLock", it.toFirebaseMap()) }
+                existingControl?.guardFlags?.let { put("guardFlags", it.toFirebaseMap()) }
+                existingControl?.bonus?.let { put("bonus", it.toFirebaseMap()) }
+            }
             val updates = mutableMapOf<String, Any?>(FirebasePaths.deviceControlV2(deviceId) to control)
             addDesiredRevision(updates, deviceId, revisionId, PolicyConstants.REVISION_MIGRATION, "control", uid)
             database.updateChildren(updates).finishQueuedWrite(generation, onSuccess, onError, "Control migration failed")
@@ -369,10 +406,11 @@ class ParentRepository(
             it.modeId.isNotBlank() &&
                 it.days.isNotEmpty() &&
                 it.startMinute in 0..1439 &&
-                it.endMinute in 0..1439
+                it.endMinute in 0..1439 &&
+                it.startMinute != it.endMinute
         } ?: true
         if (!valid) {
-            onError("Invalid auto-mode rule")
+            onError("Invalid auto-mode rule (start and end times must differ)")
             return
         }
         controlUpdate(deviceId, PolicyConstants.REVISION_AUTO_MODES, "autoModes", onSuccess, onError) { updates ->
@@ -416,6 +454,31 @@ class ParentRepository(
         controlUpdate(deviceId, PolicyConstants.REVISION_STRICT_FOCUS, "strictFocus", onSuccess, onError) { updates ->
             updates[FirebasePaths.deviceControlV2StrictFocus(deviceId)] = strictFocus?.toFirebaseMap()
         }
+    }
+
+    /** Instant whole-device pause/lock; null clears it. */
+    fun setInstantLock(
+        deviceId: String,
+        instantLock: ControlInstantLock?,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        controlUpdate(deviceId, PolicyConstants.REVISION_INSTANT_LOCK, "instantLock", onSuccess, onError) { updates ->
+            updates[FirebasePaths.deviceControlV2InstantLock(deviceId)] = instantLock?.toFirebaseMap()
+        }
+    }
+
+    /** Publish this parent's X25519 public key for E2EE screen snapshots. */
+    fun publishE2eePublicKey(
+        deviceId: String,
+        uid: String,
+        publicKeyBase64Url: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        database.child("${FirebasePaths.deviceE2eeKeys(deviceId)}/$uid")
+            .setValue(publicKeyBase64Url)
+            .complete(onSuccess, onError, "Could not publish encryption key")
     }
 
     /** Guard hardening & productivity flags; null clears them. */
@@ -788,9 +851,28 @@ class ParentRepository(
             onError("Enter a valid parent UID")
             return
         }
-        val updates = buildAddCoOwnerUpdates(deviceId, trimmed, deviceLabel)
-        database.updateChildren(updates)
-            .complete(onSuccess, onError, "Add co-parent failed")
+        val effectiveLabel = deviceLabel?.trim()?.takeIf { it.isNotBlank() } ?: deviceId
+        val coOwnerRef = database.child("${FirebasePaths.deviceCoOwners(deviceId)}/$trimmed")
+        // Two-step write: RTDB rules require coOwners/{uid} to exist before users/{uid}/devices/{id} is written.
+        coOwnerRef.setValue(true)
+            .addOnSuccessListener {
+                database.child(FirebasePaths.userDevice(trimmed, deviceId))
+                    .setValue(
+                        mapOf(
+                            "deviceId" to deviceId,
+                            "label" to effectiveLabel,
+                            "pairedAt" to ServerValue.TIMESTAMP
+                        )
+                    )
+                    .addOnSuccessListener { onSuccess() }
+                    .addOnFailureListener { err ->
+                        coOwnerRef.removeValue()
+                        onError(err.message ?: "Add co-parent failed (rolled back)")
+                    }
+            }
+            .addOnFailureListener { err ->
+                onError(err.message ?: "Add co-parent failed")
+            }
     }
 
     fun removeCoOwner(
@@ -839,24 +921,36 @@ class ParentRepository(
             onError("Sign in again before deleting your account")
             return
         }
-        val deleteAuthAccount = {
-            currentUser.delete()
-                .addOnSuccessListener { onSuccess() }
-                .addOnFailureListener { err ->
-                    onError(err.message ?: "Account deletion failed — please sign in again and retry")
-                }
-        }
-        val updates = buildDeleteAccountUpdates(uid, devices) { deviceId ->
-            database.child(FirebasePaths.deviceCommands(deviceId)).push().key
-        }
-        if (updates.isEmpty()) {
-            deleteAuthAccount()
+        val lastSignIn = currentUser.metadata?.lastSignInTimestamp ?: 0L
+        val authAgeMs = System.currentTimeMillis() - lastSignIn
+        if (lastSignIn > 0L && authAgeMs > RECENT_AUTH_MAX_AGE_MS) {
+            onError("For security, sign out and sign back in before deleting your account")
             return
         }
-        database.updateChildren(updates)
-            .addOnSuccessListener { deleteAuthAccount() }
+        currentUser.reload()
             .addOnFailureListener { err ->
-                onError(err.message ?: "Could not delete device links before account deletion")
+                onError(err.message ?: "Could not verify session — sign in again before deleting your account")
+            }
+            .addOnSuccessListener {
+                val deleteAuthAccount = {
+                    currentUser.delete()
+                        .addOnSuccessListener { onSuccess() }
+                        .addOnFailureListener { err ->
+                            onError(err.message ?: "Account deletion failed — please sign in again and retry")
+                        }
+                }
+                val updates = buildDeleteAccountUpdates(uid, devices) { deviceId ->
+                    database.child(FirebasePaths.deviceCommands(deviceId)).push().key
+                }
+                if (updates.isEmpty()) {
+                    deleteAuthAccount()
+                    return@addOnSuccessListener
+                }
+                database.updateChildren(updates)
+                    .addOnSuccessListener { deleteAuthAccount() }
+                    .addOnFailureListener { err ->
+                        onError(err.message ?: "Could not delete device links before account deletion")
+                    }
             }
     }
 
@@ -962,7 +1056,7 @@ class ParentRepository(
     }
 
     private fun startNextControlWrite() {
-        if (controlWriteInFlight) return
+        if (controlWriteInFlight || !isPhoneConnected()) return
         val next = controlWriteQueue.removeFirstOrNull() ?: return
         val generation = ++controlWriteGeneration
         controlWriteInFlight = true
@@ -1017,5 +1111,7 @@ class ParentRepository(
 
     companion object {
         private const val CONTROL_WRITE_IN_FLIGHT_TIMEOUT_MS = 10_000L
+        private const val RECENT_AUTH_MAX_AGE_MS = 5 * 60_000L
+        private val PAIR_DEVICE_ID_REGEX = Regex("^[A-Za-z0-9_-]{8,128}$")
     }
 }

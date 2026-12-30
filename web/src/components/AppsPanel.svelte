@@ -14,6 +14,13 @@
   let newPackageName = $state('');
   let limitDrafts = $state<Record<string, string>>({});
   let sessionDrafts = $state<Record<string, string>>({});
+  let optimisticBlocked = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    // Clear optimistic overrides whenever a fresh snapshot arrives from RTDB
+    void gp.snapshot?.revisionId;
+    optimisticBlocked = {};
+  });
 
   let usageMap = $derived.by(() => {
     const m: Record<string, AppUsageState> = {};
@@ -64,7 +71,24 @@
   }
 
   async function toggleBlock(app: MergedAppRow): Promise<void> {
-    await saveAppPatch(buildAppPatch(app, !app.blocked), app.packageName);
+    const cur = optimisticBlocked[app.key] ?? app.blocked;
+    const next = !cur;
+    optimisticBlocked = { ...optimisticBlocked, [app.key]: next };
+    const id = gp.activeDeviceId;
+    const uid = gp.user?.uid;
+    if (!id || !uid) return;
+    await gp.runBusy('appPolicy', async () => {
+      const res = await writeControl(id, uid, buildAppPatch(app, next), 'appPolicy', app.packageName);
+      if (res.ok) {
+        gp.noteWritten(res.revisionId);
+        gp.toast('Sent to laptop — waiting for confirmation…', 'ok');
+      } else {
+        const reverted = { ...optimisticBlocked };
+        delete reverted[app.key];
+        optimisticBlocked = reverted;
+        gp.toast(res.error || 'Failed to update app policy.', 'err');
+      }
+    });
   }
 
   async function saveDailyLimit(app: MergedAppRow): Promise<void> {
@@ -180,7 +204,7 @@
     return { label: 'Allowed', tone: 'on' };
   }
 
-  let disabled = $derived(!!gp.busyAction || gp.pendingStatus === 'waiting');
+  let disabled = $derived(!!gp.busyAction);
 </script>
 
 <div class="card">
@@ -224,8 +248,9 @@
         {/if}
         {#each filteredApps as app (app.key)}
           {@const u = usageMap[app.key]}
-          {@const st = statusInfo(app, u)}
-          {@const isProtected = !!app.protectedReason && !(u ? u.lockBlocked : app.blocked)}
+          {@const effectiveBlocked = optimisticBlocked[app.key] ?? app.blocked}
+          {@const st = statusInfo({ ...app, blocked: effectiveBlocked }, u)}
+          {@const isProtected = !!app.protectedReason && !(u ? u.lockBlocked : effectiveBlocked)}
           {@const usedMs = u ? u.ms : 0}
           <tr class:rowbad={st.tone === 'bad'}>
             <td>
@@ -286,8 +311,8 @@
                 >
                   <input
                     type="checkbox"
-                    checked={!app.blocked}
-                    disabled={disabled || isProtected}
+                    checked={!effectiveBlocked}
+                    disabled={isProtected}
                     onchange={() => toggleBlock(app)}
                     aria-label="Allow {app.label}"
                   />

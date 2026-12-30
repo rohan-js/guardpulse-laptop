@@ -150,8 +150,13 @@ public sealed class UninstallGate
             try
             {
                 var permit = JsonSerializer.Deserialize(File.ReadAllText(this.PermitFilePath), CoreIgnoreNullJsonContext.Default.PermitFile);
-                return permit is { } p
-                    && this.time.GetUtcNow().ToUnixTimeMilliseconds() - p.IssuedAtMs <= (long)PermitTtl.TotalMilliseconds;
+                if (permit is not { } p)
+                {
+                    return false;
+                }
+
+                var age = this.time.GetUtcNow().ToUnixTimeMilliseconds() - p.IssuedAtMs;
+                return age >= 0 && age <= (long)PermitTtl.TotalMilliseconds;
             }
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {

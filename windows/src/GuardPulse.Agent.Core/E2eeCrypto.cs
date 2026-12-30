@@ -4,6 +4,8 @@ using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using GuardPulse.Protocol;
 
 /// <summary>
 /// Pure .NET 10, NativeAOT-compatible end-to-end encryption using
@@ -19,6 +21,7 @@ public static class E2eeCrypto
     public const int TagSizeBytes = 16;
 
     private static readonly byte[] HkdfInfo = Encoding.UTF8.GetBytes("GuardPulse-E2EE-v1");
+    private static readonly byte[] ZeroSalt = new byte[KeySizeBytes];
     private static readonly byte[] BasePointU = CreateBasePoint();
     private static readonly BigInteger FieldPrime = (BigInteger.One << 255) - 19;
     private static readonly BigInteger A24 = 121665;
@@ -115,7 +118,7 @@ public static class E2eeCrypto
 
         EnsureNonZeroSharedSecret(sharedSecret);
 
-        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: null, info: HkdfInfo);
+        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: ZeroSalt, info: HkdfInfo);
         CryptographicOperations.ZeroMemory(sharedSecret);
 
         var nonce = RandomNumberGenerator.GetBytes(NonceSizeBytes);
@@ -166,7 +169,7 @@ public static class E2eeCrypto
         var sharedSecret = X25519(recipientPrivateKey, senderPub);
         EnsureNonZeroSharedSecret(sharedSecret);
 
-        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: null, info: HkdfInfo);
+        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: ZeroSalt, info: HkdfInfo);
         CryptographicOperations.ZeroMemory(sharedSecret);
 
         var plaintext = new byte[ciphertext.Length];
@@ -184,6 +187,105 @@ public static class E2eeCrypto
 
     public static E2eeEnvelope? DeserializeEnvelope(string json)
         => JsonSerializer.Deserialize(json, CoreJsonContext.Default.E2eeEnvelope);
+
+    /// <summary>
+    /// Encrypts raw <paramref name="plaintext"/> bytes to <paramref name="recipientPublicKey"/>
+    /// using the canonical cross-platform v0.4.0 wire format:
+    /// HKDF-SHA256(salt=32 zero bytes, info="GuardPulse-E2EE-v1"), AES-256-GCM (no AAD),
+    /// unpadded base64url <c>epk</c>, <c>iv</c>, and <c>enc</c> (<c>ciphertext||tag</c>).
+    /// </summary>
+    public static CanonicalEnvelope EncryptCanonical(
+        ReadOnlySpan<byte> plaintext,
+        ReadOnlySpan<byte> recipientPublicKey)
+    {
+        if (recipientPublicKey.Length != KeySizeBytes)
+        {
+            throw new ArgumentException("Recipient public key must be 32 bytes.", nameof(recipientPublicKey));
+        }
+
+        var (ephemeralPriv, ephemeralPub) = GenerateKeyPair();
+        var sharedSecret = X25519(ephemeralPriv, recipientPublicKey);
+        CryptographicOperations.ZeroMemory(ephemeralPriv);
+
+        EnsureNonZeroSharedSecret(sharedSecret);
+
+        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: ZeroSalt, info: HkdfInfo);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+
+        var iv = RandomNumberGenerator.GetBytes(NonceSizeBytes);
+        var combined = new byte[plaintext.Length + TagSizeBytes];
+        var ciphertext = combined.AsSpan(0, plaintext.Length);
+        var tag = combined.AsSpan(plaintext.Length, TagSizeBytes);
+
+        using (var aes = new AesGcm(aesKey, TagSizeBytes))
+        {
+            aes.Encrypt(iv, plaintext, ciphertext, tag);
+        }
+
+        CryptographicOperations.ZeroMemory(aesKey);
+
+        return new CanonicalEnvelope
+        {
+            Epk = ToBase64Url(ephemeralPub),
+            Iv = ToBase64Url(iv),
+            Enc = ToBase64Url(combined),
+        };
+    }
+
+    private static string ToBase64Url(ReadOnlySpan<byte> bytes)
+        => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static byte[] FromBase64Url(string value)
+    {
+        var s = value.Trim().Replace('-', '+').Replace('_', '/');
+        switch (s.Length % 4)
+        {
+            case 2: s += "=="; break;
+            case 3: s += "="; break;
+        }
+
+        return Convert.FromBase64String(s);
+    }
+
+    /// <summary>Decrypts a canonical <see cref="CanonicalEnvelope"/> into raw plaintext bytes.</summary>
+    public static byte[] DecryptCanonical(CanonicalEnvelope envelope, ReadOnlySpan<byte> recipientPrivateKey)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        if (recipientPrivateKey.Length != KeySizeBytes)
+        {
+            throw new ArgumentException("Recipient private key must be 32 bytes.", nameof(recipientPrivateKey));
+        }
+
+        var senderPub = FromBase64Url(envelope.Epk);
+        var iv = FromBase64Url(envelope.Iv);
+        var combined = FromBase64Url(envelope.Enc);
+        if (combined.Length < TagSizeBytes)
+        {
+            throw new CryptographicException("E2EE canonical ciphertext is shorter than authentication tag.");
+        }
+
+        var sharedSecret = X25519(recipientPrivateKey, senderPub);
+        EnsureNonZeroSharedSecret(sharedSecret);
+
+        var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, sharedSecret, KeySizeBytes, salt: ZeroSalt, info: HkdfInfo);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+
+        var cipherLen = combined.Length - TagSizeBytes;
+        var plaintext = new byte[cipherLen];
+        using (var aes = new AesGcm(aesKey, TagSizeBytes))
+        {
+            aes.Decrypt(iv, combined.AsSpan(0, cipherLen), combined.AsSpan(cipherLen, TagSizeBytes), plaintext);
+        }
+
+        CryptographicOperations.ZeroMemory(aesKey);
+        return plaintext;
+    }
+
+    public static string SerializeCanonicalEnvelope(CanonicalEnvelope envelope)
+        => JsonSerializer.Serialize(envelope, CoreJsonContext.Default.CanonicalEnvelope);
+
+    public static CanonicalEnvelope? DeserializeCanonicalEnvelope(string json)
+        => JsonSerializer.Deserialize(json, CoreJsonContext.Default.CanonicalEnvelope);
 
     private static void EnsureNonZeroSharedSecret(ReadOnlySpan<byte> sharedSecret)
     {
@@ -237,6 +339,19 @@ public static class E2eeCrypto
 
     private static BigInteger ModPow(BigInteger value, BigInteger exponent)
         => BigInteger.ModPow(value, exponent, FieldPrime);
+
+    /// <summary>Canonical cross-platform v0.4.0 E2EE wire envelope (unpadded base64url).</summary>
+    public sealed class CanonicalEnvelope
+    {
+        [JsonPropertyName("epk")]
+        public string Epk { get; set; } = string.Empty;
+
+        [JsonPropertyName("iv")]
+        public string Iv { get; set; } = string.Empty;
+
+        [JsonPropertyName("enc")]
+        public string Enc { get; set; } = string.Empty;
+    }
 
     /// <summary>JSON-serializable E2EE envelope transported over RTDB or IPC.</summary>
     public sealed class E2eeEnvelope

@@ -17,13 +17,14 @@
 
   $effect(() => {
     const snap = gp.diagnosticsSnapshot;
+    const privKey = gp.e2eePrivateKey;
     if (!snap) {
       resolvedImage = null;
       snapshotNote = null;
       return;
     }
     let cancelled = false;
-    void resolveSnapshotImageBase64(snap, null).then((res) => {
+    void resolveSnapshotImageBase64(snap, privKey).then((res) => {
       if (cancelled) return;
       resolvedImage = res.imageBase64;
       snapshotNote = res.error || (res.encrypted ? 'Decrypted with X25519 E2EE' : null);
@@ -102,6 +103,7 @@
     const uid = gp.user?.uid;
     if (!id || !uid) return;
     await gp.runBusy('captureSnapshot', async () => {
+      await gp.ensureE2eeKey(id);
       await sendCommand(id, uid, 'captureSnapshot');
       gp.toast('Screen capture requested.', 'ok');
     });

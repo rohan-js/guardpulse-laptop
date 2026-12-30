@@ -271,7 +271,7 @@ export interface GuardFlagsSnapshot {
   safeSearch: boolean;
   blockPortableApps: boolean;
   blockUsbExecution: boolean;
-  dnsProxy: boolean;
+  strictBrowserGuard: boolean;
   pomodoroMinutes: number;
 }
 
@@ -497,6 +497,13 @@ export interface DiagnosticsLogs {
   updatedAt: number | null;
 }
 
+export interface MessageItem {
+  messageId: string;
+  text: string;
+  createdAt: number;
+  sentBy: string;
+}
+
 export interface SecurityRuntime {
   enforcementMode?: string;
   deviceOwner?: boolean;
@@ -517,6 +524,7 @@ export interface SecurityRuntime {
   budgetMinutesToday?: number;
   contentFilterActive?: boolean;
   allowlistActive?: boolean;
+  browserExtensionConnected?: boolean;
   customBlockedDomainsActive?: boolean;
   lastSyncError?: string;
   updatedAt?: number;
@@ -901,7 +909,7 @@ export function parseControl(raw: unknown): ParseControlResult {
         safeSearch: bool(gf.safeSearch) === true,
         blockPortableApps: bool(gf.blockPortableApps) === true,
         blockUsbExecution: bool(gf.blockUsbExecution) === true,
-        dnsProxy: bool(gf.dnsProxy) === true,
+        strictBrowserGuard: bool(gf.strictBrowserGuard) === true,
         pomodoroMinutes: rawPom >= 0 && rawPom <= 240 ? rawPom : 0,
       };
     }

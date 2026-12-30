@@ -180,8 +180,19 @@ public sealed class BlockPageServer : IDisposable
         foreach (var pair in queryString.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var eq = pair.IndexOf('=');
-            var key = eq >= 0 ? Uri.UnescapeDataString(pair[..eq].Replace('+', ' ')) : Uri.UnescapeDataString(pair.Replace('+', ' '));
-            var val = eq >= 0 ? Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' ')) : string.Empty;
+            var keyRaw = eq >= 0 ? pair[..eq].Replace('+', ' ') : pair.Replace('+', ' ');
+            var valRaw = eq >= 0 ? pair[(eq + 1)..].Replace('+', ' ') : string.Empty;
+            string key;
+            string val;
+            try
+            {
+                key = Uri.UnescapeDataString(keyRaw);
+                val = Uri.UnescapeDataString(valRaw);
+            }
+            catch (UriFormatException)
+            {
+                continue;
+            }
             if (!string.IsNullOrEmpty(key)) result[key] = val;
         }
         return result;

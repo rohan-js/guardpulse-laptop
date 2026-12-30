@@ -1,5 +1,6 @@
 package com.guardpulse.parentcontrol.parent
 
+import android.content.Context
 import java.math.BigInteger
 import java.security.SecureRandom
 import java.util.Base64
@@ -32,7 +33,11 @@ object E2eeCrypto {
     private const val KEY_LENGTH_BYTES = 32
     private const val NONCE_LENGTH_BYTES = 12
     private const val GCM_TAG_BITS = 128
+    private const val PREFS_NAME = "guardpulse_e2ee"
+    private const val KEY_PRIVATE = "x25519_priv"
+    private const val KEY_PUBLIC = "x25519_pub"
     private val HKDF_INFO = "GuardPulse-E2EE-v1".toByteArray(Charsets.UTF_8)
+    private val HKDF_SALT = ByteArray(KEY_LENGTH_BYTES)
 
     private val P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
     private val A24: BigInteger = BigInteger.valueOf(121665)
@@ -144,13 +149,13 @@ object E2eeCrypto {
         val ephemeral = generateKeyPair(random)
         val shared = x25519(ephemeral.privateKey, recipientPublicKey)
         val nonce = ByteArray(NONCE_LENGTH_BYTES).also { random.nextBytes(it) }
-        val key = hkdfSha256(ikm = shared, salt = nonce, info = HKDF_INFO, outputLength = KEY_LENGTH_BYTES)
+        val key = hkdfSha256(ikm = shared, salt = HKDF_SALT, info = HKDF_INFO, outputLength = KEY_LENGTH_BYTES)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         val ciphertext = cipher.doFinal(plaintext)
 
-        val encoder = Base64.getEncoder()
+        val encoder = Base64.getUrlEncoder().withoutPadding()
         return SnapshotEnvelope(
             version = 1,
             ephemeralPublicKeyBase64 = encoder.encodeToString(ephemeral.publicKey),
@@ -163,17 +168,44 @@ object E2eeCrypto {
         envelope: SnapshotEnvelope,
         recipientPrivateKey: ByteArray
     ): ByteArray {
-        val decoder = Base64.getDecoder()
-        val ephemeralPub = decoder.decode(envelope.ephemeralPublicKeyBase64)
-        val nonce = decoder.decode(envelope.nonceBase64)
-        val ciphertext = decoder.decode(envelope.ciphertextBase64)
+        val ephemeralPub = decodeBase64Url(envelope.ephemeralPublicKeyBase64)
+        val nonce = decodeBase64Url(envelope.nonceBase64)
+        val ciphertext = decodeBase64Url(envelope.ciphertextBase64)
 
         val shared = x25519(recipientPrivateKey, ephemeralPub)
-        val key = hkdfSha256(ikm = shared, salt = nonce, info = HKDF_INFO, outputLength = KEY_LENGTH_BYTES)
+        val key = hkdfSha256(ikm = shared, salt = HKDF_SALT, info = HKDF_INFO, outputLength = KEY_LENGTH_BYTES)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         return cipher.doFinal(ciphertext)
+    }
+
+    fun encodePublicKey(publicKey: ByteArray): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(publicKey)
+
+    fun getOrCreateKeyPair(context: Context): KeyPair {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val storedPriv = prefs.getString(KEY_PRIVATE, null)
+        val storedPub = prefs.getString(KEY_PUBLIC, null)
+        if (!storedPriv.isNullOrBlank() && !storedPub.isNullOrBlank()) {
+            val priv = runCatching { decodeBase64Url(storedPriv) }.getOrNull()
+            val pub = runCatching { decodeBase64Url(storedPub) }.getOrNull()
+            if (priv != null && priv.size == KEY_LENGTH_BYTES && pub != null && pub.size == KEY_LENGTH_BYTES) {
+                return KeyPair(priv, pub)
+            }
+        }
+        val fresh = generateKeyPair()
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        prefs.edit()
+            .putString(KEY_PRIVATE, enc.encodeToString(fresh.privateKey))
+            .putString(KEY_PUBLIC, enc.encodeToString(fresh.publicKey))
+            .apply()
+        return fresh
+    }
+
+    fun decodeBase64Url(input: String): ByteArray {
+        val normalized = input.trim().replace('+', '-').replace('/', '_').trimEnd('=')
+        return Base64.getUrlDecoder().decode(normalized)
     }
 
     /**

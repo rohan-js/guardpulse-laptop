@@ -227,6 +227,33 @@ public partial class App : Application
         _serviceWatch.Tick += OnServiceWatchTick;
         _serviceWatch.Start();
 
+        // Pre-warm LockWindow off-screen after startup so the first lock wall
+        // displays in <15ms instead of paying WPF XAML parse/layout cost on demand.
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            if (_lockWindow == null && _pipe != null)
+            {
+                try
+                {
+                    var win = EnsureLockWindow();
+                    win.ShowActivated = false;
+                    var prevLeft = win.Left;
+                    var prevTop = win.Top;
+                    win.Left = -20000;
+                    win.Top = -20000;
+                    win.Show();
+                    win.Hide();
+                    win.Left = prevLeft;
+                    win.Top = prevTop;
+                    win.ShowActivated = true;
+                }
+                catch
+                {
+                    // best-effort pre-warm; EnsureLockWindow retries on first lock
+                }
+            }
+        });
+
         // Resident-footprint hygiene: trim once the WPF UI has settled.
         var trimTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         trimTimer.Tick += (_, _) =>
@@ -271,122 +298,121 @@ public partial class App : Application
 
     private void OnPipeMessage(System.Text.Json.JsonElement message)
     {
+        // PipeClient.DispatchOnUiThread already marshals onto the UI Dispatcher
+        // via a single BeginInvoke — avoid a redundant nested Dispatcher.Invoke.
         var type = message.TryGetProperty("t", out var t) ? t.GetString() : null;
-        Dispatcher.Invoke(() =>
+        switch (type)
         {
-            switch (type)
+            case "lock":
+                var lockKey = message.TryGetProperty("appKey", out var lk) ? lk.GetString() ?? "" : "";
+                var label = message.TryGetProperty("appLabel", out var lb) ? lb.GetString() ?? "" : "";
+                var reason = message.TryGetProperty("reason", out var rs) ? rs.GetString() : null;
+                if (!string.IsNullOrEmpty(lockKey))
+                {
+                    _serviceLockedApps.Add(lockKey);
+                    _lastLockedAppKey = lockKey;
+                    EnsureLockWindow().ShowFor(lockKey, label, reason);
+                }
+                break;
+            case "unlock":
+                // HoldDesktop empties CurrentAppKey to "" after an app switch —
+                // ?? only catches null, so without the empty-check the unlock
+                // would drop NO key: the blocked app stays in _serviceLockedApps
+                // and the next focus re-walls it with no service lock behind it.
+                var unlockedKey = _lockWindow?.CurrentAppKey;
+                if (string.IsNullOrEmpty(unlockedKey)) unlockedKey = _lastLockedAppKey;
+                _lastLockedAppKey = null;
+                _lockWindow?.HideLock();
+                _lockWindow?.RestoreAllMinimized();
+                if (!string.IsNullOrEmpty(unlockedKey))
+                {
+                    _serviceLockedApps.Remove(unlockedKey);
+                    _serviceLockedApps.Remove(System.IO.Path.GetFileName(unlockedKey));
+                    _lockWindow?.RestoreMinimized(unlockedKey);
+                    _lockWindow?.ClearMinimized();
+                }
+
+                // A broadcast unlock with no tracked key still clears the wall
+                // (service restart edge: hello decided unlocked). Everything the
+                // service had locked is void now.
+                _serviceLockedApps.Clear();
+                break;
+            case "pinState":
+                _pinConfigured = message.TryGetProperty("configured", out var configured) && configured.GetBoolean();
+                _pinBlockedUntilMs = message.TryGetProperty("blockedUntilMs", out var blocked) ? blocked.GetInt64() : 0;
+                _lockWindow?.UpdatePinState(_pinConfigured, _pinBlockedUntilMs);
+                break;
+            case "focusState":
+                _focusStrictActive = message.TryGetProperty("strictActive", out var sa) && sa.GetBoolean();
+                _focusUntilMs = message.TryGetProperty("untilMs", out var fu) && fu.TryGetInt64(out var fuVal) ? fuVal : 0;
+                _focusChallengeRequired = message.TryGetProperty("challengeRequired", out var cr) && cr.GetBoolean();
+                _lockWindow?.SetFocusState(_focusStrictActive, _focusUntilMs, _focusChallengeRequired);
+                break;
+            case "captureSnapshot":
             {
-                case "lock":
-                    var lockKey = message.TryGetProperty("appKey", out var lk) ? lk.GetString() ?? "" : "";
-                    var label = message.TryGetProperty("appLabel", out var lb) ? lb.GetString() ?? "" : "";
-                    var reason = message.TryGetProperty("reason", out var rs) ? rs.GetString() : null;
-                    if (!string.IsNullOrEmpty(lockKey))
-                    {
-                        _serviceLockedApps.Add(lockKey);
-                        _lastLockedAppKey = lockKey;
-                        EnsureLockWindow().ShowFor(lockKey, label, reason);
-                    }
-                    break;
-                case "unlock":
-                    // HoldDesktop empties CurrentAppKey to "" after an app switch —
-                    // ?? only catches null, so without the empty-check the unlock
-                    // would drop NO key: the blocked app stays in _serviceLockedApps
-                    // and the next focus re-walls it with no service lock behind it.
-                    var unlockedKey = _lockWindow?.CurrentAppKey;
-                    if (string.IsNullOrEmpty(unlockedKey)) unlockedKey = _lastLockedAppKey;
-                    _lastLockedAppKey = null;
-                    _lockWindow?.HideLock();
-                    _lockWindow?.RestoreAllMinimized();
-                    if (!string.IsNullOrEmpty(unlockedKey))
-                    {
-                        _serviceLockedApps.Remove(unlockedKey);
-                        _serviceLockedApps.Remove(System.IO.Path.GetFileName(unlockedKey));
-                        _lockWindow?.RestoreMinimized(unlockedKey);
-                        _lockWindow?.ClearMinimized();
-                    }
-
-                    // A broadcast unlock with no tracked key still clears the wall
-                    // (service restart edge: hello decided unlocked). Everything the
-                    // service had locked is void now.
-                    _serviceLockedApps.Clear();
-                    break;
-                case "pinState":
-                    _pinConfigured = message.TryGetProperty("configured", out var configured) && configured.GetBoolean();
-                    _pinBlockedUntilMs = message.TryGetProperty("blockedUntilMs", out var blocked) ? blocked.GetInt64() : 0;
-                    _lockWindow?.UpdatePinState(_pinConfigured, _pinBlockedUntilMs);
-                    break;
-                case "focusState":
-                    _focusStrictActive = message.TryGetProperty("strictActive", out var sa) && sa.GetBoolean();
-                    _focusUntilMs = message.TryGetProperty("untilMs", out var fu) && fu.TryGetInt64(out var fuVal) ? fuVal : 0;
-                    _focusChallengeRequired = message.TryGetProperty("challengeRequired", out var cr) && cr.GetBoolean();
-                    _lockWindow?.SetFocusState(_focusStrictActive, _focusUntilMs, _focusChallengeRequired);
-                    break;
-                case "captureSnapshot":
+                var snapReq = message.TryGetProperty("req", out var sr) ? sr.GetString() ?? "" : "";
+                var showNotice = message.TryGetProperty("showNotice", out var sn)
+                    && sn.ValueKind == System.Text.Json.JsonValueKind.True;
+                if (showNotice)
                 {
-                    var snapReq = message.TryGetProperty("req", out var sr) ? sr.GetString() ?? "" : "";
-                    var showNotice = message.TryGetProperty("showNotice", out var sn)
-                        && sn.ValueKind == System.Text.Json.JsonValueKind.True;
-                    if (showNotice)
+                    ToastWindow.ShowToast(
+                        Localization.Get("toast.snapshotTitle", "GuardPulse Screen Check"),
+                        Localization.Get("toast.snapshotBody", "Parent requested a screen check"));
+                }
+
+                _ = Task.Run(() =>
+                {
+                    string? imageBase64 = null;
+                    try
                     {
-                        ToastWindow.ShowToast(
-                            Localization.Get("toast.snapshotTitle", "GuardPulse Screen Check"),
-                            Localization.Get("toast.snapshotBody", "Parent requested a screen check"));
+                        imageBase64 = LockWindow.CaptureBlurredDesktopBase64();
+                    }
+                    catch
+                    {
+                        // best effort
                     }
 
-                    _ = Task.Run(() =>
-                    {
-                        string? imageBase64 = null;
-                        try
-                        {
-                            imageBase64 = LockWindow.CaptureBlurredDesktopBase64();
-                        }
-                        catch
-                        {
-                            // best effort
-                        }
-
-                        _pipe?.SendSnapshotResult(snapReq, imageBase64);
-                    });
-                    break;
-                }
-                case "openSetup":
-                    ShowSetup();
-                    break;
-                case "pairedState":
-                    // Paired: the tray icon disappears (the parent app drives everything);
-                    // unpaired: it returns so the pairing code is reachable.
-                    _tray?.SetPaired(message.TryGetProperty("paired", out var pairedEl) && pairedEl.GetBoolean());
-                    break;
-                case "warningToast":
-                    var toastTitle = message.TryGetProperty("title", out var tt) ? tt.GetString() ?? "GuardPulse Screen Time" : "GuardPulse Screen Time";
-                    var toastMsg = message.TryGetProperty("message", out var tm) ? tm.GetString() ?? "" : "";
-                    ToastWindow.ShowToast(toastTitle, toastMsg);
-                    break;
-                case "tabRules":
-                {
-                    var (rules, blockPagePort) = ParseTabRulesPayload(message);
-                    _browserWatcher?.SetTabRules(rules, blockPagePort);
-                    break;
-                }
-                case "showMessage":
-                    var parentText = message.TryGetProperty("text", out var mt) ? mt.GetString() ?? "" : "";
-                    if (!string.IsNullOrWhiteSpace(parentText))
-                    {
-                        ToastWindow.ShowToast("Message from Parent", parentText, displaySeconds: 12);
-                    }
-
-                    break;
-                case "activity":
-                {
-                    var remainingSummary = message.TryGetProperty("remainingSummary", out var rsEl)
-                        && rsEl.ValueKind == System.Text.Json.JsonValueKind.String
-                        ? rsEl.GetString()
-                        : null;
-                    _tray?.UpdateRemainingSummary(remainingSummary);
-                    break;
-                }
+                    _pipe?.SendSnapshotResult(snapReq, imageBase64);
+                });
+                break;
             }
-        });
+            case "openSetup":
+                ShowSetup();
+                break;
+            case "pairedState":
+                // Paired: the tray icon disappears (the parent app drives everything);
+                // unpaired: it returns so the pairing code is reachable.
+                _tray?.SetPaired(message.TryGetProperty("paired", out var pairedEl) && pairedEl.GetBoolean());
+                break;
+            case "warningToast":
+                var toastTitle = message.TryGetProperty("title", out var tt) ? tt.GetString() ?? "GuardPulse Screen Time" : "GuardPulse Screen Time";
+                var toastMsg = message.TryGetProperty("message", out var tm) ? tm.GetString() ?? "" : "";
+                ToastWindow.ShowToast(toastTitle, toastMsg);
+                break;
+            case "tabRules":
+            {
+                var (rules, blockPagePort) = ParseTabRulesPayload(message);
+                _browserWatcher?.SetTabRules(rules, blockPagePort);
+                break;
+            }
+            case "showMessage":
+                var parentText = message.TryGetProperty("text", out var mt) ? mt.GetString() ?? "" : "";
+                if (!string.IsNullOrWhiteSpace(parentText))
+                {
+                    ToastWindow.ShowToast("Message from Parent", parentText, displaySeconds: 12);
+                }
+
+                break;
+            case "activity":
+            {
+                var remainingSummary = message.TryGetProperty("remainingSummary", out var rsEl)
+                    && rsEl.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? rsEl.GetString()
+                    : null;
+                _tray?.UpdateRemainingSummary(remainingSummary);
+                break;
+            }
+        }
     }
     /// <summary>Asks the service for the current blocked-site rules (on pipe
     /// connect) and applies them; keeps tab enforcement warm across restarts.</summary>

@@ -485,16 +485,13 @@ export type BrowserNativeMessage =
   | BrowserNativeUsageTickMessage;
 
 export interface E2eeEnvelope {
-  aad?: string | null;
-  ciphertext: string;
-  contentType: "application/json" | "image/jpeg" | "image/webp" | "text/plain";
-  createdAt: number;
-  ephemeralPublicKey: string;
+  alg?: string;
+  capturedAt: number;
+  enc: string;
+  epk?: string;
+  expiresAt: number;
   info?: string;
-  keyId: string;
-  nonce: string;
-  salt: string;
-  suite: "X25519-HKDF-SHA256-AES-256-GCM";
-  tag: string;
-  version: 1;
+  iv: string;
+  kid?: string;
+  v?: number;
 }

@@ -120,7 +120,7 @@ fun PinLockScreen(
                         )
                     }
 
-                    if (security.pinConfigured && security.pinHashVersion in 0 until PinHasher.CURRENT_VERSION) {
+                    if (security.pinConfigured && security.pinHashVersion in 1 until PinHasher.CURRENT_VERSION) {
                         Text(
                             text = "Your existing PIN uses legacy hashing. Set it again below to upgrade security.",
                             style = MaterialTheme.typography.bodySmall,

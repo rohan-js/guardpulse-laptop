@@ -62,6 +62,21 @@ jobs:
         run: dotnet publish windows/src/GuardPulse.Healer/GuardPulse.Healer.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/healer
       - name: Publish NativeHost
         run: dotnet publish windows/src/GuardPulse.NativeHost/GuardPulse.NativeHost.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true -o windows/publish/nativehost
+      - name: Verify merged WPF payload (WindowsBase.dll >= 1 MB)
+        shell: pwsh
+        run: |
+          $stage = "windows/ci-stage-check"
+          if (Test-Path $stage) { Remove-Item -Path $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          foreach ($dir in @("windows/publish/service", "windows/publish/watchdog", "windows/publish/healer", "windows/publish/nativehost", "windows/publish/session")) {
+            Copy-Item -Path "$dir\*" -Destination $stage -Recurse -Force
+          }
+          $wb = Join-Path $stage "WindowsBase.dll"
+          if (-not (Test-Path $wb)) { throw "Missing $wb after merge" }
+          $len = (Get-Item $wb).Length
+          if ($len -lt 1000000) { throw "WindowsBase.dll is only $len bytes (< 1 MB) — stub overwrote WPF DLL!" }
+          Write-Host "OK: WindowsBase.dll is $len bytes"
+          Remove-Item -Path $stage -Recurse -Force
 
   hosted-console:
     runs-on: ubuntu-latest
@@ -114,7 +129,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -140,7 +155,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

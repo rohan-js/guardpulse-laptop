@@ -28,7 +28,7 @@ internal sealed class Watchdog : IDisposable
     private long _lastTamperMs;
     private long _lastLaunchFailLogMs;
     private DateTime _lastKickAtUtc = DateTime.MinValue;
-    private TaskCompletionSource<bool> _kick = NewKickSource();
+    private CancellationTokenSource? _waitCts;
     private bool _disposed;
     private CancellationTokenSource? _cts;
 
@@ -57,7 +57,7 @@ internal sealed class Watchdog : IDisposable
     /// </summary>
     public void KickNow()
     {
-        TaskCompletionSource<bool>? kick;
+        CancellationTokenSource? waitCts;
         lock (_kickGate)
         {
             if (_disposed)
@@ -72,30 +72,43 @@ internal sealed class Watchdog : IDisposable
             }
 
             _lastKickAtUtc = now;
-            kick = _kick;
-            _kick = NewKickSource();
+            waitCts = _waitCts;
         }
 
-        kick.TrySetResult(true);
+        try { waitCts?.Cancel(); } catch (ObjectDisposedException) { }
     }
-
-    private static TaskCompletionSource<bool> NewKickSource() =>
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private async Task WatchLoopAsync(CancellationToken ct)
     {
-        // Plain Task.Delay rather than PeriodicTimer: a kick must be able to supersede the
-        // pending wait, and PeriodicTimer forbids overlapping WaitForNextTickAsync calls.
+        // Link the loop token to a per-wait CTS cancelled by KickNow() so neither
+        // a kick nor shutdown ever leaves an uncancelled Task.Delay timer behind.
         while (!ct.IsCancellationRequested)
         {
-            var scanDelay = Task.Delay(ScanInterval, CancellationToken.None);
-            Task kickTask;
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             lock (_kickGate)
             {
-                kickTask = _kick.Task;
+                _waitCts = waitCts;
             }
 
-            await Task.WhenAny(scanDelay, kickTask);
+            try
+            {
+                await Task.Delay(ScanInterval, waitCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // either KickNow() or shutdown
+            }
+            finally
+            {
+                lock (_kickGate)
+                {
+                    if (ReferenceEquals(_waitCts, waitCts))
+                    {
+                        _waitCts = null;
+                    }
+                }
+            }
+
             if (ct.IsCancellationRequested)
             {
                 break;
@@ -115,6 +128,7 @@ internal sealed class Watchdog : IDisposable
     private void Tick()
     {
         var sessions = NativeMethods.GetInteractiveSessionIds();
+        var canonicalExpected = Path.GetFullPath(_agentExePath);
         var agents = Process.GetProcessesByName(_agentProcessName);
         try
         {
@@ -123,6 +137,14 @@ internal sealed class Watchdog : IDisposable
             {
                 try
                 {
+                    var imagePath = QueryProcessImagePath(agent.Id);
+                    if (string.IsNullOrEmpty(imagePath)
+                        || !string.Equals(Path.GetFullPath(imagePath), canonicalExpected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogDebug("Ignoring process {Pid} with mismatched image path '{Path}'", agent.Id, imagePath);
+                        continue;
+                    }
+
                     livePidBySession.TryAdd(agent.SessionId, agent.Id);
                 }
                 catch
@@ -313,13 +335,41 @@ internal sealed class Watchdog : IDisposable
 
     public void Dispose()
     {
+        CancellationTokenSource? waitCts;
         lock (_kickGate)
         {
             _disposed = true;
+            waitCts = _waitCts;
         }
 
+        try { waitCts?.Cancel(); } catch (ObjectDisposedException) { }
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
     }
+
+    private static string? QueryProcessImagePath(int pid)
+    {
+        var handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var buffer = new System.Text.StringBuilder(1024);
+            var size = (uint)buffer.Capacity;
+            return QueryFullProcessImageNameW(handle, 0, buffer, ref size) ? buffer.ToString() : null;
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(handle);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(
+        IntPtr process, int flags, System.Text.StringBuilder exeName, ref uint size);
 }

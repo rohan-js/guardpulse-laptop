@@ -25,6 +25,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
@@ -95,14 +98,12 @@ fun SafetyWebsitesScreen(
     val blockedDomainSet = remember(customBlockedDomains) {
         customBlockedDomains.map { it.lowercase() }.toSet()
     }
-    val knownSites = remember(customSites, customBlockedDomains) {
-        (customSites + customBlockedDomains).map { it.lowercase() }.distinct().sorted()
+    val knownSites = remember(customSites, customBlockedDomains, siteRules) {
+        (customSites + customBlockedDomains + siteRules.keys).map { it.lowercase() }.distinct().sorted()
     }
-    var customInput by remember(selectedDeviceId) { mutableStateOf("") }
-    var customError by remember(selectedDeviceId) { mutableStateOf<String?>(null) }
-
     var ruleDomainInput by remember(selectedDeviceId) { mutableStateOf("") }
-    var ruleBlocked by remember(selectedDeviceId) { mutableStateOf(true) }
+    // 0 = Allowed, 1 = Daily Limit, 2 = Always Blocked
+    var ruleMode by remember(selectedDeviceId) { mutableIntStateOf(2) }
     var ruleLimitInput by remember(selectedDeviceId) { mutableStateOf("") }
     var ruleStartMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
     var ruleEndMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
@@ -187,6 +188,14 @@ fun SafetyWebsitesScreen(
                     checked = flags.safeSearch,
                     enabled = controlsEnabled,
                     onCheckedChange = { onSaveFlags(flags.copy(safeSearch = it)) }
+                )
+                SettingsGroupDivider()
+                SwitchSettingRow(
+                    title = "Strict Browser Guard",
+                    subtitle = "Close or block unsupported browsers and enforce extension policies strictly.",
+                    checked = flags.strictBrowserGuard,
+                    enabled = controlsEnabled,
+                    onCheckedChange = { onSaveFlags(flags.copy(strictBrowserGuard = it)) }
                 )
                 SettingsGroupDivider()
                 Column(
@@ -329,208 +338,54 @@ fun SafetyWebsitesScreen(
         item {
             TonalSurfaceCard {
                 Text(
-                    text = "Custom Blocked Sites & URLs",
+                    text = "Website Rules",
                     style = MaterialTheme.typography.titleMedium,
                     color = scheme.onSurface,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Block specific websites and URL paths (e.g. youtube.com/shorts). Max 100. Switch ON = allowed, OFF = blocked.",
+                    text = "Manage domains and optional /path rules in one place: Allowed, Daily Limit, or Always Blocked.",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp)
                 )
-
-                Row(
-                    modifier = Modifier.padding(top = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = customInput,
-                        onValueChange = {
-                            customInput = it.lowercase().filter { ch ->
-                                ch in 'a'..'z' || ch in '0'..'9' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == '_' || ch == '?' || ch == '=' || ch == '&'
-                            }.take(253)
-                            customError = null
-                        },
-                        label = { Text("Add domain or URL path") },
-                        placeholder = { Text("youtube.com/shorts") },
-                        isError = customError != null,
-                        enabled = controlsEnabled,
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        enabled = controlsEnabled && knownSites.size < 100,
-                        onClick = {
-                            val normalized = normalizeCustomDomainForUi(customInput)
-                            when {
-                                normalized == null -> customError = "Enter a valid domain or URL path (e.g. youtube.com/shorts)"
-                                normalized in knownSites -> customError = "This site is already in your list"
-                                else -> {
-                                    customError = null
-                                    customInput = ""
-                                    onSaveCustomSites(
-                                        (customBlockedDomains + normalized).distinct(),
-                                        knownSites + normalized
-                                    )
-                                }
-                            }
-                        }
-                    ) {
-                        Text("Add")
-                    }
-                }
-                customError?.let {
-                    Text(
-                        text = it,
-                        color = scheme.error,
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                }
-
-                if (knownSites.isEmpty()) {
-                    Text(
-                        text = "No sites yet. Added sites start blocked; toggle their switch on to allow.",
-                        color = scheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(top = 10.dp)
-                    )
-                } else {
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
-                        color = scheme.outlineVariant.copy(alpha = 0.4f)
-                    )
-                    knownSites.forEach { domain ->
-                        val isBlocked = domain.lowercase() in blockedDomainSet
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = domain,
-                                    color = scheme.onSurface,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (isBlocked) "Blocked" else "Allowed",
-                                    color = if (isBlocked) scheme.error else extended.success,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                            IconButton(
-                                enabled = controlsEnabled,
-                                onClick = {
-                                    confirmDialog = SafetyConfirmSpec(
-                                        title = "Remove $domain?",
-                                        message = "It will be forgotten and unblocked. You can add it back anytime.",
-                                        confirmLabel = "Remove",
-                                        destructive = true
-                                    ) {
-                                        onSaveCustomSites(
-                                            customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) },
-                                            knownSites - domain
-                                        )
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Close,
-                                    contentDescription = "Remove $domain",
-                                    tint = scheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = !isBlocked,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { allowed ->
-                                    val nextBlocked = if (allowed) {
-                                        customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) }
-                                    } else {
-                                        (customBlockedDomains + domain).map { it.lowercase() }.distinct()
-                                    }
-                                    onSaveCustomSites(nextBlocked, knownSites)
-                                }
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(
-                            enabled = controlsEnabled,
-                            onClick = {
-                                confirmDialog = SafetyConfirmSpec(
-                                    title = "Clear all custom sites?",
-                                    message = "Every saved site will be forgotten and unblocked.",
-                                    confirmLabel = "Clear all",
-                                    destructive = true
-                                ) {
-                                    onSaveCustomSites(emptyList(), emptyList())
-                                }
-                            }
-                        ) {
-                            Text("Clear all", color = scheme.error)
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            TonalSurfaceCard {
-                Text(
-                    text = "Per-Website Time Limits",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = scheme.onSurface,
-                    fontWeight = FontWeight.SemiBold
-                )
                 Column(
-                    modifier = Modifier.padding(top = 10.dp),
+                    modifier = Modifier.padding(top = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedTextField(
                         value = ruleDomainInput,
                         onValueChange = {
-                            ruleDomainInput = it
+                            ruleDomainInput = it.lowercase().filter { ch ->
+                                ch in 'a'..'z' || ch in '0'..'9' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == '_' || ch == '?' || ch == '=' || ch == '&'
+                            }.take(253)
                             ruleError = null
                         },
-                        label = { Text("Website domain") },
-                        placeholder = { Text("youtube.com") },
+                        label = { Text("Domain or /path") },
+                        placeholder = { Text("youtube.com or youtube.com/shorts") },
                         isError = ruleError != null,
                         enabled = controlsEnabled,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Block completely",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurface
-                        )
-                        Switch(
-                            enabled = controlsEnabled,
-                            checked = ruleBlocked,
-                            onCheckedChange = { ruleBlocked = it }
-                        )
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        listOf("Allowed", "Daily Limit", "Blocked").forEachIndexed { index, label ->
+                            SegmentedButton(
+                                selected = ruleMode == index,
+                                onClick = {
+                                    ruleMode = index
+                                    ruleError = null
+                                },
+                                enabled = controlsEnabled,
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = 3)
+                            ) {
+                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
 
-                    if (!ruleBlocked) {
+                    if (ruleMode == 1) {
                         OutlinedTextField(
                             value = ruleLimitInput,
                             onValueChange = {
@@ -604,30 +459,61 @@ fun SafetyWebsitesScreen(
                     }
 
                     Button(
-                        enabled = controlsEnabled,
+                        enabled = controlsEnabled && knownSites.size < 100,
                         onClick = {
-                            val normalized = normalizeCustomDomainForUi(ruleDomainInput)?.substringBefore('/')
-                            val limit = if (!ruleBlocked && ruleLimitInput.isNotBlank()) ruleLimitInput.toIntOrNull() else null
+                            val normalized = normalizeCustomDomainForUi(ruleDomainInput)
+                            val limit = if (ruleMode == 1 && ruleLimitInput.isNotBlank()) ruleLimitInput.toIntOrNull() else null
                             when {
-                                normalized == null -> ruleError = "Enter a valid host domain (e.g. youtube.com)"
-                                !ruleBlocked && ruleLimitInput.isNotBlank() && (limit == null || limit !in 1..1440) ->
+                                normalized == null -> ruleError = "Enter a valid domain or /path (e.g. youtube.com/shorts)"
+                                ruleMode == 1 && ruleLimitInput.isNotBlank() && (limit == null || limit !in 1..1440) ->
                                     ruleError = "Daily limit must be 1 to 1440 minutes"
-                                !ruleBlocked && (ruleStartMinute != null) != (ruleEndMinute != null) ->
+                                ruleMode == 1 && (ruleStartMinute != null) != (ruleEndMinute != null) ->
                                     ruleError = "Select both start and end times"
-                                !ruleBlocked && ruleStartMinute != null && ruleStartMinute == ruleEndMinute ->
+                                ruleMode == 1 && ruleStartMinute != null && ruleStartMinute == ruleEndMinute ->
                                     ruleError = "Start and end times cannot match"
                                 else -> {
                                     ruleError = null
-                                    val updated = siteRules + (
-                                        normalized to ControlSiteRule(
-                                            domain = normalized,
-                                            blocked = ruleBlocked,
-                                            dailyLimitMinutes = limit,
-                                            startMinute = if (ruleBlocked) null else ruleStartMinute,
-                                            endMinute = if (ruleBlocked) null else ruleEndMinute
-                                        )
-                                        )
-                                    onSaveSiteRules(updated)
+                                    val nextRegistry = (knownSites + normalized).distinct()
+                                    when (ruleMode) {
+                                        0 -> {
+                                            // Allowed
+                                            val nextBlocked = customBlockedDomains.filterNot { it.equals(normalized, ignoreCase = true) }
+                                            onSaveCustomSites(nextBlocked, nextRegistry)
+                                            if (siteRules.containsKey(normalized)) {
+                                                val remaining = siteRules - normalized
+                                                onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
+                                            }
+                                        }
+                                        1 -> {
+                                            // Daily limit / time window
+                                            val nextBlocked = customBlockedDomains.filterNot { it.equals(normalized, ignoreCase = true) }
+                                            onSaveCustomSites(nextBlocked, nextRegistry)
+                                            val updated = siteRules + (
+                                                normalized to ControlSiteRule(
+                                                    domain = normalized,
+                                                    blocked = false,
+                                                    dailyLimitMinutes = limit,
+                                                    startMinute = ruleStartMinute,
+                                                    endMinute = ruleEndMinute
+                                                )
+                                                )
+                                            onSaveSiteRules(updated)
+                                        }
+                                        else -> {
+                                            // Always blocked
+                                            val nextBlocked = (customBlockedDomains + normalized).map { it.lowercase() }.distinct()
+                                            onSaveCustomSites(nextBlocked, nextRegistry)
+                                            if (siteRules.containsKey(normalized)) {
+                                                val updated = siteRules + (
+                                                    normalized to ControlSiteRule(
+                                                        domain = normalized,
+                                                        blocked = true
+                                                    )
+                                                    )
+                                                onSaveSiteRules(updated)
+                                            }
+                                        }
+                                    }
                                     ruleDomainInput = ""
                                     ruleLimitInput = ""
                                     ruleStartMinute = null
@@ -637,57 +523,130 @@ fun SafetyWebsitesScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Save Site Rule")
+                        Text("Save Website Rule")
                     }
                 }
 
-                if (siteRules.isNotEmpty()) {
+                if (knownSites.isEmpty()) {
+                    Text(
+                        text = "No website rules yet. Add a domain or /path above to allow, limit, or block it.",
+                        color = scheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 10.dp)
+                    )
+                } else {
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
                         color = scheme.outlineVariant.copy(alpha = 0.4f)
                     )
-                    siteRules.values.sortedBy { it.domain }.forEach { rule ->
-                        val detail = buildString {
-                            if (rule.blocked) append("Blocked")
-                            else {
-                                append("Limited")
+                    knownSites.forEach { domain ->
+                        val rule = siteRules[domain] ?: siteRules.entries.firstOrNull { it.key.equals(domain, ignoreCase = true) }?.value
+                        val isBlocked = (domain.lowercase() in blockedDomainSet) || (rule?.blocked == true)
+                        val statusText = when {
+                            isBlocked -> "Always Blocked"
+                            rule != null && (rule.dailyLimitMinutes != null || (rule.startMinute != null && rule.endMinute != null)) -> buildString {
+                                append("Daily Limit")
                                 rule.dailyLimitMinutes?.let { append(" · ${it}m/day") }
                                 if (rule.startMinute != null && rule.endMinute != null) {
                                     append(" · ${formatMinuteOfDay(rule.startMinute!!)}–${formatMinuteOfDay(rule.endMinute!!)}")
                                 }
                             }
+                            else -> "Allowed"
+                        }
+                        val statusColor = when {
+                            isBlocked -> scheme.error
+                            rule != null && !rule.blocked -> extended.warning
+                            else -> extended.success
                         }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(rule.domain, color = scheme.onSurface, fontWeight = FontWeight.Medium)
-                                Text(detail, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = domain,
+                                    color = scheme.onSurface,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = statusText,
+                                    color = statusColor,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
                             }
                             IconButton(
                                 enabled = controlsEnabled,
                                 onClick = {
                                     confirmDialog = SafetyConfirmSpec(
-                                        title = "Remove site rule?",
-                                        message = "Remove the rule for ${rule.domain}?",
+                                        title = "Remove $domain?",
+                                        message = "Its rule will be removed and the site will be unblocked.",
                                         confirmLabel = "Remove",
                                         destructive = true
                                     ) {
-                                        val remaining = siteRules - rule.domain
-                                        onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
+                                        onSaveCustomSites(
+                                            customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) },
+                                            knownSites - domain
+                                        )
+                                        if (rule != null) {
+                                            val remaining = siteRules.filterKeys { !it.equals(domain, ignoreCase = true) }
+                                            onSaveSiteRules(remaining.takeIf { it.isNotEmpty() })
+                                        }
                                     }
                                 }
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Close,
-                                    contentDescription = "Remove site rule",
-                                    tint = scheme.error
+                                    contentDescription = "Remove $domain",
+                                    tint = scheme.onSurfaceVariant
                                 )
                             }
+                            Switch(
+                                checked = !isBlocked,
+                                enabled = controlsEnabled,
+                                onCheckedChange = { allowed ->
+                                    val nextBlocked = if (allowed) {
+                                        customBlockedDomains.filterNot { it.equals(domain, ignoreCase = true) }
+                                    } else {
+                                        (customBlockedDomains + domain).map { it.lowercase() }.distinct()
+                                    }
+                                    onSaveCustomSites(nextBlocked, knownSites)
+                                    if (rule != null) {
+                                        val updated = siteRules + (
+                                            rule.domain to rule.copy(blocked = !allowed)
+                                            )
+                                        onSaveSiteRules(updated)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            enabled = controlsEnabled,
+                            onClick = {
+                                confirmDialog = SafetyConfirmSpec(
+                                    title = "Clear all website rules?",
+                                    message = "Every saved website and time limit will be removed and unblocked.",
+                                    confirmLabel = "Clear all",
+                                    destructive = true
+                                ) {
+                                    onSaveCustomSites(emptyList(), emptyList())
+                                    onSaveSiteRules(null)
+                                }
+                            }
+                        ) {
+                            Text("Clear all", color = scheme.error)
                         }
                     }
                 }

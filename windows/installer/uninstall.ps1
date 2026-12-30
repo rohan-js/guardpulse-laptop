@@ -1,4 +1,4 @@
-# Removes the Device Service, its Run key and (optionally) all local state.
+﻿# Removes the Device Service, its Run key and (optionally) all local state.
 # Mirrors windows/installer/installer.iss [UninstallDelete]/[UninstallRun] + usPostUninstall.
 #requires -RunAsAdministrator
 
@@ -20,9 +20,13 @@ foreach ($taskName in @("GuardPulseHealer", "GuardPulseSentinel")) {
 Remove-Item -Path (Join-Path $env:SystemRoot "System32\GuardPulse") -Recurse -Force -ErrorAction SilentlyContinue
 
 # Remove watchdog service if present (ensure BA control if upgrading from locked-out 0.3.0).
+# Stage helper inside %ProgramData%\GuardPulse\Laptop\private\ (SYSTEM+Admins ACL only — NEVER C:\Windows\Temp!).
 function Invoke-SystemUnlockAndDeleteServices {
-    $cmdPath = Join-Path $env:SystemRoot "Temp\gp-uninstall-unlock.cmd"
-    $donePath = Join-Path $env:SystemRoot "Temp\gp-uninstall-unlock.done"
+    $privateDir = Join-Path $env:ProgramData "GuardPulse\Laptop\private"
+    New-Item -ItemType Directory -Force -Path $privateDir | Out-Null
+    & icacls.exe $privateDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" 2>$null | Out-Null
+    $cmdPath = Join-Path $privateDir "gp-uninstall-unlock.cmd"
+    $donePath = Join-Path $privateDir "gp-uninstall-unlock.done"
     Remove-Item -Path $donePath -Force -ErrorAction SilentlyContinue
     $cmd = @(
         "@echo off",
@@ -111,10 +115,12 @@ if ($Existing) {
     Write-Host "Service $ServiceName is not installed."
 }
 
-# SafeBoot Minimal/Network keys (mirrors installer.iss [Registry] uninsdeletekey).
+# SafeBoot Minimal/Network keys for both Service and Watchdog (mirrors installer.iss [Registry] uninsdeletekey).
 foreach ($SafeBootKey in "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal",
                          "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network") {
-    Remove-Item -Path (Join-Path $SafeBootKey $ServiceName) -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($svc in @($ServiceName, $WatchdogServiceName)) {
+        Remove-Item -Path (Join-Path $SafeBootKey $svc) -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Local web-dashboard urlacl reservation removed in 0.2.13 (mirror installer.iss usPostUninstall).
@@ -163,25 +169,64 @@ Remove-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" 
 # Hidden installer dirs (mirror installer.iss HideUninstaller cleanup).
 Remove-Item -Path (Join-Path $env:ProgramData "GuardPulse\Laptop\sys") -Recurse -Force -ErrorAction SilentlyContinue
 
+# Remove Native Messaging host registrations from both 64-bit and 32-bit registry views.
+foreach ($nmRoot in @(
+    "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host"
+)) {
+    Remove-Item -Path $nmRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Browser policy keys the agent writes while running. Without this the
-# URL blocklist + forced DoH-off survive uninstall and the browsers stay
-# blocked forever with no agent to lift them. Only owned values/subkeys are
-# removed (the parent policy keys are shared with real admin tooling).
+# URL blocklist, hardening policies, and forced DoH-off survive uninstall.
+# Only owned values/subkeys are removed (the parent policy keys are shared with real admin tooling).
 foreach ($browserPolicy in @(
     "HKLM:\SOFTWARE\Policies\Google\Chrome",
     "HKLM:\SOFTWARE\Policies\Microsoft\Edge",
-    "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave"
+    "HKLM:\SOFTWARE\Policies\BraveSoftware\Brave",
+    "HKLM:\SOFTWARE\Policies\Opera Software",
+    "HKLM:\SOFTWARE\Policies\Vivaldi"
 )) {
     if (Test-Path $browserPolicy) {
         Remove-Item -Path (Join-Path $browserPolicy "URLBlocklist") -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $browserPolicy -Name "DnsOverHttpsMode" -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $browserPolicy -Name "DnsOverHttpsTemplates" -ErrorAction SilentlyContinue
+        Remove-Item -Path (Join-Path $browserPolicy "NativeMessagingAllowlist") -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path (Join-Path $browserPolicy "ExtensionInstallForcelist") -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($valName in @(
+            "DnsOverHttpsMode",
+            "DnsOverHttpsTemplates",
+            "ForceGoogleSafeSearch",
+            "ForceYouTubeRestrict",
+            "IncognitoModeAvailability",
+            "InPrivateModeAvailability",
+            "BrowserGuestModeEnabled",
+            "DeveloperToolsAvailability",
+            "BraveVPNDisabled"
+        )) {
+            Remove-ItemProperty -Path $browserPolicy -Name $valName -ErrorAction SilentlyContinue
+        }
     }
 }
 $ffPolicy = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox"
 if (Test-Path $ffPolicy) {
     Remove-Item -Path (Join-Path $ffPolicy "WebsiteFilter") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $ffPolicy "DNSOverHTTPS") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $ffPolicy -Name "DNSOverHTTPS" -ErrorAction SilentlyContinue
+}
+foreach ($ffPoliciesJson in @(
+    (Join-Path $env:ProgramFiles "Mozilla Firefox\distribution\policies.json"),
+    (Join-Path ${env:ProgramFiles(x86)} "Mozilla Firefox\distribution\policies.json")
+)) {
+    if ($ffPoliciesJson -and (Test-Path $ffPoliciesJson)) {
+        Remove-Item -Path $ffPoliciesJson -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Clean up per-user DisableTaskMgr policy value across loaded HKU SID subkeys.

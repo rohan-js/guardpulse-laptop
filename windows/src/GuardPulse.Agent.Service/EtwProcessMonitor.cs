@@ -270,7 +270,7 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
                 sessionId = unchecked((int)*(uint*)((byte*)data + 32));
             }
 
-            string? imageName = TryExtractImageName(data, len);
+            string? imageName = TryExtractImageName(data, len, version == 0 ? 20 : 36);
             monitor.RaiseProcessStarted(pid, parentPid, sessionId, imageName);
         }
         catch
@@ -279,17 +279,17 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
         }
     }
 
-    private static string? TryExtractImageName(void* userData, ushort userDataLength)
+    private static string? TryExtractImageName(void* userData, ushort userDataLength, int fixedHeaderOffset)
     {
-        // In v1+ ProcessStart payloads, the null-terminated UTF-16 ImageName trails the fixed header.
-        // We scan safely from offset 32 for a plausible path string without risking overreads.
-        const int fixedHeaderGuess = 32;
-        if (userDataLength <= fixedHeaderGuess + 4)
+        // In v0 ProcessStart payloads the fixed header is 20 bytes; in v1+ it is 36+ bytes
+        // (accounting for the 8-byte ProcessSequenceNumber shift). Scan safely from there
+        // for a null-terminated UTF-16 exe path without risking overreads.
+        if (userDataLength <= fixedHeaderOffset + 4)
         {
             return null;
         }
 
-        var span = new ReadOnlySpan<byte>((byte*)userData + fixedHeaderGuess, userDataLength - fixedHeaderGuess);
+        var span = new ReadOnlySpan<byte>((byte*)userData + fixedHeaderOffset, userDataLength - fixedHeaderOffset);
         // Find the last null-terminated UTF-16 string in the tail if it looks like a device/exe path.
         var chars = MemoryMarshal.Cast<byte, char>(span[..(span.Length & ~1)]);
         for (var i = 0; i < chars.Length; i++)

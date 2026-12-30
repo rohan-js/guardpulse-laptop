@@ -3,13 +3,11 @@
     "rules": "firebase/database.rules.json"
   },
   "hosting": {
-    "public": "hosted",
+    "public": "web/dist",
     "ignore": [
       "firebase.json",
       "**/.*",
-      "**/node_modules/**",
-      "hosted/harness.js",
-      "hosted/e2e-live.js"
+      "**/node_modules/**"
     ]
   }
 }

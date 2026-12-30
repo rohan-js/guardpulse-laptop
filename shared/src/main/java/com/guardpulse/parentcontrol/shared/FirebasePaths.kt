@@ -3,10 +3,12 @@
 object FirebasePaths {
     fun userDevices(parentUid: String) = "users/$parentUid/devices"
     fun userDevice(parentUid: String, deviceId: String) = "users/$parentUid/devices/$deviceId"
+    fun userPushTokens(uid: String) = "users/$uid/pushTokens"
 
     fun deviceRoot(deviceId: String) = "devices/$deviceId"
     fun deviceMeta(deviceId: String) = "devices/$deviceId/meta"
     fun deviceCoOwners(deviceId: String) = "devices/$deviceId/coOwners"
+    fun deviceE2eeKeys(deviceId: String) = "devices/$deviceId/e2eeKeys"
     fun deviceDiagnosticsLogs(deviceId: String) = "devices/$deviceId/diagnostics/logs"
     fun deviceDiagnosticsHardening(deviceId: String) = "devices/$deviceId/diagnostics/hardening"
     fun deviceDiagnosticsSnapshot(deviceId: String) = "devices/$deviceId/diagnostics/snapshot"
@@ -45,6 +47,7 @@ object FirebasePaths {
     fun deviceControlV2AutoModes(deviceId: String) = "devices/$deviceId/control/v2/autoModes"
     fun deviceControlV2SiteRules(deviceId: String) = "devices/$deviceId/control/v2/siteRules"
     fun deviceControlV2StrictFocus(deviceId: String) = "devices/$deviceId/control/v2/strictFocus"
+    fun deviceControlV2InstantLock(deviceId: String) = "devices/$deviceId/control/v2/instantLock"
     fun deviceControlV2GuardFlags(deviceId: String) = "devices/$deviceId/control/v2/guardFlags"
     fun deviceControlV2Bonus(deviceId: String) = "devices/$deviceId/control/v2/bonus"
     fun deviceSync(deviceId: String) = "devices/$deviceId/sync"

@@ -90,7 +90,17 @@
           Send
         </button>
       </div>
-      {#if gp.recentMessages.length > 0}
+      {#if gp.liveMessages.length > 0}
+        <div class="faint small" style="margin: 12px 0 4px;">Recent messages</div>
+        {#each gp.liveMessages.slice(0, 10) as m (m.messageId)}
+          <div class="status-row" style="padding: 5px 0;">
+            <span class="small">{m.text}</span>
+            {#if m.createdAt}
+              <span class="faint small">{new Date(m.createdAt).toLocaleTimeString()}</span>
+            {/if}
+          </div>
+        {/each}
+      {:else if gp.recentMessages.length > 0}
         <div class="faint small" style="margin: 12px 0 4px;">Recent messages</div>
         {#each gp.recentMessages as m}
           <div class="status-row" style="padding: 5px 0;">

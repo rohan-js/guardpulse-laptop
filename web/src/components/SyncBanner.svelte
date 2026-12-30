@@ -14,6 +14,15 @@
   }
 </script>
 
+{#if gp.lastError}
+  <div class="banner delayed" role="alert">
+    <Icon name="warning" size={18} />
+    <span><b>Last Error:</b> {gp.lastError}</span>
+    <span class="spacer"></span>
+    <button class="mini ghost" onclick={() => (gp.lastError = null)}>Dismiss</button>
+  </div>
+{/if}
+
 {#if gp.pendingStatus === 'delayed'}
   <div class="banner delayed">
     <Icon name="warning" size={18} />

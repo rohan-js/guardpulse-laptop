@@ -16,7 +16,7 @@ const params = new URLSearchParams(location.search);
 const reason = params.get("reason") ?? "domain";
 const rule = params.get("rule") ?? "Restricted destination";
 const category = params.get("category") ?? "";
-const originalUrl = params.get("url") ?? "";
+let originalUrl = params.get("url") ?? "";
 const usedMs = Number(params.get("usedMs") ?? 0);
 const limitMs = Number(params.get("limitMs") ?? 0);
 const dailyLimitMinutes = Number(params.get("dailyLimitMinutes") ?? 0);
@@ -74,7 +74,25 @@ goBackBtn.addEventListener("click", () => {
   }
 });
 
+async function resolveOriginalUrl() {
+  if (originalUrl || !ext?.runtime?.sendMessage) return;
+  try {
+    const response = await ext.runtime.sendMessage({ type: "getOriginalUrl" });
+    if (response?.url) {
+      originalUrl = response.url;
+      urlItem.classList.remove("hidden");
+      urlValue.textContent = originalUrl;
+      urlValue.title = originalUrl;
+    }
+  } catch {
+    // Ignore transient service worker wake errors.
+  }
+}
+
 async function checkIfUnblocked() {
+  if (!originalUrl) {
+    await resolveOriginalUrl();
+  }
   if (!originalUrl || !ext?.runtime?.sendMessage) {
     pollStatus.textContent = "Ask your parent to unblock this rule.";
     return;
@@ -101,6 +119,24 @@ async function checkIfUnblocked() {
     pollStatus.textContent = "Waiting for GuardPulse service…";
   }
 }
+
+if (ext?.runtime?.onMessage) {
+  ext.runtime.onMessage.addListener((message) => {
+    if (message?.type === "policyUpdated") {
+      checkIfUnblocked();
+    }
+  });
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    checkIfUnblocked();
+  }
+});
+
+window.addEventListener("focus", () => {
+  checkIfUnblocked();
+});
 
 setInterval(checkIfUnblocked, 3000);
 checkIfUnblocked();

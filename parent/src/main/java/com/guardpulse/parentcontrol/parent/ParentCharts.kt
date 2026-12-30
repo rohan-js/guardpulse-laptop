@@ -149,7 +149,9 @@ internal fun buildDailyBuckets(
         val allIntervals = ArrayList<Pair<Long, Long>>()
         val appIntervals = linkedMapOf<String, MutableList<Pair<Long, Long>>>()
         for (record in records) {
-            val endAt = record.endedAt.coerceAtLeast(record.startedAt + (record.durationMs ?: 0L))
+            val endAt = if (record.endedAt > record.startedAt) record.endedAt
+                else if (record.type == "media") continue
+                else record.startedAt + (record.durationMs ?: 0L)
             if (endAt <= dayStart || record.startedAt >= dayEnd) continue
             val clippedStart = record.startedAt.coerceAtLeast(dayStart)
             val clippedEnd = endAt.coerceAtMost(dayEnd)
@@ -176,7 +178,9 @@ internal fun buildHourlyDistribution(records: List<ActivityHistoryEntry>): List<
     val cal = Calendar.getInstance()
     for (record in records) {
         var cursor = record.startedAt
-        val rawEnd = record.endedAt.coerceAtLeast(record.startedAt + (record.durationMs ?: 0L))
+        val rawEnd = if (record.endedAt > record.startedAt) record.endedAt
+            else if (record.type == "media") continue
+            else record.startedAt + (record.durationMs ?: 0L)
         val end = rawEnd.coerceAtMost(record.startedAt + MAX_RECORD_SPAN_MS)
         if (end <= cursor) continue
         while (cursor < end) {
@@ -206,7 +210,9 @@ internal fun buildTopApps(
     val appIntervals = linkedMapOf<String, MutableList<Pair<Long, Long>>>()
     val labels = linkedMapOf<String, String>()
     for (record in records) {
-        val rawEnd = record.endedAt.coerceAtLeast(record.startedAt + (record.durationMs ?: 0L))
+        val rawEnd = if (record.endedAt > record.startedAt) record.endedAt
+            else if (record.type == "media") continue
+            else record.startedAt + (record.durationMs ?: 0L)
         val safeEnd = rawEnd.coerceAtMost(record.startedAt + MAX_RECORD_SPAN_MS)
         if (safeEnd <= record.startedAt) continue
         appIntervals.getOrPut(record.appKey) { ArrayList() } += record.startedAt to safeEnd

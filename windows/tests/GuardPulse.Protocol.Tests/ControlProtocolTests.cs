@@ -881,7 +881,7 @@ public class ControlProtocolTests
         Assert.Equal("devices/d1/control/v2/contentFilter", FirebasePaths.DeviceControlV2ContentFilter("d1"));
         Assert.Equal("devices/d1/control/v2/allowlist", FirebasePaths.DeviceControlV2Allowlist("d1"));
         Assert.Equal("devices/d1/control/v2/customBlockedDomains", FirebasePaths.DeviceControlV2CustomBlockedDomains("d1"));
-        Assert.Equal("devices/d1/e2ee/keys", FirebasePaths.DeviceE2eeKeys("d1"));
+        Assert.Equal("devices/d1/e2eeKeys", FirebasePaths.DeviceE2eeKeys("d1"));
         Assert.Equal("users/u1/pushTokens", FirebasePaths.UserPushTokens("u1"));
     }
 

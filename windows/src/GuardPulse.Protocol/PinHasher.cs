@@ -111,15 +111,13 @@ public static class PinHasher
     private static string Pbkdf2(string pin, string salt, int iterations)
     {
         var saltBytes = PackageKeys.FromBase64Url(salt);
-        using (var deriveBytes = new Rfc2898DeriveBytes(
+        var key = Rfc2898DeriveBytes.Pbkdf2(
             Encoding.UTF8.GetBytes(pin),
             saltBytes,
             iterations,
-            HashAlgorithmName.SHA256))
-        {
-            var key = deriveBytes.GetBytes(KeyLengthBytes);
-            return PackageKeys.ToBase64Url(key);
-        }
+            HashAlgorithmName.SHA256,
+            KeyLengthBytes);
+        return PackageKeys.ToBase64Url(key);
     }
 
     private static string LegacyHash(string pin, string salt)

@@ -1295,8 +1295,16 @@ async function writeControl(deviceId, patch, kind, target, extraPaths){
     cache.control = (stored && stored.trim() === "null") ? null : (() => { try { return JSON.parse(stored); } catch (e){ return null; } })();
     if (stored && extractRevisionId(stored) === revisionId){
       if (STATE && STATE.deviceId === deviceId){
-        if (Array.isArray(root.customBlockedDomains)) STATE.customDomains = root.customBlockedDomains.slice();
-        else if (patch && "customBlockedDomains" in patch && patch.customBlockedDomains === null) STATE.customDomains = [];
+        if (root.customBlockedDomains != null){
+          const rawDomains = Array.isArray(root.customBlockedDomains)
+            ? root.customBlockedDomains
+            : (typeof root.customBlockedDomains === "object"
+                ? Object.keys(root.customBlockedDomains).sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0)).map(k => root.customBlockedDomains[k])
+                : []);
+          STATE.customDomains = rawDomains.filter(v => typeof v === "string" && v.trim()).map(v => v.trim());
+        } else if (patch && "customBlockedDomains" in patch && patch.customBlockedDomains === null){
+          STATE.customDomains = [];
+        }
         if (extraPaths && "customSites" in extraPaths){
           STATE.customSites = Array.isArray(extraPaths.customSites) ? extraPaths.customSites.slice() : [];
         }
@@ -1344,10 +1352,7 @@ async function derivePinHash(pin){
 async function setPin(deviceId, pin){
   const created = await derivePinHash(pin);
   const pinNode = { salt: created.salt, hash: created.hash, version: 2, algorithm: "PBKDF2WithHmacSHA256", iterations: 600000, updatedAt: { ".sv": "timestamp" }, updatedBy: auth.uid };
-  const w = await writeControl(deviceId, { pin: pinNode }, "pin", "pin");
-  if (!w.ok) return w;
-  try { await dbPatch("devices/" + deviceId + "/security/pin", JSON.stringify(pinNode)); } catch (e){ /* non-fatal mirror */ }
-  return w;
+  return await writeControl(deviceId, { pin: pinNode }, "pin", "pin");
 }
 
 async function addCoOwner(deviceId, uid){
@@ -2447,7 +2452,7 @@ const pairLaptop = withBusy("pairLaptop", async () => {
   const payloadRaw = ($("pairPayload") || {}).value || "";
   let deviceId = ($("pairDeviceId") || {}).value || "";
   let secret = ($("pairSecret") || {}).value || "";
-  const code = ($("pairCode") || {}).value || "";
+  let code = ($("pairCode") || {}).value || "";
   const parsed = parsePairPayload(payloadRaw);
   if (parsed){ deviceId = parsed.deviceId; secret = parsed.secret; }
   deviceId = String(deviceId).trim(); secret = String(secret).trim(); code = String(code).trim();

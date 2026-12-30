@@ -94,8 +94,6 @@ internal fun policyValidationMessage(app: ParentApp?, policy: ParentPolicy): Str
         "Daily limit must be between 1 and 1440 minutes"
     policy.sessionLimitMinutes != null && policy.sessionLimitMinutes !in 1..1440 ->
         "Session limit must be between 1 and 1440 minutes"
-    policy.sessionCooldownMinutes != null && policy.sessionCooldownMinutes !in 1..1440 ->
-        "Session cooldown must be between 1 and 1440 minutes"
     else -> null
 }
 
@@ -128,14 +126,13 @@ private enum class AppSortOption(val label: String) {
 
 private val LIMIT_PRESETS = listOf(15, 30, 60, 120)
 private val SESSION_PRESETS = listOf(15, 30, 45, 60)
-private val COOLDOWN_PRESETS = listOf(5, 10, 15, 30)
 
 private fun formatMinutesChip(minutes: Int): String = when {
     minutes >= 60 && minutes % 60 == 0 -> "${minutes / 60}h"
     else -> "${minutes}m"
 }
 
-private fun appsDayKeyUtc(epochMs: Long): String {
+private fun appsLocalDayKey(epochMs: Long): String {
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     return fmt.format(Date(epochMs))
 }
@@ -162,13 +159,10 @@ private fun resolveOptimisticPolicy(
     packageName: String,
     confirmedPolicies: Map<String, ParentPolicy>,
     syncState: ParentSyncUiState,
-    nowMs: Long
+    nowMonoMs: Long
 ): Pair<ParentPolicy, Boolean> {
-    val entry = syncState.optimisticPolicyEntries[packageName]?.takeIf { it.expiresAtMs > nowMs }
+    val entry = syncState.optimisticPolicyEntries[packageName]?.takeIf { it.expiresAtMs > nowMonoMs }
     if (entry != null) return entry.policy to true
-    val legacy = syncState.optimisticPolicies[packageName]
-        ?.takeIf { nowMs - it.timestamp < OPTIMISTIC_POLICY_TTL_MS }
-    if (legacy != null) return legacy.policy to true
     return (confirmedPolicies[packageName] ?: ParentPolicy()) to false
 }
 
@@ -199,10 +193,10 @@ internal fun AppsTab(
     var browserDialogState by remember(selectedDeviceId) { mutableStateOf<BrowserState?>(null) }
 
     val usageNow by visibleUsageClock(serverNow)
-    val nowMs = remember(usageNow, apps, policies, syncState.optimisticPolicies, syncState.optimisticPolicyEntries) {
-        System.currentTimeMillis()
+    val nowMs = remember(usageNow, apps, policies, syncState.optimisticPolicyEntries) {
+        android.os.SystemClock.elapsedRealtime()
     }
-    val todayKey = remember(serverNow) { appsDayKeyUtc(serverNow) }
+    val todayKey = remember(serverNow) { appsLocalDayKey(serverNow) }
     val activeControl = syncState.desiredControl ?: syncState.confirmedControl
     val allowlistEnabled = activeControl?.allowlist?.enabled == true
     val activeBonus = activeControl?.bonus?.takeIf { it.dayKey == todayKey }
@@ -238,7 +232,7 @@ internal fun AppsTab(
                     packageName = app.packageName,
                     confirmedPolicies = policies,
                     syncState = syncState,
-                    nowMs = nowMs
+                    nowMonoMs = nowMs
                 )
                 val liveState = states[app.packageName] ?: ParentState()
                 val confirmedState = confirmedAppState(
@@ -274,7 +268,7 @@ internal fun AppsTab(
                         packageName = app.packageName,
                         confirmedPolicies = policies,
                         syncState = syncState,
-                        nowMs = nowMs
+                        nowMonoMs = nowMs
                     )
                     val confirmedState = confirmedAppState(
                         hasConfirmedControl = syncState.confirmedControl != null,
@@ -358,9 +352,14 @@ internal fun AppsTab(
             return@Column
         }
 
+        var rescanInFlight by remember(selectedDeviceId) { mutableStateOf(false) }
         PullToRefreshBox(
-            isRefreshing = loadingDeviceDetails,
-            onRefresh = onRescan,
+            isRefreshing = loadingDeviceDetails || rescanInFlight,
+            onRefresh = {
+                rescanInFlight = true
+                onRescan()
+                rescanInFlight = false
+            },
             modifier = Modifier.fillMaxSize()
         ) {
             LazyColumn(
@@ -538,7 +537,7 @@ internal fun AppsTab(
                     packageName = app.packageName,
                     confirmedPolicies = policies,
                     syncState = syncState,
-                    nowMs = nowMs
+                    nowMonoMs = nowMs
                 )
                 val liveState = states[app.packageName] ?: ParentState()
                 val confirmedState = confirmedAppState(
@@ -581,12 +580,12 @@ internal fun AppsTab(
 
     val selectedApp = selectedAppPackage?.let { apps[it] }
     if (selectedApp != null) {
-        val currentNow = System.currentTimeMillis()
+        val currentNow = android.os.SystemClock.elapsedRealtime()
         val (policy, hasOptimistic) = resolveOptimisticPolicy(
             packageName = selectedApp.packageName,
             confirmedPolicies = policies,
             syncState = syncState,
-            nowMs = currentNow
+            nowMonoMs = currentNow
         )
         val liveState = states[selectedApp.packageName] ?: ParentState()
         val confirmedState = confirmedAppState(
@@ -983,9 +982,6 @@ internal fun AppPolicySheet(
     var sessionMinutes by remember(app.packageName, policy.sessionLimitMinutes) {
         mutableIntStateOf(policy.sessionLimitMinutes ?: 0)
     }
-    var cooldownMinutes by remember(app.packageName, policy.sessionCooldownMinutes) {
-        mutableIntStateOf(policy.sessionCooldownMinutes ?: 0)
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1156,26 +1152,6 @@ internal fun AppPolicySheet(
                     onUpdatePolicy(
                         app.packageName,
                         policy.copy(sessionLimitMinutes = mins.takeIf { it > 0 })
-                    )
-                }
-            )
-
-            // Session Cooldown slider + presets
-            LimitSliderSection(
-                title = "Session Cooldown",
-                subtitle = if (sessionMinutes == 0 && policy.sessionLimitMinutes == null) {
-                    "Requires a Session Limit to take effect."
-                } else null,
-                valueMinutes = cooldownMinutes,
-                maxMinutes = 60,
-                stepMinutes = 5,
-                presets = COOLDOWN_PRESETS,
-                enabled = controlsEnabled,
-                onValueChange = { cooldownMinutes = it },
-                onCommit = { mins ->
-                    onUpdatePolicy(
-                        app.packageName,
-                        policy.copy(sessionCooldownMinutes = mins.takeIf { it > 0 })
                     )
                 }
             )

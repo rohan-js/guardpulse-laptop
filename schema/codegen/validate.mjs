@@ -105,11 +105,14 @@ for (const entry of pkgVec.vectors) {
 }
 console.log(`[ok] package-keys-vectors.json verified (${pkgVec.vectors.length} round-trips)`);
 
-// 5. Cryptographically verify e2ee-x25519-vectors.json (X25519 + HKDF-SHA256 + AES-256-GCM)
+// 5. Cryptographically verify e2ee-x25519-vectors.json (canonical flat X25519 + HKDF-SHA256 + AES-256-GCM)
 const e2eeVec = readJson(path.join(goldenDir, "e2ee-x25519-vectors.json"));
 const env = e2eeVec.envelope;
-assert.equal(env.version, 1);
-assert.equal(env.suite, "X25519-HKDF-SHA256-AES-256-GCM");
+assert.equal(env.v, 1);
+assert.equal(env.alg, "X25519-HKDF-SHA256-AES-256-GCM");
+assert.equal(env.info, "GuardPulse-E2EE-v1");
+assert.ok(typeof env.kid === "string" && env.kid.length > 0);
+assert.ok(typeof env.capturedAt === "number" && typeof env.expiresAt === "number" && env.expiresAt >= env.capturedAt);
 
 const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
 const pkcs8Prefix = Buffer.from("302e020100300506032b656e04220420", "hex");
@@ -120,7 +123,7 @@ const recipientPriv = crypto.createPrivateKey({
   type: "pkcs8"
 });
 const ephPub = crypto.createPublicKey({
-  key: Buffer.concat([spkiPrefix, fromB64u(env.ephemeralPublicKey)]),
+  key: Buffer.concat([spkiPrefix, fromB64u(env.epk)]),
   format: "der",
   type: "spki"
 });
@@ -129,16 +132,20 @@ const sharedSecret = crypto.diffieHellman({ privateKey: recipientPriv, publicKey
 assert.equal(sharedSecret.toString("hex"), e2eeVec.sharedSecretHex, "X25519 shared secret mismatch");
 
 const derivedKey = Buffer.from(
-  crypto.hkdfSync("sha256", sharedSecret, fromB64u(env.salt), Buffer.from(env.info, "utf8"), 32)
+  crypto.hkdfSync("sha256", sharedSecret, Buffer.alloc(32, 0), Buffer.from("GuardPulse-E2EE-v1", "utf8"), 32)
 );
 assert.equal(derivedKey.toString("hex"), e2eeVec.derivedKeyHex, "HKDF-SHA256 derived key mismatch");
 
-const decipher = crypto.createDecipheriv("aes-256-gcm", derivedKey, fromB64u(env.nonce));
-decipher.setAAD(Buffer.from(env.aad, "utf8"));
-decipher.setAuthTag(fromB64u(env.tag));
-const decrypted = Buffer.concat([decipher.update(fromB64u(env.ciphertext)), decipher.final()]).toString("utf8");
+const encBytes = fromB64u(env.enc);
+assert.ok(encBytes.length >= 16, "AES-256-GCM enc must contain at least 16-byte auth tag");
+const ctBytes = encBytes.subarray(0, encBytes.length - 16);
+const tagBytes = encBytes.subarray(encBytes.length - 16);
+
+const decipher = crypto.createDecipheriv("aes-256-gcm", derivedKey, fromB64u(env.iv));
+decipher.setAuthTag(tagBytes);
+const decrypted = Buffer.concat([decipher.update(ctBytes), decipher.final()]).toString("utf8");
 assert.equal(decrypted, e2eeVec.plaintext, "AES-256-GCM decrypt mismatch");
-console.log("[ok] e2ee-x25519-vectors.json cryptographically verified (X25519 + HKDF-SHA256 + AES-256-GCM)");
+console.log("[ok] e2ee-x25519-vectors.json cryptographically verified (canonical flat X25519 + HKDF-SHA256 + AES-256-GCM)");
 
 // 6. Verify deterministic codegen outputs
 const expectedOutputs = buildOutputs();

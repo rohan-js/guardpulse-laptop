@@ -42,6 +42,7 @@ public sealed class PipeClient : IDisposable
     private readonly object _verdictGate = new();
     private string? _pendingVerdictType;
     private JsonElement? _pendingVerdict;
+    private bool _verdictFlushScheduled;
     private Task? _receiveLoop;
     private Task? _writerLoop;
     private NamedPipeClientStream? _stream;
@@ -183,22 +184,24 @@ public sealed class PipeClient : IDisposable
                     }
 
                     foreach (var item in kept) _outbound.Writer.TryWrite(item);
-                }
 
-                _writer = new StreamWriter(_stream, new UTF8Encoding(false))
-                {
-                    AutoFlush = true,
-                    NewLine = "\n"
-                };
+                    _writer = new StreamWriter(_stream, new UTF8Encoding(false))
+                    {
+                        AutoFlush = true,
+                        NewLine = "\n"
+                    };
 
-                SendJson(
-                    JsonSerializer.Serialize(
+                    // Write hello synchronously under _sendLock BEFORE unlocking
+                    // RunWriterAsync so retained outbound messages never precede hello
+                    // or get silently dropped by the server on reconnect.
+                    var helloJson = JsonSerializer.Serialize(
                         new HelloMessage(
                             "hello",
                             Environment.ProcessId,
                             (uint)System.Diagnostics.Process.GetCurrentProcess().SessionId),
-                        SessionJsonContext.Default.HelloMessage),
-                    "hello");
+                        SessionJsonContext.Default.HelloMessage);
+                    _writer.WriteLine(helloJson);
+                }
 
                 Connected?.Invoke();
 
@@ -238,60 +241,60 @@ public sealed class PipeClient : IDisposable
                         continue;
                     }
 
-                    // Coalesce lock/unlock to the latest state before dispatch: a
-                    // pending "lock" superseded by "unlock" must not flash the
-                    // wall, so hold verdicts briefly and deliver only the newest.
+                    // Deliver the first lock/unlock verdict immediately (0ms) so the wall
+                    // never waits on an artificial delay. Coalesce only bursts that arrive
+                    // while a dispatch is already queued.
                     if (element.ValueKind == JsonValueKind.Object &&
                         element.TryGetProperty("t", out var typeEl) &&
                         typeEl.GetString() is "lock" or "unlock")
                     {
                         var verdict = typeEl.GetString();
                         bool deliverNow;
-                        JsonElement? toDeliver = null;
+                        bool scheduleFlush = false;
                         lock (_verdictGate)
                         {
-                            if (_pendingVerdictType is null)
+                            if (!_verdictFlushScheduled)
+                            {
+                                _verdictFlushScheduled = true;
+                                _pendingVerdictType = null;
+                                _pendingVerdict = null;
+                                deliverNow = true;
+                                scheduleFlush = true;
+                            }
+                            else
                             {
                                 _pendingVerdictType = verdict;
                                 _pendingVerdict = element;
                                 deliverNow = false;
                             }
-                            else if (_pendingVerdictType == verdict)
-                            {
-                                _pendingVerdict = element;
-                                deliverNow = false;
-                            }
-                            else
-                            {
-                                // Newest verdict supersedes the held one entirely.
-                                _pendingVerdictType = null;
-                                _pendingVerdict = null;
-                                toDeliver = element;
-                                deliverNow = true;
-                            }
                         }
 
-                        if (!deliverNow)
+                        if (deliverNow)
+                        {
+                            DispatchOnUiThread(element);
+                        }
+
+                        if (scheduleFlush)
                         {
                             _ = Task.Delay(50, ct).ContinueWith(_ =>
                             {
                                 JsonElement? held = null;
                                 lock (_verdictGate)
                                 {
-                                    if (_pendingVerdictType == verdict && _pendingVerdict is { } h)
+                                    if (_pendingVerdict is { } h)
                                     {
                                         held = h;
                                         _pendingVerdictType = null;
                                         _pendingVerdict = null;
                                     }
+
+                                    _verdictFlushScheduled = false;
                                 }
 
                                 if (held is { } heldEl) DispatchOnUiThread(heldEl);
-                            }, TaskScheduler.Default);
-                            continue;
+                            }, ct, TaskContinuationOptions.NotOnCanceled, TaskScheduler.Default);
                         }
 
-                        DispatchOnUiThread(toDeliver!.Value);
                         continue;
                     }
 

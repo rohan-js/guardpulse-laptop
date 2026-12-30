@@ -266,6 +266,12 @@ class ParentAlertWorker(
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
         }
 
+        fun clearSeenIds(context: Context) {
+            prefs(context).edit().clear().apply()
+            _isEnabledFlow.value = false
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        }
+
         private fun schedule(context: Context) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)

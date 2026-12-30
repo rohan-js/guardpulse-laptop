@@ -36,20 +36,12 @@ data class ParentApp(
 data class ParentPolicy(
     val manualBlocked: Boolean = false,
     val dailyLimitMinutes: Int? = null,
-    val sessionLimitMinutes: Int? = null,
-    val sessionCooldownMinutes: Int? = null
+    val sessionLimitMinutes: Int? = null
 )
 
 @Immutable
 data class OptimisticPolicyEntry(
     val policy: ParentPolicy,
-    val expiresAtMs: Long,
-    val revisionId: String? = null
-)
-
-@Immutable
-data class OptimisticBonusEntry(
-    val bonus: ControlBonusGrants,
     val expiresAtMs: Long,
     val revisionId: String? = null
 )
@@ -79,12 +71,7 @@ data class DiagnosticLogEntry(
     val level: String = "INFO",
     val tag: String = "",
     val message: String = "",
-    val timestamp: Long? = null,
-    val lineCount: Int? = null,
-    val hardeningScore: Int? = null,
-    val vpnActive: Boolean? = null,
-    val queriesToday: Int? = null,
-    val blockedToday: Int? = null
+    val timestamp: Long? = null
 )
 
 @Immutable
@@ -93,6 +80,7 @@ data class ParentMode(
     val name: String,
     val appPolicies: Map<String, ParentPolicy> = emptyMap(),
     val createdAt: Long? = null,
+    val browserExtensionConnected: Boolean? = null,
     val updatedAt: Long? = null
 )
 
@@ -162,6 +150,7 @@ data class SecurityRuntime(
     val safeModeUntil: Long? = null,
     val activeModeId: String? = null,
     val activeModeName: String? = null,
+    val browserExtensionConnected: Boolean? = null,
     val updatedAt: Long? = null
 )
 
@@ -197,6 +186,7 @@ data class HardeningReportState(
     val standardAccount: Boolean = false,
     val vpnAdapters: List<String> = emptyList(),
     val score: Int = 0,
+    val browserExtensionConnected: Boolean? = null,
     val updatedAt: Long? = null
 )
 
@@ -355,6 +345,7 @@ data class ParentSyncUiState(
     val pushReady: Boolean = false,
     val appVersion: String? = null,
     val latestLaptopVersion: String? = null,
+    val pendingUnpairIds: Set<String> = emptySet(),
     val message: String? = null
 )
 

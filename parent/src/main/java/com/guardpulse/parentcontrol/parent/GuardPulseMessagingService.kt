@@ -129,6 +129,19 @@ class GuardPulseMessagingService : FirebaseMessagingService() {
             }
         }
 
+        fun removeCurrentToken(context: Context, uid: String) {
+            runCatching {
+                val token = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_FCM_TOKEN, null)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return
+                val tokenId = tokenKey(token)
+                FirebaseDatabase.getInstance().reference
+                    .child("users/$uid/pushTokens/$tokenId")
+                    .removeValue()
+            }
+        }
+
         internal fun tokenKey(token: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(token.toByteArray(Charsets.UTF_8))

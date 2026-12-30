@@ -259,13 +259,22 @@ export async function setPin(
     updatedBy: uid,
   };
   const result = await writeControl(deviceId, uid, { pin: pinNode }, 'pin', 'pin');
-  if (!result.ok) return result;
-  try {
-    await update(ref(db, `devices/${deviceId}/security/pin`), pinNode);
-  } catch {
-    // Non-fatal mirror write
-  }
   return result;
+}
+
+export async function uploadE2eePublicKey(
+  deviceId: string,
+  uid: string,
+  keyId: string,
+  pubKeyBase64Url: string
+): Promise<void> {
+  await set(ref(db, `devices/${deviceId}/e2eeKeys/${keyId}`), {
+    pubKey: pubKeyBase64Url,
+    algorithm: 'X25519-HKDF-SHA256-AES-256-GCM',
+    version: 1,
+    updatedAt: serverTimestamp(),
+    updatedBy: uid,
+  });
 }
 
 export async function sendMessage(

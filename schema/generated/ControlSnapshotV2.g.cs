@@ -185,18 +185,15 @@ public sealed record SyncRuntimeState(
 );
 
 public sealed record E2eeEnvelope(
-    [property: JsonPropertyName("aad")] string? Aad = default,
-    [property: JsonPropertyName("ciphertext")] string Ciphertext,
-    [property: JsonPropertyName("contentType")] string ContentType,
-    [property: JsonPropertyName("createdAt")] long CreatedAt,
-    [property: JsonPropertyName("ephemeralPublicKey")] string EphemeralPublicKey,
+    [property: JsonPropertyName("alg")] string? Alg = default,
+    [property: JsonPropertyName("capturedAt")] long CapturedAt,
+    [property: JsonPropertyName("enc")] string Enc,
+    [property: JsonPropertyName("epk")] string? Epk = default,
+    [property: JsonPropertyName("expiresAt")] long ExpiresAt,
     [property: JsonPropertyName("info")] string? Info = default,
-    [property: JsonPropertyName("keyId")] string KeyId,
-    [property: JsonPropertyName("nonce")] string Nonce,
-    [property: JsonPropertyName("salt")] string Salt,
-    [property: JsonPropertyName("suite")] string Suite,
-    [property: JsonPropertyName("tag")] string Tag,
-    [property: JsonPropertyName("version")] long Version
+    [property: JsonPropertyName("iv")] string Iv,
+    [property: JsonPropertyName("kid")] string? Kid = default,
+    [property: JsonPropertyName("v")] long? V = default
 );
 
 [JsonSourceGenerationOptions(

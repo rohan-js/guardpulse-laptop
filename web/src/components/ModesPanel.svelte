@@ -8,6 +8,12 @@
   let selectedAddByMode = $state<Record<string, string>>({});
   let modeLimDrafts = $state<Record<string, string>>({});
   let modeSlimDrafts = $state<Record<string, string>>({});
+  let optimisticModeBlocked = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    void gp.snapshot?.revisionId;
+    optimisticModeBlocked = {};
+  });
 
   let usageMap = $derived.by(() => {
     const m: Record<string, AppUsageState> = {};
@@ -15,7 +21,7 @@
     return m;
   });
 
-  let disabled = $derived(!!gp.busyAction || gp.pendingStatus === 'waiting');
+  let disabled = $derived(!!gp.busyAction);
 
   async function savePatch(
     patch: Record<string, unknown>,
@@ -231,7 +237,11 @@
                               class="mini"
                               disabled={disabled}
                               onclick={() => {
-                                const raw = (modeLimDrafts[limKey] ?? '').trim();
+                                const raw = (modeLimDrafts[limKey] ?? (a.dailyLimitMinutes != null ? String(a.dailyLimitMinutes) : '')).trim();
+                                if (raw === '') {
+                                  void setModeApp(m.modeId, a.key, a.packageName, a.blocked, null, undefined);
+                                  return;
+                                }
                                 const n = parseInt(raw, 10);
                                 if (Number.isNaN(n)) return;
                                 void setModeApp(m.modeId, a.key, a.packageName, a.blocked, Math.max(1, Math.min(1440, n)), undefined);
@@ -260,7 +270,11 @@
                               class="mini"
                               disabled={disabled}
                               onclick={() => {
-                                const raw = (modeSlimDrafts[limKey] ?? '').trim();
+                                const raw = (modeSlimDrafts[limKey] ?? (a.sessionLimitMinutes != null ? String(a.sessionLimitMinutes) : '')).trim();
+                                if (raw === '') {
+                                  void setModeApp(m.modeId, a.key, a.packageName, a.blocked, undefined, null);
+                                  return;
+                                }
                                 const n = parseInt(raw, 10);
                                 if (Number.isNaN(n)) return;
                                 void setModeApp(m.modeId, a.key, a.packageName, a.blocked, undefined, Math.max(1, Math.min(1440, n)));
@@ -283,9 +297,12 @@
                             <label class="switch">
                               <input
                                 type="checkbox"
-                                checked={!a.blocked}
-                                disabled={disabled}
-                                onchange={() => setModeApp(m.modeId, a.key, a.packageName, !a.blocked)}
+                                checked={!(optimisticModeBlocked[limKey] ?? a.blocked)}
+                                onchange={() => {
+                                  const next = !(optimisticModeBlocked[limKey] ?? a.blocked);
+                                  optimisticModeBlocked = { ...optimisticModeBlocked, [limKey]: next };
+                                  void setModeApp(m.modeId, a.key, a.packageName, next);
+                                }}
                                 aria-label="Allow {a.label} in {m.name}"
                               />
                               <span class="track"><span class="knob"></span></span>

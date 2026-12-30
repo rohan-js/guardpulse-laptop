@@ -55,8 +55,10 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
     // the backoff, so a long cap silently degrades the whole channel to polling.
     private const int InitialRetryMs = 1_000;
     private const int MaxRetryMs = 15_000;
+    private const int ForbiddenBackoffMs = 60_000;
+    private const int MaxRetryAfterMs = 300_000;
     private static readonly TimeSpan RestTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan StreamReadIdleTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan StreamReadIdleTimeout = TimeSpan.FromSeconds(85);
     // How long an SSE connect may spend waiting for HTTP response headers. Without
     // this a half-open connection (server accepted TCP but never replied) would hang
     // Http.SendAsync forever, silently killing the stream and any control updates.
@@ -608,8 +610,10 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
     private async Task RunStreamLoopAsync(string path, Action<string?> onData, Action<Exception> onError, CancellationToken ct, Action? onActivity)
     {
         var retryDelayMs = InitialRetryMs;
+        var consecutiveForbidden = 0;
         while (!ct.IsCancellationRequested)
         {
+            int? overrideDelayMs = null;
             try
             {
                 await EnsureTokenAsync(forceRefresh: false, ct).ConfigureAwait(false);
@@ -640,19 +644,33 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
                 {
                     if (!response.IsSuccessStatusCode)
                     {
+                        var statusCode = (int)response.StatusCode;
                         // A rejected token must not pin the loop to the stale credential:
                         // REST self-heals via InvalidateToken on 401, and so must the
                         // stream loop, or it would reconnect forever with the same token
                         // (blinding every stream behind healthy REST writes).
-                        if ((int)response.StatusCode == 401)
+                        if (statusCode == 401)
                         {
                             InvalidateToken();
                         }
+                        else if (statusCode == 429)
+                        {
+                            overrideDelayMs = ParseRetryAfterMs(response);
+                        }
+                        else if (statusCode == 403)
+                        {
+                            consecutiveForbidden++;
+                            if (consecutiveForbidden >= 2)
+                            {
+                                overrideDelayMs = Math.Max(ForbiddenBackoffMs, retryDelayMs);
+                            }
+                        }
 
-                        throw new HttpRequestException($"SSE stream {path} failed ({(int)response.StatusCode}).");
+                        throw new HttpRequestException($"SSE stream {path} failed ({statusCode}).");
                     }
 
                     retryDelayMs = InitialRetryMs;
+                    consecutiveForbidden = 0;
                     onActivity?.Invoke(); // HTTP 200 + stream content type: connected
                     using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                     using var reader = new StreamReader(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
@@ -666,22 +684,33 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             {
                 break;
             }
+            catch (SseCancelledException ex)
+            {
+                consecutiveForbidden++;
+                if (consecutiveForbidden >= 2)
+                {
+                    overrideDelayMs = Math.Max(ForbiddenBackoffMs, retryDelayMs);
+                }
+
+                onError(ex);
+            }
             catch (Exception ex)
             {
                 onError(ex);
             }
 
+            var waitMs = overrideDelayMs ?? retryDelayMs;
             bool kicked;
             try
             {
-                kicked = await WaitForRetryDelayOrKickAsync(TimeSpan.FromMilliseconds(retryDelayMs), ct).ConfigureAwait(false);
+                kicked = await WaitForRetryDelayOrKickAsync(TimeSpan.FromMilliseconds(waitMs), ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
 
-            if (kicked)
+            if (kicked && consecutiveForbidden < 2)
             {
                 retryDelayMs = InitialRetryMs; // network is back: reconnect right now
                 continue;
@@ -711,7 +740,7 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
                 {
                     // No frame within the idle window: the connection is silently
                     // dead (Firebase sends keep-alives far more often than this).
-                    throw new IOException($"SSE stream {path} idle for {StreamReadIdleTimeout.TotalMinutes} minutes.");
+                    throw new IOException($"SSE stream {path} idle for {StreamReadIdleTimeout.TotalSeconds}s.");
                 }
             }
 
@@ -772,7 +801,7 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
             case "keep-alive":
                 return false;
             case "cancel":
-                throw new IOException($"SSE stream {path} cancelled by server (permission denied).");
+                throw new SseCancelledException($"SSE stream {path} cancelled by server (permission denied).");
             default:
                 MergePayload(isPatch: eventName == "patch", data, ref root);
                 return true;
@@ -947,6 +976,25 @@ public sealed class RtdbFirebaseClient : IFirebaseClient
     {
         return value.Length <= maxLength ? value : value[..maxLength];
     }
+
+    private static int ParseRetryAfterMs(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter?.Delta is TimeSpan delta)
+        {
+            return Math.Clamp((int)delta.TotalMilliseconds, InitialRetryMs, MaxRetryAfterMs);
+        }
+
+        if (retryAfter?.Date is DateTimeOffset date)
+        {
+            var ms = (date - DateTimeOffset.UtcNow).TotalMilliseconds;
+            return Math.Clamp((int)ms, InitialRetryMs, MaxRetryAfterMs);
+        }
+
+        return MaxRetryMs;
+    }
+
+    private sealed class SseCancelledException(string message) : IOException(message);
 
     private sealed class StreamHandle(CancellationTokenSource cts) : IDisposable
     {

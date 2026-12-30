@@ -14,9 +14,13 @@ import {
   type Unsubscribe,
 } from 'firebase/database';
 import { auth, db, UPDATE_MANIFEST_URL } from './firebase';
+import { generateSnapshotKeyPair } from './e2ee';
+import { uploadE2eePublicKey } from './writer';
 import {
+  base64UrlToBytes,
   buildAppsList,
   buildModesList,
+  bytesToBase64Url,
   deriveSyncStatus,
   freshness,
   isNewerVersion,
@@ -48,6 +52,7 @@ import {
   type HardeningReport,
   type InventoryApp,
   type MergedAppRow,
+  type MessageItem,
   type ModeRow,
   type SecurityRuntime,
   type SnapshotDiag,
@@ -114,6 +119,9 @@ class GuardPulseStore {
   rawDiagDns = $state<Record<string, unknown> | null>(null);
   activity = $state<ActivityCurrent | null>(null);
   rawHistory = $state<Record<string, unknown> | null>(null);
+  rawMessages = $state<Record<string, unknown> | null>(null);
+  e2eePrivateKey = $state<CryptoKey | null>(null);
+  e2eeKeyId = $state<string | null>(null);
 
   // Local UI state
   latestLaptopVersion = $state<string | null>(null);
@@ -174,6 +182,21 @@ class GuardPulseStore {
   diagnosticsSnapshot = $derived<SnapshotDiag | null>(parseSnapshotDiag(this.rawDiagSnapshot));
   diagnosticsDnsQueries = $derived<DnsQueryItem[]>(parseDnsQueries(this.rawDiagDns));
   history = $derived<ActivityHistoryItem[]>(parseHistory(this.rawHistory));
+  liveMessages = $derived.by<MessageItem[]>(() => {
+    if (!this.rawMessages || typeof this.rawMessages !== 'object') return [];
+    return Object.entries(this.rawMessages)
+      .map(([key, v]) => {
+        const m = (v as Record<string, unknown>) || {};
+        return {
+          messageId: str(m.messageId) || key,
+          text: str(m.text) || '',
+          createdAt: num(m.createdAt) || 0,
+          sentBy: str(m.sentBy) || '',
+        };
+      })
+      .filter((m) => m.text.length > 0)
+      .sort((a, b) => b.createdAt - a.createdAt);
+  });
 
   protocolVersion = $derived(num(this.syncRuntime?.protocolVersion) || 0);
   syncFreshness = $derived<Freshness>(freshness(this.activeSummary?.lastSeen, this.serverNow));
@@ -326,6 +349,9 @@ class GuardPulseStore {
     this.rawDiagDns = null;
     this.activity = null;
     this.rawHistory = null;
+    this.rawMessages = null;
+    this.e2eePrivateKey = null;
+    this.e2eeKeyId = null;
     this.pendingRevision = null;
   }
 
@@ -399,6 +425,58 @@ class GuardPulseStore {
         (err) => console.warn('[RTDB] dnsQueries', err.message)
       )
     );
+    this.deviceUnsubs.push(
+      onValue(
+        query(ref(db, `devices/${deviceId}/messages`), orderByChild('createdAt'), limitToLast(50)),
+        (snap) => (this.rawMessages = snap.exists() ? (snap.val() as Record<string, unknown>) : null),
+        (err) => console.warn('[RTDB] messages', err.message)
+      )
+    );
+
+    void this.ensureE2eeKey(deviceId);
+  }
+
+  async ensureE2eeKey(deviceId: string): Promise<void> {
+    const uid = this.user?.uid;
+    if (!uid || typeof crypto === 'undefined' || !crypto.subtle) return;
+    if (this.e2eePrivateKey && this.e2eeKeyId) return;
+    const storageKey = `gp.e2ee.${uid}`;
+    try {
+      let privKey: CryptoKey | null = null;
+      let pubB64 = '';
+      let keyId = '';
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { keyId?: string; pub?: string; pkcs8?: string };
+        if (parsed.keyId && parsed.pub && parsed.pkcs8) {
+          privKey = await crypto.subtle.importKey(
+            'pkcs8',
+            new Uint8Array(base64UrlToBytes(parsed.pkcs8)),
+            { name: 'X25519' },
+            false,
+            ['deriveBits']
+          );
+          pubB64 = parsed.pub;
+          keyId = parsed.keyId;
+        }
+      }
+      if (!privKey) {
+        const generated = await generateSnapshotKeyPair();
+        const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', generated.keyPair.privateKey));
+        keyId = `web-${uid.slice(0, 8)}`;
+        pubB64 = generated.publicKeyBase64;
+        privKey = generated.keyPair.privateKey;
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({ keyId, pub: pubB64, pkcs8: bytesToBase64Url(pkcs8) })
+        );
+      }
+      this.e2eePrivateKey = privKey;
+      this.e2eeKeyId = keyId;
+      await uploadE2eePublicKey(deviceId, uid, keyId, pubB64);
+    } catch (e) {
+      console.warn('[E2EE] X25519 key setup skipped:', (e as Error)?.message || e);
+    }
   }
 
   async fetchLatestLaptopVersion(): Promise<void> {

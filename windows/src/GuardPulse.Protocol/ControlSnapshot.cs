@@ -104,13 +104,20 @@ namespace GuardPulse.Protocol
         long Until = 0,
         bool ChallengeRequired = true);
 
+    /// <summary>Instant whole-device lockdown override toggled by the parent.</summary>
+    public sealed record ControlInstantLock(
+        bool Enabled = false,
+        long Until = 0,
+        string? Reason = null);
+
     /// <summary>Additional hardening and productivity guard flags.</summary>
     public sealed record ControlGuardFlags(
         bool SafeSearch = false,
         bool BlockPortableApps = false,
         bool BlockUsbExecution = false,
         bool DnsProxy = false,
-        int PomodoroMinutes = 0);
+        int PomodoroMinutes = 0,
+        bool StrictBrowserGuard = false);
 
     /// <summary>Temporary bonus screen-time grants for a given day.</summary>
     public sealed record ControlBonusGrants(
@@ -139,7 +146,8 @@ namespace GuardPulse.Protocol
         IReadOnlyDictionary<string, ControlSiteRule>? SiteRules = null,
         ControlStrictFocus? StrictFocus = null,
         ControlGuardFlags? GuardFlags = null,
-        ControlBonusGrants? Bonus = null)
+        ControlBonusGrants? Bonus = null,
+        ControlInstantLock? InstantLock = null)
     {
         /// <summary>Convenience constructor mirroring the Kotlin defaults (empty maps, SafeMode off).</summary>
         public ControlSnapshotV2(string revisionId)

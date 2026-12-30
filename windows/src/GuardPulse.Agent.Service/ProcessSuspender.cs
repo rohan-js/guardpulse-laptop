@@ -72,9 +72,13 @@ internal sealed class ProcessSuspender : IDisposable
     /// <summary>Tag used for processes suspended by the dead-man lockdown (not tied to one app).</summary>
     public const string LockdownTag = "__lockdown__";
 
+    private sealed record CachedIdentity(long Length, long LastWriteTicksUtc, AppIdentityInfo? Identity);
+
     private readonly ILogger _logger;
     private readonly AppIdentityResolver _identityResolver = new();
     private readonly object _gate = new();
+    private readonly object _identityCacheGate = new();
+    private readonly Dictionary<string, CachedIdentity> _identityCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<int, SuspendedProcess> _suspendedByPid = new();
     private readonly Dictionary<string, IntPtr> _jobHandlesByApp = new(StringComparer.OrdinalIgnoreCase);
 
@@ -454,7 +458,8 @@ internal sealed class ProcessSuspender : IDisposable
                 }
                 catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
                 {
-                    // access denied or exited: fall through and suspend by handle
+                    // Protected OS helper (AccessDenied) or process exited during scan — skip safely.
+                    continue;
                 }
 
                 lock (_gate)
@@ -734,11 +739,12 @@ internal sealed class ProcessSuspender : IDisposable
                 }
 
                 // Multi-signal identity match (PE OriginalFilename / Authenticode publisher / SHA-256 digest)
-                // catches renamed copies of a blocked executable path.
+                // catches renamed copies of a blocked executable path. Metadata is cached before hashing
+                // so hot-path scans never re-hash unchanged executables.
                 if (File.Exists(appKey) && !BypassExeNames.ContainsKey(appKey))
                 {
-                    var targetId = _identityResolver.Resolve(appKey);
-                    var candidateId = _identityResolver.Resolve(modulePath);
+                    var targetId = ResolveIdentityCached(appKey);
+                    var candidateId = ResolveIdentityCached(modulePath);
                     if (targetId is not null && candidateId is not null)
                     {
                         if (!string.IsNullOrEmpty(targetId.Digest)
@@ -878,6 +884,47 @@ internal sealed class ProcessSuspender : IDisposable
             {
                 try { NativeMethods.CloseHandle(handle); } catch { }
             }
+        }
+    }
+
+    private AppIdentityInfo? ResolveIdentityCached(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return null;
+            }
+
+            var length = info.Length;
+            var writeTicks = info.LastWriteTimeUtc.Ticks;
+            lock (_identityCacheGate)
+            {
+                if (_identityCache.TryGetValue(path, out var cached)
+                    && cached.Length == length
+                    && cached.LastWriteTicksUtc == writeTicks)
+                {
+                    return cached.Identity;
+                }
+            }
+
+            var resolved = _identityResolver.Resolve(path);
+            lock (_identityCacheGate)
+            {
+                if (_identityCache.Count > 512)
+                {
+                    _identityCache.Clear();
+                }
+
+                _identityCache[path] = new CachedIdentity(length, writeTicks, resolved);
+            }
+
+            return resolved;
+        }
+        catch
+        {
+            return null;
         }
     }
 

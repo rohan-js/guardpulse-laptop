@@ -85,6 +85,8 @@ Name: "{commonappdata}\GuardPulse\Laptop\logs"
 [Registry]
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{#ServiceName}"; ValueType: string; ValueName: ""; ValueData: "Service"; Flags: uninsdeletekey noerror
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{#ServiceName}"; ValueType: string; ValueName: ""; ValueData: "Service"; Flags: uninsdeletekey noerror
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{#WatchdogServiceName}"; ValueType: string; ValueName: ""; ValueData: "Service"; Flags: uninsdeletekey noerror
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{#WatchdogServiceName}"; ValueType: string; ValueName: ""; ValueData: "Service"; Flags: uninsdeletekey noerror
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DeviceServiceAgent"; ValueData: """{app}\GuardPulse.Agent.Session.exe"""; Flags: uninsdeletevalue
 
 [Run]
@@ -224,17 +226,29 @@ begin
   end;
 end;
 
+procedure EnsurePrivateDir(const DirPath: string);
+var
+  Icacls: string;
+  ResultCode: Integer;
+begin
+  ForceDirectories(DirPath);
+  Icacls := ExpandConstant('{sys}\icacls.exe');
+  Exec(Icacls, Format('"%s" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)"', [DirPath]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure RunAsSystemUnlockAndStop;
 var
-  CmdPath, DonePath, Script: string;
+  PrivateDir, CmdPath, DonePath, Script: string;
   ResultCode, i: Integer;
 begin
   // When upgrading from a locked-out 0.3.0 install, Administrators lack
-  // SERVICE_STOP/SERVICE_CHANGE_CONFIG/DELETE on the services. Run a one-shot
-  // SYSTEM scheduled task to remove healer/sentinel tasks first, reset SDDL to
-  // grant SYSTEM + Administrators full control, and stop/delete both services.
-  CmdPath := ExpandConstant('{win}\Temp\gp-upgrade-unlock.cmd');
-  DonePath := ExpandConstant('{win}\Temp\gp-upgrade-unlock.done');
+  // SERVICE_STOP/SERVICE_CHANGE_CONFIG/DELETE on the services. Stage the
+  // one-shot SYSTEM helper inside %ProgramData%\GuardPulse\Laptop\private\
+  // (SYSTEM + Administrators ACL only — NEVER C:\Windows\Temp!).
+  PrivateDir := ExpandConstant('{commonappdata}\GuardPulse\Laptop\private');
+  EnsurePrivateDir(PrivateDir);
+  CmdPath := PrivateDir + '\gp-upgrade-unlock.cmd';
+  DonePath := PrivateDir + '\gp-upgrade-unlock.done';
   DeleteFile(DonePath);
 
   Script :=
@@ -467,6 +481,33 @@ begin
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/run /tn GuardPulseSentinel', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+procedure RemoveOrphanedForcelistEntry(const Subkey: string);
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Val: string;
+begin
+  if not RegGetValueNames(HKEY_LOCAL_MACHINE, Subkey, Names) then
+    Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    if RegQueryStringValue(HKEY_LOCAL_MACHINE, Subkey, Names[I], Val) then
+    begin
+      if (Pos('aicnmgfclmnfpjfbefmbcfjbgeandfjl;https://127.0.0.1:37846/updates.xml', LowerCase(Val)) > 0) then
+        RegDeleteValue(HKEY_LOCAL_MACHINE, Subkey, Names[I]);
+    end;
+  end;
+end;
+
+procedure CleanupOrphanedExtensionForcelist;
+begin
+  RemoveOrphanedForcelistEntry('SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist');
+  RemoveOrphanedForcelistEntry('SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist');
+  RemoveOrphanedForcelistEntry('SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist');
+  RemoveOrphanedForcelistEntry('SOFTWARE\Policies\Opera Software\ExtensionInstallForcelist');
+  RemoveOrphanedForcelistEntry('SOFTWARE\Policies\Vivaldi\ExtensionInstallForcelist');
+end;
+
 procedure RegisterNativeMessagingHost;
 var
   HostExe, ChromeManifest, FirefoxManifest, EscapedExe: string;
@@ -503,11 +544,20 @@ begin
     '  "allowed_extensions": ["guardpulse@guardpulse.app"]' + #10 +
     '}' + #10, False);
 
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
-  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host', '', FirefoxManifest);
+  // Write NativeMessagingHosts in BOTH 64-bit (HKLM64) and 32-bit (HKLM32) views.
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM64, 'SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host', '', FirefoxManifest);
+
+  RegWriteStringValue(HKLM32, 'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM32, 'SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM32, 'SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM32, 'SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host', '', ChromeManifest);
+  RegWriteStringValue(HKLM32, 'SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host', '', FirefoxManifest);
+
+  CleanupOrphanedExtensionForcelist;
 end;
 
 procedure CleanupLegacyHiddenUninstaller;
@@ -734,8 +784,31 @@ begin
 end;
 
 function PermitFileExists: Boolean;
+var
+  PermitPath, PsCmd: string;
+  ResultCode: Integer;
 begin
-  Result := FileExists(ExpandConstant('{commonappdata}\GuardPulse\Laptop\uninstall-permit.json'));
+  PermitPath := ExpandConstant('{commonappdata}\GuardPulse\Laptop\uninstall-permit.json');
+  if not FileExists(PermitPath) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  // Enforce 15-minute (900,000 ms) TTL on uninstall-permit.json.
+  PsCmd := '-NoProfile -Command "$p=' + Chr(39) + PermitPath + Chr(39) +
+    '; try { $o = Get-Content $p -Raw | ConvertFrom-Json; $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();' +
+    ' if ($o -and $o.issuedAtMs -and ([int64]$o.issuedAtMs -gt 0) -and (($now - [int64]$o.issuedAtMs) -ge 0) -and (($now - [int64]$o.issuedAtMs) -le 900000)) { exit 0 } else { exit 1 } } catch { exit 1 }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode <> 0 then
+  begin
+    DeleteFile(PermitPath);
+    Result := False;
+    Exit;
+  end;
+
+  Result := True;
 end;
 
 procedure ConsumePermit;
@@ -846,12 +919,16 @@ begin
     '$ok = $false' + #13#10 +
     'try {' + #13#10 +
     '  if ($pin.Version -eq 2) {' + #13#10 +
+    '    if ($pin.Algorithm -and ($pin.Algorithm -ne ' + Q + 'PBKDF2-HMAC-SHA256' + Q + ') -and ($pin.Algorithm -ne ' + Q + 'PBKDF2-SHA256' + Q + ')) { throw ' + Q + 'Unsupported algorithm' + Q + ' }' + #13#10 +
+    '    $iters = [int]$pin.Iterations' + #13#10 +
+    '    if (($iters -lt 100000) -or ($iters -gt 2000000)) { throw ' + Q + 'Iterations out of bounds' + Q + ' }' + #13#10 +
     '    $salt = B64Url $pin.Salt' + #13#10 +
-    '    $d = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Pin, $salt, [int]$pin.Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)' + #13#10 +
+    '    $d = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Pin, $salt, $iters, [System.Security.Cryptography.HashAlgorithmName]::SHA256)' + #13#10 +
     '    $key = $d.GetBytes(32)' + #13#10 +
     '    $actual = [Convert]::ToBase64String($key).TrimEnd(' + Q + '=' + Q + ').Replace(' + Q + '+' + Q + ',' + Q + '-' + Q + ').Replace(' + Q + '/' + Q + ',' + Q + '_' + Q + ')' + #13#10 +
     '    $ok = ($actual -eq $pin.Hash)' + #13#10 +
     '  } else {' + #13#10 +
+    '    if ($pin.Algorithm -and ($pin.Algorithm -ne ' + Q + 'SHA256' + Q + ') -and ($pin.Algorithm -ne ' + Q + 'SHA-256' + Q + ')) { throw ' + Q + 'Unsupported algorithm' + Q + ' }' + #13#10 +
     '    $sha = [System.Security.Cryptography.SHA256]::Create()' + #13#10 +
     '    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($pin.Salt + ' + Q + ':' + Q + ' + $Pin)))' + #13#10 +
     '    $actual = [Convert]::ToBase64String($bytes).TrimEnd(' + Q + '=' + Q + ').Replace(' + Q + '+' + Q + ',' + Q + '-' + Q + ').Replace(' + Q + '/' + Q + ',' + Q + '_' + Q + ')' + #13#10 +
@@ -990,6 +1067,10 @@ begin
         'SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{#ServiceName}');
       RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
         'SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{#ServiceName}');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+        'SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\{#WatchdogServiceName}');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+        'SYSTEM\CurrentControlSet\Control\SafeBoot\Network\{#WatchdogServiceName}');
 
       // Legacy install.ps1-era entries that the installer never wrote.
       RegDeleteValue(HKEY_CURRENT_USER,
@@ -1010,16 +1091,26 @@ begin
         'http delete urlacl url=http://127.0.0.1:37841/',
         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-      // Remove Native Messaging host registrations if present.
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+      // Remove Native Messaging host registrations from BOTH 64-bit and 32-bit registry views.
+      RegDeleteKeyIncludingSubkeys(HKLM64,
         'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+      RegDeleteKeyIncludingSubkeys(HKLM64,
         'SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+      RegDeleteKeyIncludingSubkeys(HKLM64,
         'SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+      RegDeleteKeyIncludingSubkeys(HKLM64,
         'SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
+      RegDeleteKeyIncludingSubkeys(HKLM64,
+        'SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host');
+      RegDeleteKeyIncludingSubkeys(HKLM32,
+        'SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host');
+      RegDeleteKeyIncludingSubkeys(HKLM32,
+        'SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host');
+      RegDeleteKeyIncludingSubkeys(HKLM32,
+        'SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host');
+      RegDeleteKeyIncludingSubkeys(HKLM32,
+        'SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host');
+      RegDeleteKeyIncludingSubkeys(HKLM32,
         'SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host');
 
       // Remove DoT and external DNS firewall block rules if present; result ignored.
@@ -1047,33 +1138,72 @@ begin
       // DelTree silently skips anything still locked).
       DelTree(ExpandConstant('{commonappdata}\GuardPulse\Laptop\sys'), True, True, True);
 
-      // Browser policy keys the agent writes while running (URLBlocklist +
-      // forced DoH-off). Without this the browsers stay blocked forever after
-      // uninstall, with no agent left to lift the block. Only owned values and
-      // subkeys are removed — the parent policy keys may hold unrelated
-      // admin-tooling entries.
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Google\Chrome\URLBlocklist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsTemplates');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsTemplates');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsMode');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsTemplates');
-      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter');
-      RegDeleteValue(HKEY_LOCAL_MACHINE,
-        'SOFTWARE\Policies\Mozilla\Firefox', 'DNSOverHTTPS');
+      // Browser policy keys the agent writes while running (URLBlocklist, DoH-off,
+      // SafeSearch, YouTube Restricted, Incognito/InPrivate, Guest, DevTools,
+      // BraveVPN, NativeMessagingAllowlist, ExtensionInstallForcelist, and Firefox
+      // DNSOverHTTPS subkey + policies.json). Only owned values/subkeys are removed.
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsMode');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'IncognitoModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Google\Chrome', 'DeveloperToolsAvailability');
+
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsMode');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'IncognitoModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'InPrivateModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Microsoft\Edge', 'DeveloperToolsAvailability');
+
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave\ExtensionInstallForcelist');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsMode');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'IncognitoModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'DeveloperToolsAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\BraveSoftware\Brave', 'BraveVPNDisabled');
+
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software\ExtensionInstallForcelist');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsMode');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'IncognitoModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Opera Software', 'DeveloperToolsAvailability');
+
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\URLBlocklist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\NativeMessagingAllowlist');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi\ExtensionInstallForcelist');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsMode');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DnsOverHttpsTemplates');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'ForceGoogleSafeSearch');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'ForceYouTubeRestrict');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'IncognitoModeAvailability');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'BrowserGuestModeEnabled');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Vivaldi', 'DeveloperToolsAvailability');
+
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter');
+      RegDeleteKeyIncludingSubkeys(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS');
+      RegDeleteValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Policies\Mozilla\Firefox', 'DNSOverHTTPS');
+      DeleteFile(ExpandConstant('{commonpf64}\Mozilla Firefox\distribution\policies.json'));
+      DeleteFile(ExpandConstant('{commonpf}\Mozilla Firefox\distribution\policies.json'));
 
       // Clean up per-user DisableTaskMgr policy value written when
       // disableTaskManager is enabled, iterating loaded HKU SID subkeys safely.

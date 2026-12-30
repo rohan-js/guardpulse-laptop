@@ -277,6 +277,7 @@ public sealed class UpdateChecker
         var tempPath = Path.Combine(
             Path.GetTempPath(),
             $"GuardPulseSetup-{manifest.Version}-{Guid.NewGuid():N}.exe");
+        var launched = false;
 
         try
         {
@@ -300,25 +301,30 @@ public sealed class UpdateChecker
 
             if (!VerifySha256(tempPath, manifest.Sha256))
             {
-                TryDeleteFile(tempPath);
                 return new UpdateCheckResult(UpdateCheckStatus.HashMismatch, manifest.Version);
             }
 
             if (!string.IsNullOrWhiteSpace(pinnedPublicKeyPemOrSpki)
                 && !VerifySignature(tempPath, manifest.Signature, pinnedPublicKeyPemOrSpki))
             {
-                TryDeleteFile(tempPath);
                 return new UpdateCheckResult(UpdateCheckStatus.SignatureInvalid, manifest.Version);
             }
 
-            return _launchInstaller(tempPath, SilentInstallerArgs)
+            launched = _launchInstaller(tempPath, SilentInstallerArgs);
+            return launched
                 ? new UpdateCheckResult(UpdateCheckStatus.Launched, manifest.Version)
                 : new UpdateCheckResult(UpdateCheckStatus.LaunchFailed, manifest.Version);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException)
         {
-            TryDeleteFile(tempPath);
             return new UpdateCheckResult(UpdateCheckStatus.DownloadFailed, manifest.Version);
+        }
+        finally
+        {
+            if (!launched)
+            {
+                TryDeleteFile(tempPath);
+            }
         }
     }
 

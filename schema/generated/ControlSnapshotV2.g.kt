@@ -180,16 +180,13 @@ data class SyncRuntimeState(
 )
 
 data class E2eeEnvelope(
-    val aad: String? = null,
-    val ciphertext: String,
-    val contentType: String,
-    val createdAt: Long,
-    val ephemeralPublicKey: String,
+    val alg: String? = null,
+    val capturedAt: Long,
+    val enc: String,
+    val epk: String? = null,
+    val expiresAt: Long,
     val info: String? = null,
-    val keyId: String,
-    val nonce: String,
-    val salt: String,
-    val suite: String,
-    val tag: String,
-    val version: Long
+    val iv: String,
+    val kid: String? = null,
+    val v: Long? = null
 )

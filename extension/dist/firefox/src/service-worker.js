@@ -12,11 +12,99 @@ const ALL_STATIC_RULESETS = ["adult", "gambling", "gaming", "social"];
 const DYNAMIC_RULE_ID_MIN = 10000;
 const DWELL_TICK_MS = 5_000;
 const DWELL_ALARM_NAME = "guardpulse-dwell-tick";
+const LAST_URLS_SESSION_KEY = "gp_last_url_by_tab";
 
 let policy = createEmptyPolicy();
 let usageState = { dateKey: getLocalDateKey(), byHost: {} };
 let activeSession = null; // { tabId, host, url, startedAt }
 let lastSyncAt = 0;
+let lastUrlByTabId = {}; // { [tabIdString]: originalHttpUrl }
+let sessionPersistTimer = null;
+
+function isHttpUrl(url) {
+  const parsed = unwrapUrl(url);
+  return Boolean(parsed && (parsed.protocol === "http:" || parsed.protocol === "https:"));
+}
+
+function isBlockedPageUrl(url) {
+  if (!url) return false;
+  const blockedBase = getExtensionUrl("src/blocked.html");
+  return url.startsWith(blockedBase);
+}
+
+function extractBlockedOriginalUrl(tabUrl, tabId) {
+  try {
+    const parsed = new URL(tabUrl);
+    const paramUrl = parsed.searchParams.get("url");
+    if (paramUrl && isHttpUrl(paramUrl)) {
+      return paramUrl;
+    }
+  } catch {
+    // Fallback to session cache below.
+  }
+  const remembered = tabId != null ? lastUrlByTabId[String(tabId)] : null;
+  return remembered && isHttpUrl(remembered) ? remembered : null;
+}
+
+async function loadLastUrls() {
+  try {
+    const store = ext?.storage?.session;
+    if (!store?.get) return;
+    const data = await store.get([LAST_URLS_SESSION_KEY]);
+    if (data?.[LAST_URLS_SESSION_KEY] && typeof data[LAST_URLS_SESSION_KEY] === "object") {
+      lastUrlByTabId = { ...data[LAST_URLS_SESSION_KEY] };
+    }
+  } catch {
+    // Ignore when storage.session is unavailable.
+  }
+}
+
+function schedulePersistLastUrls() {
+  const store = ext?.storage?.session;
+  if (!store?.set) return;
+  if (sessionPersistTimer) return;
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    store.set({ [LAST_URLS_SESSION_KEY]: lastUrlByTabId }).catch(() => {});
+  }, 150);
+}
+
+function rememberTabUrl(tabId, url) {
+  if (tabId == null || !url || isExtensionUrl(url) || !isHttpUrl(url)) return;
+  const key = String(tabId);
+  if (lastUrlByTabId[key] === url) return;
+  lastUrlByTabId[key] = url;
+  schedulePersistLastUrls();
+}
+
+function forgetTabUrl(tabId) {
+  if (tabId == null) return null;
+  const key = String(tabId);
+  const previous = lastUrlByTabId[key] ?? null;
+  if (key in lastUrlByTabId) {
+    delete lastUrlByTabId[key];
+    schedulePersistLastUrls();
+  }
+  return previous;
+}
+
+function broadcastPolicyUpdated() {
+  if (!ext?.runtime?.sendMessage) return;
+  try {
+    const result = ext.runtime.sendMessage({
+      type: "policyUpdated",
+      revisionId: policy.revisionId,
+      updatedAt: policy.updatedAt,
+    });
+    if (result && typeof result.catch === "function") {
+      result.catch(() => {
+        // No open extension pages listening; ignore.
+      });
+    }
+  } catch {
+    // Ignore when no extension pages are open.
+  }
+}
 
 function normalizePolicy(raw) {
   const base = createEmptyPolicy();
@@ -101,22 +189,20 @@ async function applyDnrPolicy(nextPolicy) {
 
 async function handleNativeMessage(message) {
   if (!message || typeof message !== "object") return;
-  switch (message.type) {
+  const msgType = message.t ?? message.type;
+  switch (msgType) {
     case "policy": {
       policy = normalizePolicy(message.policy ?? message);
       await nativeClient.saveCachedPolicy(policy);
       await applyDnrPolicy(policy);
-      await recheckActiveTab();
-      nativeClient.send({
-        type: "ack",
-        revisionId: policy.revisionId,
-        appliedAt: Date.now(),
-      });
+      await recheckAllTabs();
+      broadcastPolicyUpdated();
+      nativeClient.sendAck(policy.revisionId, Date.now());
       break;
     }
     case "ping": {
       nativeClient.send({
-        type: "pong",
+        t: "pong",
         ts: Date.now(),
         revisionId: policy.revisionId,
       });
@@ -175,18 +261,19 @@ function isExtensionUrl(url) {
   return url.startsWith(prefix);
 }
 
-async function evaluateAndTrackTab(tabId, url, extraInfo = {}) {
+async function evaluateAndTrackTab(tabId, url, extraInfo = {}, isActiveTab = true) {
   if (!url || isExtensionUrl(url)) {
-    if (activeSession?.tabId === tabId) activeSession = null;
+    if (isActiveTab && activeSession?.tabId === tabId) activeSession = null;
     return { blocked: false, redirectUrl: null };
   }
 
   const parsed = unwrapUrl(url);
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
-    if (activeSession?.tabId === tabId) activeSession = null;
+    if (isActiveTab && activeSession?.tabId === tabId) activeSession = null;
     return { blocked: false, redirectUrl: null };
   }
 
+  rememberTabUrl(tabId, url);
   ensureCurrentDateUsage();
   const result = matchUrl(url, policy, usageState.byHost, extraInfo);
   if (result.blocked) {
@@ -195,30 +282,55 @@ async function evaluateAndTrackTab(tabId, url, extraInfo = {}) {
     return { blocked: true, result, redirectUrl };
   }
 
-  const host = canonicalWwwHost(parsed.hostname);
-  if (activeSession && activeSession.tabId === tabId && activeSession.host === host) {
-    activeSession.url = url;
-  } else {
-    recordActiveDwell();
-    activeSession = { tabId, host, url, startedAt: Date.now() };
+  if (isActiveTab) {
+    const host = canonicalWwwHost(parsed.hostname);
+    if (activeSession && activeSession.tabId === tabId && activeSession.host === host) {
+      activeSession.url = url;
+    } else {
+      recordActiveDwell();
+      activeSession = { tabId, host, url, startedAt: Date.now() };
+    }
   }
   return { blocked: false, result, redirectUrl: null };
 }
 
-async function recheckActiveTab() {
+async function recheckAllTabs() {
   try {
-    const [tab] = await ext.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tab?.id || !tab?.url) return;
-    const check = await evaluateAndTrackTab(tab.id, tab.url);
-    if (check.blocked) {
-      await redirectTabToBlocked(tab.id, tab.url, check.result);
+    ensureCurrentDateUsage();
+    const tabs = await ext.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab?.id || !tab?.url) continue;
+
+      if (isBlockedPageUrl(tab.url)) {
+        const originalUrl = extractBlockedOriginalUrl(tab.url, tab.id);
+        if (!originalUrl) continue;
+        const result = matchUrl(originalUrl, policy, usageState.byHost);
+        if (!result.blocked) {
+          try {
+            await ext.tabs.update(tab.id, { url: originalUrl });
+          } catch {
+            // Tab may have closed during unblock reload.
+          }
+        }
+        continue;
+      }
+
+      if (isExtensionUrl(tab.url) || !isHttpUrl(tab.url)) continue;
+
+      rememberTabUrl(tab.id, tab.url);
+      const check = await evaluateAndTrackTab(tab.id, tab.url, {}, Boolean(tab.active));
+      if (check.blocked) {
+        await redirectTabToBlocked(tab.id, tab.url, check.result);
+      }
     }
   } catch {
-    // Ignore when no active window is present.
+    // Ignore when no browser windows are open.
   }
 }
 
 async function init() {
+  await loadLastUrls();
+
   const cachedPolicy = await nativeClient.loadCachedPolicy();
   policy = normalizePolicy(cachedPolicy);
 
@@ -234,7 +346,7 @@ async function init() {
   }
 
   nativeClient.connect();
-  await recheckActiveTab();
+  await recheckAllTabs();
 
   if (ext.alarms) {
     ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
@@ -277,8 +389,25 @@ if (ext.tabs) {
   ext.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (changeInfo.url || changeInfo.status === "complete") {
       const targetUrl = changeInfo.url ?? tab?.url;
-      if (!targetUrl || !tab?.active) return;
-      const check = await evaluateAndTrackTab(tabId, targetUrl);
+      if (!targetUrl) return;
+
+      if (isBlockedPageUrl(targetUrl)) {
+        try {
+          const parsed = new URL(targetUrl);
+          if (!parsed.searchParams.get("url")) {
+            const remembered = lastUrlByTabId[String(tabId)];
+            if (remembered && isHttpUrl(remembered)) {
+              parsed.searchParams.set("url", remembered);
+              await ext.tabs.update(tabId, { url: parsed.toString() });
+            }
+          }
+        } catch {
+          // Ignore malformed URLs or closed tabs.
+        }
+        return;
+      }
+
+      const check = await evaluateAndTrackTab(tabId, targetUrl, {}, Boolean(tab?.active));
       if (check.blocked) {
         await redirectTabToBlocked(tabId, targetUrl, check.result);
       }
@@ -290,6 +419,10 @@ if (ext.tabs) {
       recordActiveDwell();
       activeSession = null;
     }
+    const lastUrl = forgetTabUrl(tabId);
+    if (lastUrl) {
+      nativeClient.sendTabClosed(lastUrl);
+    }
   });
 }
 
@@ -297,7 +430,17 @@ if (ext.webNavigation) {
   const onNav = async (details) => {
     if (details.frameId !== 0 || !details.url) return;
     if (isExtensionUrl(details.url)) return;
-    const check = await evaluateAndTrackTab(details.tabId, details.url);
+    rememberTabUrl(details.tabId, details.url);
+
+    let isActive = false;
+    try {
+      const tab = await ext.tabs.get(details.tabId);
+      isActive = Boolean(tab?.active);
+    } catch {
+      // Tab may already be closing.
+    }
+
+    const check = await evaluateAndTrackTab(details.tabId, details.url, {}, isActive);
     if (check.blocked) {
       await redirectTabToBlocked(details.tabId, details.url, check.result);
     }
@@ -358,6 +501,13 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
       rule: result.rule,
       budget: result.budget,
     });
+    return false;
+  }
+
+  if (message.type === "getOriginalUrl") {
+    const tabId = sender?.tab?.id;
+    const originalUrl = tabId != null ? (lastUrlByTabId[String(tabId)] ?? "") : "";
+    sendResponse({ url: originalUrl });
     return false;
   }
 

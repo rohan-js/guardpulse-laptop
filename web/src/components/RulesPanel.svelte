@@ -50,17 +50,29 @@
   let newDomain = $state('');
   let coOwnerUid = $state('');
 
-  // Hydrate inputs when snapshot updates
+  // Hydrate inputs only when switching devices or when field has not been edited locally
+  let hydratedForDevice = $state<string | null>(null);
+  let dirtyBudget = $state(false);
+  let dirtySched = $state(false);
+  let dirtyPomodoro = $state(false);
+
   $effect(() => {
+    const devId = gp.activeDeviceId;
     const s = gp.snapshot;
+    if (devId !== hydratedForDevice) {
+      hydratedForDevice = devId;
+      dirtyBudget = false;
+      dirtySched = false;
+      dirtyPomodoro = false;
+    }
     if (!s) return;
-    budgetInput = s.budget ? String(s.budget.dailyLimitMinutes) : '';
-    if (s.schedule) {
+    if (!dirtyBudget) budgetInput = s.budget ? String(s.budget.dailyLimitMinutes) : '';
+    if (!dirtySched && s.schedule) {
       schedEnabled = s.schedule.enabled;
       schedStart = minuteToHHMM(s.schedule.startMinute);
       schedEnd = minuteToHHMM(s.schedule.endMinute);
     }
-    pomodoroDraft = String(s.guardFlags?.pomodoroMinutes ?? 0);
+    if (!dirtyPomodoro) pomodoroDraft = String(s.guardFlags?.pomodoroMinutes ?? 0);
   });
 
   let disabled = $derived(!!gp.busyAction || gp.pendingStatus === 'waiting');
@@ -138,6 +150,7 @@
       return;
     }
     const lim = v === '' ? null : Math.max(1, Math.min(1440, parseInt(v, 10)));
+    dirtyBudget = false;
     await savePatch({ budget: lim == null ? null : { dailyLimitMinutes: lim } }, 'budget');
   }
 
@@ -208,6 +221,7 @@
     }
     const next: Record<string, unknown> = { enabled: schedEnabled, startMinute, endMinute };
     if (snap?.schedule?.weeklyWindows) next.weeklyWindows = snap.schedule.weeklyWindows;
+    dirtySched = false;
     await savePatch({ schedule: next }, 'schedule');
   }
 
@@ -289,14 +303,14 @@
   }
 
   async function toggleGuardFlag(
-    flag: 'safeSearch' | 'blockPortableApps' | 'blockUsbExecution' | 'dnsProxy',
+    flag: 'safeSearch' | 'blockPortableApps' | 'blockUsbExecution' | 'strictBrowserGuard',
     checked: boolean
   ): Promise<void> {
     const cur = snap?.guardFlags ?? {
       safeSearch: false,
       blockPortableApps: false,
       blockUsbExecution: false,
-      dnsProxy: false,
+      strictBrowserGuard: false,
       pomodoroMinutes: 0,
     };
     await savePatch({ guardFlags: { ...cur, [flag]: checked } }, 'guardFlags');
@@ -308,9 +322,10 @@
       safeSearch: false,
       blockPortableApps: false,
       blockUsbExecution: false,
-      dnsProxy: false,
+      strictBrowserGuard: false,
       pomodoroMinutes: 0,
     };
+    dirtyPomodoro = false;
     await savePatch({ guardFlags: { ...cur, pomodoroMinutes: mins } }, 'guardFlags');
   }
 
@@ -419,7 +434,7 @@
     <div class="card-head"><h2><Icon name="clock" size={16} /> Daily Screen Budget</h2></div>
     <div class="card-body">
       <div class="row">
-        <input type="number" min="1" max="1440" bind:value={budgetInput} placeholder="min/day" style="width: 100px;" />
+        <input type="number" min="1" max="1440" bind:value={budgetInput} oninput={() => (dirtyBudget = true)} placeholder="min/day" style="width: 100px;" />
         <button class="primary" onclick={saveBudget} disabled={disabled}>Save</button>
         <button class="ghost" onclick={() => savePatch({ budget: null }, 'budget')} disabled={disabled}>Clear</button>
         <button class="mini ghost" onclick={() => grantDeviceBonus(15)} disabled={disabled}>+15m</button>
@@ -508,7 +523,7 @@
         ['safeSearch', 'SafeSearch & YouTube Restricted'],
         ['blockPortableApps', 'Block Portable Apps'],
         ['blockUsbExecution', 'Block USB Execution'],
-        ['dnsProxy', 'Local DNS Proxy'],
+        ['strictBrowserGuard', 'Strict Browser Guard (Extension)'],
       ] as const as [flag, label]}
         <div class="status-row">
           <span class="label">{label}</span>
@@ -525,7 +540,7 @@
       {/each}
       <div class="row" style="padding: 10px 0 4px;">
         <span class="small muted">Pomodoro break (min)</span>
-        <input type="number" min="0" max="240" style="width: 72px;" bind:value={pomodoroDraft} />
+        <input type="number" min="0" max="240" style="width: 72px;" bind:value={pomodoroDraft} oninput={() => (dirtyPomodoro = true)} />
         <button class="mini" onclick={savePomodoro} disabled={disabled}>Save</button>
       </div>
     </div>
@@ -589,13 +604,13 @@
     <div class="card-body">
       <div class="row" style="margin-bottom: 12px;">
         <label class="switch">
-          <input type="checkbox" bind:checked={schedEnabled} disabled={disabled} />
+          <input type="checkbox" bind:checked={schedEnabled} onchange={() => (dirtySched = true)} disabled={disabled} />
           <span class="track"><span class="knob"></span></span>
           <span class="small">Enable schedule</span>
         </label>
-        <input type="time" bind:value={schedStart} aria-label="Schedule start" />
+        <input type="time" bind:value={schedStart} oninput={() => (dirtySched = true)} aria-label="Schedule start" />
         <span class="muted small">to</span>
-        <input type="time" bind:value={schedEnd} aria-label="Schedule end" />
+        <input type="time" bind:value={schedEnd} oninput={() => (dirtySched = true)} aria-label="Schedule end" />
         <button class="primary mini" onclick={saveSchedule} disabled={disabled}>Save</button>
         <button class="ghost mini" onclick={() => savePatch({ schedule: null }, 'schedule')} disabled={disabled}>Clear</button>
       </div>
@@ -742,7 +757,7 @@
                         const nextBlocked = allow
                           ? gp.customDomains.filter((x) => x !== d)
                           : [...new Set([...gp.customDomains, d])];
-                        void updateCustomSites(nextBlocked, gp.customSites);
+                        void updateCustomSites(nextBlocked, knownSites);
                       }}
                     />
                     <span class="track"><span class="knob"></span></span>

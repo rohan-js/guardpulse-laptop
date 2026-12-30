@@ -56,6 +56,8 @@ internal sealed class PolicyCache
 
     public bool SafeMode { get; private init; }
 
+    public long SafeModeUntilMs { get; private init; }
+
     public bool ExemptAdmins { get; init; }
 
     public bool DeviceLocked { get; private init; }
@@ -69,6 +71,14 @@ internal sealed class PolicyCache
     public int ScheduleStartMinute { get; private set; }
 
     public int ScheduleEndMinute { get; private set; }
+
+    public List<WeeklyWindow> WeeklyWindows { get; private init; } = new();
+
+    public bool ContentFilterEnabled { get; private init; }
+
+    public int CustomSitesCount { get; private init; }
+
+    internal sealed record WeeklyWindow(int DayOfWeek, int StartMinute, int EndMinute);
 
     public HashSet<string> BlockedApps { get; private init; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -133,9 +143,16 @@ internal sealed class PolicyCache
                 ? writtenAt.GetInt64()
                 : 0,
             SafeMode = root.TryGetProperty("safeMode", out var safeMode) && safeMode.GetBoolean(),
+            SafeModeUntilMs = root.TryGetProperty("safeModeUntilMs", out var safeUntil) && safeUntil.ValueKind == JsonValueKind.Number
+                ? safeUntil.GetInt64()
+                : 0,
             ExemptAdmins = root.TryGetProperty("exemptAdmins", out var exemptAdmins) && exemptAdmins.GetBoolean(),
             DeviceLocked = root.TryGetProperty("deviceLocked", out var deviceLocked) && deviceLocked.GetBoolean(),
             AllowlistEnabled = root.TryGetProperty("allowlistEnabled", out var allowlistEnabled) && allowlistEnabled.GetBoolean(),
+            ContentFilterEnabled = root.TryGetProperty("contentFilterEnabled", out var cfEnabled) && cfEnabled.GetBoolean(),
+            CustomSitesCount = root.TryGetProperty("customSitesCount", out var csCount) && csCount.ValueKind == JsonValueKind.Number
+                ? csCount.GetInt32()
+                : 0,
         };
         if (root.TryGetProperty("blockedApps", out var blocked) && blocked.ValueKind == JsonValueKind.Array)
         {
@@ -183,6 +200,21 @@ internal sealed class PolicyCache
             }
         }
 
+        if (root.TryGetProperty("weeklyWindows", out var weekly) && weekly.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in weekly.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var dow = item.TryGetProperty("dayOfWeek", out var dEl) && dEl.ValueKind == JsonValueKind.Number ? dEl.GetInt32() : -1;
+                var start = item.TryGetProperty("startMinute", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : 0;
+                var end = item.TryGetProperty("endMinute", out var eEl) && eEl.ValueKind == JsonValueKind.Number ? eEl.GetInt32() : 0;
+                if (dow >= 0 && dow <= 6)
+                {
+                    cache.WeeklyWindows.Add(new WeeklyWindow(dow, start, end));
+                }
+            }
+        }
+
         _lastGood = cache;
         return cache;
     }
@@ -195,14 +227,14 @@ internal sealed class PolicyCache
             return null;
         }
 
-        if (SafeMode)
+        if (SafeMode && (SafeModeUntilMs <= 0 || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < SafeModeUntilMs))
         {
             return null; // Safe Mode suspends all locking, offline included
         }
 
         // Schedule checked BEFORE the whole-device flag: deviceLocked covers both
         // budget and out-of-hours, and the offline wall must show the right reason.
-        if (ScheduleEnabled && IsOutsideSchedule(DateTime.Now, ScheduleStartMinute, ScheduleEndMinute))
+        if (ScheduleEnabled && IsOutsideSchedule(DateTime.Now, ScheduleStartMinute, ScheduleEndMinute, WeeklyWindows))
         {
             return "schedule";
         }
@@ -212,7 +244,7 @@ internal sealed class PolicyCache
             return "budget"; // whole-device lock (budget), enforced offline
         }
 
-        if (AllowlistEnabled && !AllowlistApps.Contains(appKey))
+        if (AllowlistEnabled && !IsExemptWindowsSystemPath(appKey) && !AllowlistApps.Contains(appKey))
         {
             return "notApproved";
         }
@@ -250,9 +282,39 @@ internal sealed class PolicyCache
         return BypassTools.Contains(appKey) ? "manual" : null;
     }
 
-    private static bool IsOutsideSchedule(DateTime localNow, int startMinute, int endMinute)
+    private static bool IsExemptWindowsSystemPath(string appKey)
     {
-        var now = localNow.Hour * 60 + localNow.Minute;
+        if (string.IsNullOrEmpty(appKey)) return false;
+        if (BypassTools.Contains(appKey)) return false;
+        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (string.IsNullOrEmpty(winDir)) winDir = @"C:\Windows";
+        var prefix = winDir.TrimEnd('\\') + @"\";
+        return appKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsOutsideSchedule(DateTime localNow, int startMinute, int endMinute, List<WeeklyWindow>? weeklyWindows = null)
+    {
+        if (weeklyWindows is { Count: > 0 })
+        {
+            var dow = (int)localNow.DayOfWeek;
+            var today = weeklyWindows.Where(w => w.DayOfWeek == dow).ToList();
+            if (today.Count > 0)
+            {
+                var cur = localNow.Hour * 60 + localNow.Minute;
+                foreach (var w in today)
+                {
+                    if (!IsOutsideWindow(cur, w.StartMinute, w.EndMinute)) return false;
+                }
+
+                return true;
+            }
+        }
+
+        return IsOutsideWindow(localNow.Hour * 60 + localNow.Minute, startMinute, endMinute);
+    }
+
+    private static bool IsOutsideWindow(int now, int startMinute, int endMinute)
+    {
         // start==end means "never allowed" (locked all day) — mirrors the engine.
         if (startMinute == endMinute)
         {

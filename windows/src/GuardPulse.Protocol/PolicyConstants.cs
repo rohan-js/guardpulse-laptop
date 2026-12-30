@@ -57,6 +57,8 @@ public static class PolicyConstants
     public const string BLOCK_REASON_SCHEDULE = "schedule";
     public const string BLOCK_REASON_BUDGET = "budget";
     public const string BLOCK_REASON_NOT_APPROVED = "notApproved";
+    public const string BLOCK_REASON_INSTANT_LOCK = "instantLock";
+    public const string BLOCK_REASON_STRICT_FOCUS = "strictFocus";
 
     public const string ENFORCEMENT_DEVICE_OWNER = "deviceOwner";
     public const string ENFORCEMENT_FALLBACK = "fallback";
@@ -100,6 +102,10 @@ public static class PolicyConstants
     public const string REVISION_STRICT_FOCUS = "strictFocus";
     public const string REVISION_GUARD_FLAGS = "guardFlags";
     public const string REVISION_BONUS = "bonus";
+    public const string REVISION_INSTANT_LOCK = "instantLock";
+
+    public const string EXTENSION_STATUS = "extensionStatus";
+    public const string BROWSER_EXTENSION_CONNECTED = "browserExtensionConnected";
 
     public const string TAMPER_ADMIN_DISABLE_REQUESTED = "adminDisableRequested";
     public const string TAMPER_ADMIN_DISABLED = "adminDisabled";

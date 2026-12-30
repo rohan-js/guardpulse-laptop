@@ -111,25 +111,41 @@ public sealed class SyncEngineReconcileTests
     }
 
     [Fact]
-    public void HandleControlDataUnchangedRawReplayDoesNotChurn()
+    public async Task HandleControlDataUnchangedRawReplayDoesNotChurn()
     {
         var (engine, _, _, secrets) = Harness();
 
         engine.HandleControlData(ControlRev2);
         engine.HandleControlData(ControlRev2);
 
+        await WaitForSecretSetsAsync(secrets, 1);
         Assert.Equal(1, secrets.Sets.GetValueOrDefault(SnapshotSecretKey));
     }
 
     [Fact]
-    public void HandleControlDataChangedRawStillProcesses()
+    public async Task HandleControlDataChangedRawStillProcesses()
     {
         var (engine, _, _, secrets) = Harness();
 
         engine.HandleControlData(ControlRev2);
+        await WaitForSecretSetsAsync(secrets, 1);
+
         engine.HandleControlData(ControlRev2.Replace("rev-200", "rev-201"));
+        await WaitForSecretSetsAsync(secrets, 2);
 
         Assert.Equal(2, secrets.Sets.GetValueOrDefault(SnapshotSecretKey));
+    }
+
+    private static async Task WaitForSecretSetsAsync(CountingSecretStore secrets, int expected)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && secrets.GetSetCount(SnapshotSecretKey) < expected)
+        {
+            await Task.Delay(10);
+        }
+
+        // Brief settle so any unexpected extra write would also be observed.
+        await Task.Delay(30);
     }
 
     private static (SyncEngine, RecordingFirebase, FakeTimeProvider, CountingSecretStore) Harness()
@@ -143,24 +159,49 @@ public sealed class SyncEngineReconcileTests
 
     private sealed class CountingSecretStore : ISecretStore
     {
+        private readonly object gate = new();
         private readonly Dictionary<string, string> values = new();
 
         public Dictionary<string, int> Sets { get; } = new();
 
-        public string? Get(string key) => this.values.TryGetValue(key, out var value) ? value : null;
+        public int GetSetCount(string key)
+        {
+            lock (this.gate)
+            {
+                return this.Sets.GetValueOrDefault(key);
+            }
+        }
+
+        public string? Get(string key)
+        {
+            lock (this.gate)
+            {
+                return this.values.TryGetValue(key, out var value) ? value : null;
+            }
+        }
 
         public void Set(string key, string value)
         {
-            this.Sets[key] = this.Sets.GetValueOrDefault(key) + 1;
-            this.values[key] = value;
+            lock (this.gate)
+            {
+                this.Sets[key] = this.Sets.GetValueOrDefault(key) + 1;
+                this.values[key] = value;
+            }
         }
 
         public void SetMany(IReadOnlyDictionary<string, string?> entries)
         {
-            foreach (var (key, value) in entries)
+            lock (this.gate)
             {
-                if (value is null) this.values.Remove(key);
-                else Set(key, value);
+                foreach (var (key, value) in entries)
+                {
+                    if (value is null) this.values.Remove(key);
+                    else
+                    {
+                        this.Sets[key] = this.Sets.GetValueOrDefault(key) + 1;
+                        this.values[key] = value;
+                    }
+                }
             }
         }
 

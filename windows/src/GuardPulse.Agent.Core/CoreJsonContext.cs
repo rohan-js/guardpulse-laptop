@@ -13,6 +13,7 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(TpmStateSeal.SealedEnvelope))]
 [JsonSerializable(typeof(HashChainAuditLog.AuditEntry))]
 [JsonSerializable(typeof(E2eeCrypto.E2eeEnvelope))]
+[JsonSerializable(typeof(E2eeCrypto.CanonicalEnvelope))]
 internal partial class CoreJsonContext : JsonSerializerContext
 {
 }

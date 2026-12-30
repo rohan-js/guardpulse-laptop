@@ -88,6 +88,7 @@ import com.guardpulse.parentcontrol.parent.ui.components.StatusPill
 import com.guardpulse.parentcontrol.parent.ui.components.StatusTone
 import com.guardpulse.parentcontrol.parent.ui.components.TonalSurfaceCard
 import com.guardpulse.parentcontrol.parent.ui.theme.GuardPulseTheme
+import com.guardpulse.parentcontrol.shared.ControlInstantLock
 import com.guardpulse.parentcontrol.shared.ControlProtocol
 import com.guardpulse.parentcontrol.shared.ControlStrictFocus
 import com.guardpulse.parentcontrol.shared.DeviceFreshness
@@ -132,6 +133,7 @@ internal fun HomeScreen(
     selectedDeviceId: String?,
     serverNow: Long,
     strictFocus: ControlStrictFocus,
+    instantLock: ControlInstantLock = ControlInstantLock(),
     unlockRequests: List<UnlockRequest>,
     apps: Map<String, ParentApp>,
     appVersion: String?,
@@ -208,6 +210,7 @@ internal fun HomeScreen(
                 }
                 item(key = "instant_lock") {
                     InstantLockActionCard(
+                        instantLock = instantLock,
                         strictFocus = strictFocus,
                         serverNow = serverNow,
                         onToggleLock = onSetInstantLock,
@@ -219,7 +222,14 @@ internal fun HomeScreen(
                     QuickActionsRow(
                         instantLockPending = instantLockPending,
                         checkingUpdate = checkingUpdate,
-                        onPause30m = { onSetInstantLock(true, 30) },
+                        onPause30m = {
+                            onConfirmAction(
+                                "Pause laptop for 30 minutes?",
+                                "The laptop will be locked immediately for 30 minutes until you resume or time expires.",
+                                "Pause 30m",
+                                true
+                            ) { onSetInstantLock(true, 30) }
+                        },
                         onOpenWebSites = onOpenSafetyWebsites,
                         onOpenSnapshot = onOpenDiagnostics,
                         onCheckUpdate = onCheckUpdate
@@ -729,11 +739,7 @@ internal fun PairLaptopScreen(
                         OtpCodeInput(
                             value = code,
                             onValueChange = { code = it },
-                            onComplete = {
-                                if (deviceId.isNotBlank() || payload.isNotBlank()) {
-                                    onPair(payload, deviceId, code)
-                                }
-                            }
+                            onComplete = null
                         )
                         Spacer(Modifier.height(4.dp))
                         Button(
@@ -797,13 +803,15 @@ private fun PairingStepRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun InstantLockActionCard(
-    strictFocus: ControlStrictFocus,
+    instantLock: ControlInstantLock = ControlInstantLock(),
+    strictFocus: ControlStrictFocus = ControlStrictFocus(),
     serverNow: Long,
     onToggleLock: (Boolean, Int?) -> Unit,
     pending: Boolean = false,
     onConfirmAction: (String, String, String, Boolean, () -> Unit) -> Unit = { _, _, _, _, action -> action() }
 ) {
-    val active = strictFocus.enabled && (strictFocus.until == 0L || strictFocus.until > serverNow)
+    val active = instantLock.enabled && (instantLock.until == 0L || instantLock.until > serverNow)
+    val strictFocusActive = strictFocus.enabled && (strictFocus.until == 0L || strictFocus.until > serverNow)
     val scheme = MaterialTheme.colorScheme
     val extended = GuardPulseTheme.extendedColors
 
@@ -828,10 +836,12 @@ internal fun InstantLockActionCard(
                 )
                 Text(
                     text = if (active) {
-                        if (strictFocus.until > 0L) "Paused until ${formatTimestamp(strictFocus.until)}"
-                        else "Strict focus lock is active until you resume."
+                        if (instantLock.until > 0L) "Paused until ${formatTimestamp(instantLock.until)}"
+                        else "Instant pause is active until you resume."
+                    } else if (strictFocusActive) {
+                        "Strict Focus (no-PIN challenge) is currently active."
                     } else {
-                        "Lock distractions immediately with strict focus mode."
+                        "Pause the laptop immediately (unlockable anytime with parent PIN or Resume)."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant
@@ -855,7 +865,7 @@ internal fun InstantLockActionCard(
                 } else {
                     onConfirmAction(
                         "Pause laptop indefinitely?",
-                        "Strict focus lock will stay active until you resume the laptop.",
+                        "Instant lock will stay active until you resume the laptop.",
                         "Pause Now",
                         true
                     ) { onToggleLock(true, null) }
@@ -909,7 +919,7 @@ internal fun InstantLockActionCard(
                     onClick = {
                         onConfirmAction(
                             "Pause laptop indefinitely?",
-                            "Strict focus lock will stay active until you resume the laptop.",
+                            "Instant lock will stay active until you resume the laptop.",
                             "Pause Indefinitely",
                             true
                         ) { onToggleLock(true, null) }
@@ -981,13 +991,16 @@ private enum class OfflineBannerKind { NONE, PIN_STOPPED, STALE, POSSIBLE_REMOVA
 private fun classifyOfflineBanner(device: ParentDevice, serverNow: Long): Pair<OfflineBannerKind, String> {
     val lastSeen = device.lastSeen
     if (device.online || lastSeen == null) return OfflineBannerKind.NONE to ""
+    val stoppedUnexpectedly = device.stoppedBy != null && device.stoppedBy != "parentPin"
     return when {
         device.stoppedBy == "parentPin" ->
             OfflineBannerKind.PIN_STOPPED to "Removed with parent PIN — ${formatTimestamp(lastSeen)}"
+        stoppedUnexpectedly ->
+            OfflineBannerKind.POSSIBLE_REMOVAL to "POSSIBLE REMOVAL — protection was stopped (${device.stoppedBy})"
         serverNow - lastSeen > 24 * 60 * 60 * 1000L ->
-            OfflineBannerKind.STALE to "Not reporting for over 24 hours"
+            OfflineBannerKind.STALE to "Offline for over 24 hours — last seen ${formatTimestamp(lastSeen)}"
         else ->
-            OfflineBannerKind.POSSIBLE_REMOVAL to "POSSIBLE REMOVAL — protection was stopped"
+            OfflineBannerKind.NONE to ""
     }
 }
 

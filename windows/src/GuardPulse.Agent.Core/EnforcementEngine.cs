@@ -42,6 +42,12 @@ public sealed class EnforcementEngine
         return snapshot.SafeMode is { Enabled: true } && snapshot.SafeMode.Until > (serverNowMs ?? NowMs());
     }
 
+    /// <summary>Instant Lock whole-device lockdown is armed indefinitely (Until == 0) or its Until deadline is still in the future.</summary>
+    public bool InstantLockActive(ControlSnapshotV2 snapshot, long? serverNowMs = null)
+    {
+        return snapshot.InstantLock is { Enabled: true } il && (il.Until == 0 || il.Until > (serverNowMs ?? NowMs()));
+    }
+
     /// <summary>Strict Focus lockdown is armed indefinitely (Until == 0) or its Until deadline is still in the future.</summary>
     public bool IsStrictFocusActive(ControlSnapshotV2 snapshot, long? serverNowMs = null)
     {
@@ -52,14 +58,15 @@ public sealed class EnforcementEngine
     /// Returns the first matching <see cref="ControlAutoModeRule"/> for the current local day and minute
     /// when no manual <see cref="ControlSnapshotV2.ActiveMode"/> is selected and the referenced mode exists.
     /// </summary>
-    public ControlAutoModeRule? SelectActiveAutoMode(ControlSnapshotV2 snapshot)
+    public ControlAutoModeRule? SelectActiveAutoMode(ControlSnapshotV2 snapshot, long? serverNowMs = null)
     {
         if (snapshot.ActiveMode?.ModeId != null || snapshot.AutoModes is not { Count: > 0 } autoModes)
         {
             return null;
         }
 
-        var local = TimeZoneInfo.ConvertTime(time.GetUtcNow(), time.LocalTimeZone);
+        var instant = serverNowMs is long s ? DateTimeOffset.FromUnixTimeMilliseconds(s) : time.GetUtcNow();
+        var local = TimeZoneInfo.ConvertTime(instant, time.LocalTimeZone);
         var dayKey = LocalDayKey(local.DayOfWeek);
         var minute = local.Hour * 60 + local.Minute;
 
@@ -88,9 +95,9 @@ public sealed class EnforcementEngine
     /// Returns <paramref name="snapshot"/> with <see cref="ControlSnapshotV2.ActiveMode"/> populated from
     /// <see cref="SelectActiveAutoMode"/> when an auto-mode rule matches and no manual mode is active.
     /// </summary>
-    public ControlSnapshotV2 ResolveEffectiveSnapshot(ControlSnapshotV2 snapshot)
+    public ControlSnapshotV2 ResolveEffectiveSnapshot(ControlSnapshotV2 snapshot, long? serverNowMs = null)
     {
-        var matched = SelectActiveAutoMode(snapshot);
+        var matched = SelectActiveAutoMode(snapshot, serverNowMs);
         if (matched is null)
         {
             return snapshot;
@@ -101,14 +108,15 @@ public sealed class EnforcementEngine
     }
 
     /// <summary>True when an enabled allowed-hours schedule excludes the current device-local minute.</summary>
-    public bool OutsideAllowedHours(ControlSnapshotV2 snapshot)
+    public bool OutsideAllowedHours(ControlSnapshotV2 snapshot, long? serverNowMs = null)
     {
         if (snapshot.Schedule is not { Enabled: true } schedule)
         {
             return false;
         }
 
-        var local = TimeZoneInfo.ConvertTime(time.GetUtcNow(), time.LocalTimeZone);
+        var instant = serverNowMs is long s ? DateTimeOffset.FromUnixTimeMilliseconds(s) : time.GetUtcNow();
+        var local = TimeZoneInfo.ConvertTime(instant, time.LocalTimeZone);
         var minute = local.Hour * 60 + local.Minute;
 
         if (schedule.WeeklyWindows is { Count: > 0 } weekly)
@@ -251,10 +259,15 @@ public sealed class EnforcementEngine
             return NotLocked(appKey);
         }
 
-        snapshot = ResolveEffectiveSnapshot(snapshot);
+        if (InstantLockActive(snapshot, serverNowMs))
+        {
+            return Locked(appKey, PolicyConstants.BLOCK_REASON_INSTANT_LOCK);
+        }
+
+        snapshot = ResolveEffectiveSnapshot(snapshot, serverNowMs);
         var effectiveBonus = snapshot.Bonus;
 
-        if (OutsideAllowedHours(snapshot))
+        if (OutsideAllowedHours(snapshot, serverNowMs))
         {
             return Locked(appKey, PolicyConstants.BLOCK_REASON_SCHEDULE);
         }

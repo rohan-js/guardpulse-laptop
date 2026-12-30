@@ -65,6 +65,7 @@ public static class ControlProtocol
         PolicyConstants.REVISION_STRICT_FOCUS,
         PolicyConstants.REVISION_GUARD_FLAGS,
         PolicyConstants.REVISION_BONUS,
+        PolicyConstants.REVISION_INSTANT_LOCK,
     };
 
     private static readonly HashSet<string> WeekDayKeys = new HashSet<string>
@@ -471,6 +472,7 @@ public static class ControlProtocol
         var strictFocus = ParseStrictFocus(GetChild(root, "strictFocus"));
         var guardFlags = ParseGuardFlags(GetChild(root, "guardFlags"));
         var bonus = ParseBonus(GetChild(root, "bonus"));
+        var instantLock = ParseInstantLock(GetChild(root, "instantLock"));
 
         return new ControlSnapshotV2(
             revisionId,
@@ -492,7 +494,8 @@ public static class ControlProtocol
             siteRules,
             strictFocus,
             guardFlags,
-            bonus);
+            bonus,
+            instantLock);
     }
 
     private static bool RequiredBool(JsonElement parent, string name, string message)
@@ -1076,6 +1079,29 @@ public static class ControlProtocol
         return new ControlStrictFocus(enabled, until, challengeRequired);
     }
 
+    private static ControlInstantLock? ParseInstantLock(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var enabled = GetBool(element, "enabled");
+        if (enabled == null)
+        {
+            return null;
+        }
+
+        var until = GetLong(element, "until") ?? 0L;
+        if (until < 0)
+        {
+            return null;
+        }
+
+        var reason = GetString(element, "reason");
+        return new ControlInstantLock(enabled.Value, until, reason);
+    }
+
     private static ControlGuardFlags? ParseGuardFlags(JsonElement element)
     {
         if (element.ValueKind != JsonValueKind.Object)
@@ -1091,7 +1117,8 @@ public static class ControlProtocol
         var pomodoroMinutes = rawPomodoro >= 0 && rawPomodoro <= 240
             ? (int)rawPomodoro
             : 0;
-        return new ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes);
+        var strictBrowserGuard = GetBool(element, "strictBrowserGuard") ?? false;
+        return new ControlGuardFlags(safeSearch, blockPortableApps, blockUsbExecution, dnsProxy, pomodoroMinutes, strictBrowserGuard);
     }
 
     private static ControlBonusGrants? ParseBonus(JsonElement element)

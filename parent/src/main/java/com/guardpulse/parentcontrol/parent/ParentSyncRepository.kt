@@ -55,6 +55,14 @@ class ParentSyncRepository(
         fun onDnsQueries(value: List<DnsQueryLog>)
         fun onAppVersion(version: String?)
         fun onOwnerUid(ownerUid: String?) {}
+        fun onHeartbeat(
+            online: Boolean,
+            lastSeen: Long?,
+            stoppedBy: String?,
+            protectionHealthy: Boolean?,
+            pinHashVersion: Int?,
+            browserExtensionConnected: Boolean?
+        ) {}
         fun onError(message: String)
     }
 
@@ -75,7 +83,6 @@ class ParentSyncRepository(
     private val deviceListKeptSynced = mutableListOf<Query>()
     private var deviceRegistration: Registration? = null
     private var connectionRegistration: Registration? = null
-    private var pairingRegistration: Registration? = null
     private val pairingRegistrations = mutableMapOf<String, Registration>()
     private val pairingExpiryMs = mutableMapOf<String, Long?>()
     private val pairingCallbacks = mutableMapOf<String, (PairRequestState?) -> Unit>()
@@ -140,7 +147,8 @@ class ParentSyncRepository(
         pairingRegistrations[key] = register(
             database.child(FirebasePaths.pairRequest(deviceId, requestId)),
             keepSynced = false,
-            onError = onError
+            onError = onError,
+            debounceMs = 0L
         ) { snapshot ->
             val state = if (!snapshot.exists()) null else PairRequestState(
                 deviceId = deviceId,
@@ -154,22 +162,14 @@ class ParentSyncRepository(
             pairingExpiryMs[key] = state?.expiresAt
             onValue(state)
         }
-        // Legacy single-slot observer kept in sync: the most recent registration
-        // also drives pairingRegistration so clearPairRequestObserver() still works.
-        pairingRegistration?.remove()
-        pairingRegistration = pairingRegistrations[key]
     }
 
     fun clearPairRequestObserver() {
-        // Multi-slot support: a no-arg clear must remove EVERY registration,
-        // not just the most recent alias — the rest would leak listeners and
-        // keep pushing stale setState callbacks.
         pairingRegistrations.values.forEach { it.remove() }
         pairingRegistrations.clear()
         pairingCallbacks.clear()
         pairingErrorCallbacks.clear()
         pairingExpiryMs.clear()
-        pairingRegistration = null
     }
 
     fun clearPairRequestObserver(deviceId: String, requestId: String) {
@@ -178,7 +178,6 @@ class ParentSyncRepository(
         pairingExpiryMs.remove(key)
         pairingCallbacks.remove(key)
         pairingErrorCallbacks.remove(key)
-        if (pairingRegistrations.isEmpty()) pairingRegistration = null
     }
 
     /** Delete pair requests that expired over 10 minutes ago, then drop their observers. */
@@ -194,7 +193,6 @@ class ParentSyncRepository(
             pairingCallbacks.remove(key)
             pairingErrorCallbacks.remove(key)
         }
-        if (pairingRegistrations.isEmpty()) pairingRegistration = null
     }
 
     fun close() {
@@ -240,7 +238,8 @@ class ParentSyncRepository(
                     protectionHealthy = child.child("protectionHealthy").getValue(Boolean::class.java) ?: false,
                     platform = child.child("platform").getValue(String::class.java)
                         ?: PolicyConstants.PLATFORM_WINDOWS,
-                    stoppedBy = child.child("stoppedBy").getValue(String::class.java)
+                    stoppedBy = child.child("stoppedBy").getValue(String::class.java),
+                    appVersion = child.child("appVersion").getValue(String::class.java)
                 )
             })
         }
@@ -260,6 +259,23 @@ class ParentSyncRepository(
                 val isOwner = ownerUid != null && ownerUid == currentUid
                 retentionCleaner.cleanup(deviceId, nowProvider(), isOwner = isOwner)
             }
+        }
+        observe(FirebasePaths.deviceHeartbeat(deviceId), observer, keepSynced = false, debounceMs = 0L) { snapshot ->
+            if (!snapshot.exists()) return@observe
+            val online = snapshot.child("online").getValue(Boolean::class.java) ?: false
+            val lastSeen = snapshot.child("lastSeen").getValue(Long::class.java)
+            val stoppedBy = snapshot.child("stoppedBy").getValue(String::class.java)
+            val protectionHealthy = snapshot.child("protectionHealthy").getValue(Boolean::class.java)
+            val pinHashVersion = snapshot.child("pinHashVersion").getValue(Long::class.java)?.toInt()
+            val browserExtensionConnected = snapshot.child("browserExtensionConnected").getValue(Boolean::class.java)
+            observer.onHeartbeat(
+                online = online,
+                lastSeen = lastSeen,
+                stoppedBy = stoppedBy,
+                protectionHealthy = protectionHealthy,
+                pinHashVersion = pinHashVersion,
+                browserExtensionConnected = browserExtensionConnected
+            )
         }
         observe(FirebasePaths.deviceApps(deviceId), observer) { snapshot ->
             observer.onApps(snapshot.children.mapNotNull { child ->
@@ -400,11 +416,6 @@ class ParentSyncRepository(
                 val updatedAt = snapshot.child("updatedAt").getValue(Long::class.java)
                 observer.onDiagnosticsLogs(logs, updatedAt)
                 if (logs != null) {
-                    val lineCount = snapshot.child("lineCount").getValue(Long::class.java)?.toInt()
-                    val hardeningScore = snapshot.child("hardeningScore").getValue(Long::class.java)?.toInt()
-                    val vpnActive = snapshot.child("vpnActive").getValue(Boolean::class.java)
-                    val queriesToday = snapshot.child("queriesToday").getValue(Long::class.java)?.toInt()
-                    val blockedToday = snapshot.child("blockedToday").getValue(Long::class.java)?.toInt()
                     val lines = logs.lineSequence()
                         .map { it.trim() }
                         .filter { it.isNotEmpty() }
@@ -420,12 +431,7 @@ class ParentSyncRepository(
                             level = level,
                             tag = "Laptop",
                             message = line,
-                            timestamp = updatedAt,
-                            lineCount = lineCount,
-                            hardeningScore = hardeningScore,
-                            vpnActive = vpnActive,
-                            queriesToday = queriesToday,
-                            blockedToday = blockedToday
+                            timestamp = updatedAt
                         )
                     }.reversed()
                     observer.onDiagnosticLogs(entries)
@@ -544,7 +550,8 @@ class ParentSyncRepository(
                 .orderByChild("createdAt")
                 .limitToLast(30),
             observer,
-            keepSynced = false
+            keepSynced = false,
+            debounceMs = 0L
         ) { snapshot ->
             observer.onUnlockRequests(snapshot.children.mapNotNull { child ->
                 UnlockRequest(
@@ -602,10 +609,10 @@ class ParentSyncRepository(
                 )
             }.sortedByDescending { it.createdAt ?: 0L })
         }
-        observe(FirebasePaths.deviceSyncDesired(deviceId), observer) { snapshot ->
+        observe(FirebasePaths.deviceSyncDesired(deviceId), observer, debounceMs = 0L) { snapshot ->
             observer.onDesiredRevision(snapshot)
         }
-        observe(FirebasePaths.deviceSyncApplied(deviceId), observer) { snapshot ->
+        observe(FirebasePaths.deviceSyncApplied(deviceId), observer, debounceMs = 0L) { snapshot ->
             observer.onAppliedRevision(
                 SyncAppliedRevision(
                     revisionId = snapshot.child("revisionId").getValue(String::class.java),
@@ -651,7 +658,7 @@ class ParentSyncRepository(
                 )
             }.sortedByDescending { it.startedAt })
         }
-        observe(FirebasePaths.deviceControlV2(deviceId), observer) { snapshot ->
+        observe(FirebasePaths.deviceControlV2(deviceId), observer, debounceMs = 0L) { snapshot ->
             if (!snapshot.exists()) {
                 observer.onControlV2(ControlAvailability.MISSING, null)
             } else {
@@ -661,7 +668,7 @@ class ParentSyncRepository(
                         observer.onControlV2(
                             ControlAvailability.INVALID,
                             null,
-                            error.message ?: "Invalid synchronized TV control"
+                            error.message ?: "Invalid synchronized laptop control"
                         )
                     }
             }
@@ -672,19 +679,21 @@ class ParentSyncRepository(
         path: String,
         observer: DeviceObserver,
         keepSynced: Boolean = true,
+        debounceMs: Long = SYNC_DEBOUNCE_MS,
         onData: (DataSnapshot) -> Unit
     ) {
         val ref = database.child(path)
-        observe(ref, observer, keepSynced, onData)
+        observe(ref, observer, keepSynced, debounceMs, onData)
     }
 
     private fun observe(
         query: Query,
         observer: DeviceObserver,
         keepSynced: Boolean = true,
+        debounceMs: Long = SYNC_DEBOUNCE_MS,
         onData: (DataSnapshot) -> Unit
     ) {
-        detailRegistrations += register(query, keepSynced, observer::onError, detailKeptSynced) { snapshot ->
+        detailRegistrations += register(query, keepSynced, observer::onError, detailKeptSynced, debounceMs) { snapshot ->
             retryDelayMs = INITIAL_RETRY_MS
             onData(snapshot)
         }
@@ -695,6 +704,7 @@ class ParentSyncRepository(
         keepSynced: Boolean,
         onError: (String) -> Unit,
         keptSyncedList: MutableList<Query> = detailKeptSynced,
+        debounceMs: Long = SYNC_DEBOUNCE_MS,
         onData: (DataSnapshot) -> Unit
     ): Registration {
         if (keepSynced) {
@@ -702,31 +712,27 @@ class ParentSyncRepository(
             keptSyncedList += query
         }
         // The laptop can push many writes to the same node in a short burst
-        // (e.g. one PutAsync per app to state/apps, forced every ~15s). Each
-        // write delivers the FULL subtree to onDataChange, so re-parsing on
-        // every event is O(N^2) on the main thread and freezes the UI. Debounce
-        // per-query so only the latest snapshot is parsed per quiet window; the
-        // final state is identical (latest wins) but the work collapses to ~1.
+        // (e.g. one PutAsync per app to state/apps, forced every ~15s).
+        // Control/ack streams pass debounceMs = 0L for instant delivery; noisy
+        // streams keep a short 50ms debounce to collapse bursts.
         @Suppress("REDUNDANT_INITIALIZER")
         var pending: Runnable? = null
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                // Debounce: keep only the most recent snapshot. Cancel any
-                // not-yet-run callback and reschedule against the latest data so
-                // a burst of writes (e.g. one PutAsync per app) collapses to a
-                // single re-parse instead of O(N^2) on the main thread.
+                if (debounceMs <= 0L) {
+                    onData(snapshot)
+                    return
+                }
                 pending?.let { handler.removeCallbacks(it) }
                 pending = Runnable { onData(snapshot) }
-                handler.postDelayed(pending!!, SYNC_DEBOUNCE_MS)
+                handler.postDelayed(pending!!, debounceMs)
             }
 
             override fun onCancelled(error: DatabaseError) {
                 pending?.let { handler.removeCallbacks(it) }
                 pending = null
                 onError(error.message)
-                if (error.code != DatabaseError.PERMISSION_DENIED) {
-                    scheduleRetry()
-                }
+                // Do NOT tear down all 23 listeners on a single transient sub-node cancel.
             }
         }
         query.addValueEventListener(listener)
@@ -851,6 +857,7 @@ class ParentSyncRepository(
         safeModeUntil = child("safeModeUntil").getValue(Long::class.java),
         activeModeId = child("activeModeId").getValue(String::class.java),
         activeModeName = child("activeModeName").getValue(String::class.java),
+        browserExtensionConnected = child("browserExtensionConnected").getValue(Boolean::class.java),
         updatedAt = child("updatedAt").getValue(Long::class.java)
     )
 

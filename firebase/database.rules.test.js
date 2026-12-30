@@ -1947,12 +1947,8 @@ test("security/recoveryHashes is writable by tvUid and readable by ownerUid and 
       0: "",
     })
   );
-  // legacy policy/recoveryHashes remains compatible
-  await assertSucceeds(
-    dbAs("tvUid").ref("devices/tv1/policy/recoveryHashes").set({
-      0: "legacy_hash",
-    })
-  );
+  // co-owner must NOT read security/recoveryHashes
+  await assertFails(dbAs("coOwnerUid").ref("devices/tv1/security/recoveryHashes").get());
 });
 
 test("users/$uid/devices/$deviceId allows optional stoppedBy and platform", async () => {
