@@ -136,7 +136,7 @@ data class ControlSiteRule(
     val dailyLimitMinutes: Int? = null,
     val startMinute: Int? = null,
     val endMinute: Int? = null,
-    val exactHost: Boolean = false
+    val exactHost: Boolean = true
 ) {
     fun toFirebaseMap(): Map<String, Any?> = buildMap {
         put("domain", domain)
@@ -684,7 +684,7 @@ object ControlProtocol {
                 val rawDomain = item.child("domain").getValue(String::class.java) ?: continue
                 val domain = normalizeCustomDomainWithPath(rawDomain) ?: continue
                 val blocked = item.child("blocked").getValue(Boolean::class.java) ?: false
-                val exactHost = item.child("exactHost").getValue(Boolean::class.java) ?: false
+                val exactHost = item.child("exactHost").getValue(Boolean::class.java) ?: true
                 val dailyLimit = item.child("dailyLimitMinutes").getValue(Long::class.java)
                     ?.takeIf { it in 1L..1440L }
                     ?.toInt()

@@ -248,7 +248,8 @@ public sealed class WebsiteRuleEngineTests
         Assert.Contains("localhost", policy.ChromiumAllowlist);
         Assert.Contains("127.0.0.1", policy.ChromiumAllowlist);
         Assert.Contains("[::1]", policy.ChromiumAllowlist);
-        Assert.Contains("khanacademy.org", policy.ChromiumAllowlist);
+        Assert.Contains(".khanacademy.org", policy.ChromiumAllowlist);
+        Assert.Contains(".www.khanacademy.org", policy.ChromiumAllowlist);
         Assert.Empty(policy.HostsExactCustomDomains);
         Assert.True(policy.ExtensionRules.WebsiteAllowlistOnly);
     }

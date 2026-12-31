@@ -97,7 +97,7 @@ namespace GuardPulse.Protocol
         int? DailyLimitMinutes = null,
         int? StartMinute = null,
         int? EndMinute = null,
-        bool ExactHost = false);
+        bool ExactHost = true);
 
     /// <summary>Strict focus lockdown state with optional PIN/challenge requirement.</summary>
     public sealed record ControlStrictFocus(

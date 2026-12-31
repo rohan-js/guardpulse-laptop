@@ -1003,7 +1003,7 @@ export function parseControl(raw: unknown): ParseControlResult {
         const domain = validateDomainOrPath(item.domain);
         if (!domain) continue;
         const blocked = bool(item.blocked) === true;
-        const exactHost = bool(item.exactHost) === true;
+        const exactHost = bool(item.exactHost) !== false;
         let dailyLimitMinutes: number | null = null;
         if (item.dailyLimitMinutes != null) {
           const m = num(item.dailyLimitMinutes);

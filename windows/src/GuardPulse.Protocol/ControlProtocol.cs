@@ -1062,7 +1062,7 @@ public static class ControlProtocol
                 endMinute = (int)rawEnd.Value;
             }
 
-            var exactHost = GetBool(item, "exactHost") ?? false;
+            var exactHost = GetBool(item, "exactHost") ?? true;
             result[domain] = new ControlSiteRule(domain, blocked, dailyLimit, startMinute, endMinute, exactHost);
         }
 

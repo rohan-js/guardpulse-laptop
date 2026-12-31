@@ -112,7 +112,7 @@ fun SafetyWebsitesScreen(
     var ruleDomainInput by remember(selectedDeviceId) { mutableStateOf("") }
     // 0 = Allowed, 1 = Daily Limit, 2 = Always Blocked
     var ruleMode by remember(selectedDeviceId) { mutableIntStateOf(2) }
-    var ruleExactHost by remember(selectedDeviceId) { mutableStateOf(false) }
+    var ruleExactHost by remember(selectedDeviceId) { mutableStateOf(true) }
     var ruleLimitInput by remember(selectedDeviceId) { mutableStateOf("") }
     var ruleStartMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
     var ruleEndMinute by remember(selectedDeviceId) { mutableStateOf<Int?>(null) }
@@ -197,38 +197,6 @@ fun SafetyWebsitesScreen(
                     checked = flags.safeSearch,
                     enabled = controlsEnabled,
                     onCheckedChange = { onSaveFlags(flags.copy(safeSearch = it)) }
-                )
-                SettingsGroupDivider()
-                SwitchSettingRow(
-                    title = "Strict Browser Guard",
-                    subtitle = "Close or block unsupported browsers and enforce extension policies strictly.",
-                    checked = flags.strictBrowserGuard,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { onSaveFlags(flags.copy(strictBrowserGuard = it)) }
-                )
-                SettingsGroupDivider()
-                SwitchSettingRow(
-                    title = "Allow-Only Mode",
-                    subtitle = "Block all websites except those explicitly allowed in Website Rules.",
-                    checked = flags.websiteAllowlistOnly,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { onSaveFlags(flags.copy(websiteAllowlistOnly = it)) }
-                )
-                SettingsGroupDivider()
-                SwitchSettingRow(
-                    title = "Block Other Extensions",
-                    subtitle = "Prevent unauthorized browser extensions from running.",
-                    checked = flags.blockOtherExtensions,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { onSaveFlags(flags.copy(blockOtherExtensions = it)) }
-                )
-                SettingsGroupDivider()
-                SwitchSettingRow(
-                    title = "Block Unsupported Browsers",
-                    subtitle = "Close browsers that cannot enforce GuardPulse website rules.",
-                    checked = flags.blockUnsupportedBrowsers,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { onSaveFlags(flags.copy(blockUnsupportedBrowsers = it)) }
                 )
                 SettingsGroupDivider()
                 Column(
@@ -460,31 +428,6 @@ fun SafetyWebsitesScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Exact host only",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = scheme.onSurface,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "Off matches subdomains too (e.g. m.youtube.com).",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = scheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = ruleExactHost,
-                            enabled = controlsEnabled,
-                            onCheckedChange = { ruleExactHost = it }
-                        )
-                    }
-
                     if (ruleMode == 1) {
                         OutlinedTextField(
                             value = ruleLimitInput,
@@ -630,7 +573,7 @@ fun SafetyWebsitesScreen(
                                     }
                                     ruleDomainInput = ""
                                     ruleLimitInput = ""
-                                    ruleExactHost = false
+                                    ruleExactHost = true
                                     ruleStartMinute = null
                                     ruleEndMinute = null
                                 }
@@ -671,7 +614,6 @@ fun SafetyWebsitesScreen(
                                 }
                                 else -> append("Allowed")
                             }
-                            if (exactHost) append(" · Exact host")
                         }
                         val statusColor = when {
                             isBlocked -> scheme.error
@@ -744,33 +686,6 @@ fun SafetyWebsitesScreen(
                                                 )
                                             onSaveSiteRules(updated)
                                         }
-                                    }
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 2.dp, bottom = 2.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Exact host only",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = scheme.onSurfaceVariant
-                                )
-                                Switch(
-                                    checked = exactHost,
-                                    enabled = controlsEnabled,
-                                    onCheckedChange = { exactOnly ->
-                                        val baseRule = rule ?: ControlSiteRule(
-                                            domain = domain,
-                                            blocked = isBlocked
-                                        )
-                                        val updated = siteRules.filterKeys { lowercaseHostOnly(it) != domainKey } + (
-                                            baseRule.domain to baseRule.copy(exactHost = exactOnly)
-                                            )
-                                        onSaveSiteRules(updated)
                                     }
                                 )
                             }

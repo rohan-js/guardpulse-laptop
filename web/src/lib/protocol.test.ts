@@ -221,7 +221,7 @@ describe('parseControl', () => {
     expect(res.snapshot?.customDomains).toEqual(['tiktok.com', 'youtube.com/shorts']);
     expect(res.snapshot?.activeMode?.modeId).toBe('m1');
     expect(res.snapshot?.schedule?.weeklyWindows?.mon).toHaveLength(1);
-    expect(res.snapshot?.siteRules?.['reddit.com']?.exactHost).toBe(false);
+    expect(res.snapshot?.siteRules?.['reddit.com']?.exactHost).toBe(true);
     expect(res.snapshot?.siteRules?.['youtube.com/watch?v=AbC']?.exactHost).toBe(true);
     expect(res.snapshot?.guardFlags?.pomodoroMinutes).toBe(25);
     expect(res.snapshot?.guardFlags?.websiteAllowlistOnly).toBe(true);

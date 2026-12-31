@@ -1200,10 +1200,10 @@ public sealed partial class AgentHostedService(
             foreach (var raw in customUrls)
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
-                var key = $"{raw.Trim()}|whole";
+                var key = $"{raw.Trim()}|exact";
                 if (seenPolicyKeys.Add(key))
                 {
-                    policyEntries.Add(new BrowserPolicyManager.BrowserSiteRulePattern(raw, ExactHost: false));
+                    policyEntries.Add(new BrowserPolicyManager.BrowserSiteRulePattern(raw, ExactHost: true));
                 }
             }
             foreach (var entry in siteEval.BlockedPatterns)
@@ -1215,11 +1215,11 @@ public sealed partial class AgentHostedService(
                 }
             }
 
-            var exactHostsForTabRules = siteEval.ExactBlockedRaw;
-            var wholeSiteForTabRules = customUrls
-                .Concat(siteEval.WholeSiteBlockedRaw)
+            var exactHostsForTabRules = customUrls
+                .Concat(siteEval.ExactBlockedRaw)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            var wholeSiteForTabRules = siteEval.WholeSiteBlockedRaw;
 
             var includeSafeSearch = snapshot.GuardFlags?.SafeSearch == true;
             var websiteAllowlistOnly = snapshot.GuardFlags?.WebsiteAllowlistOnly == true;
@@ -5058,11 +5058,12 @@ public sealed partial class AgentHostedService(
 
         var customUrls = snapshot.CustomBlockedDomains?.Domains ?? Array.Empty<string>();
         var siteEval = EvaluateSiteRuleLists(snapshot);
-        var wholeSiteUrls = customUrls.Concat(siteEval.WholeSiteBlockedRaw).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var effectiveCustomUrls = wholeSiteUrls.Concat(siteEval.ExactBlockedRaw).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var exactSiteUrls = customUrls.Concat(siteEval.ExactBlockedRaw).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var wholeSiteUrls = siteEval.WholeSiteBlockedRaw;
+        var effectiveCustomUrls = exactSiteUrls.Concat(wholeSiteUrls).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var curatedCategories = categories.Values.SelectMany(v => v).ToList();
         var (tabExactDomains, tabDomains, tabPaths) =
-            BrowserPolicyManager.BuildTabRules(siteEval.ExactBlockedRaw, wholeSiteUrls, curatedCategories);
+            BrowserPolicyManager.BuildTabRules(exactSiteUrls, wholeSiteUrls, curatedCategories);
         var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
 
         var contentFilterIds = new List<string>(categories.Count);

@@ -71,9 +71,8 @@ public sealed class BrowserWatcher : IDisposable
     private nint _lastBrowserHwnd;
     private TabRules _tabRules = new();
     private int _blockPagePort;
-    // Per-(window,url) close-attempt guards: a failed close clears its guard so the
-    // next scan retries; a vanished window/URL clears it too.
-    private readonly HashSet<(nint hwnd, string url)> _closeAttempted = new();
+    // Strict per-(window, normalizedUrl) cooldown so a tab can never loop or flicker.
+    private readonly Dictionary<(nint hwnd, string url), long> _closeAttempted = new();
     // Guard-reset tracking: the single-URL _lastClosedUrl guard must reset when
     // the URL is absent from the scan or the tab set changes, otherwise a tab
     // that reopened (or a sibling window's identical URL) would never be
@@ -90,6 +89,7 @@ public sealed class BrowserWatcher : IDisposable
     // all of them each scan so blocked tabs close even in background windows.
     private readonly List<nint> _recentBrowserHwnds = new();
     private const int MaxTrackedBrowserWindows = 32;
+    private const long CloseAttemptCooldownMs = 5_000;
 
     private delegate bool EnumWindowsProc(nint hwnd, nint lParam);
 
@@ -290,8 +290,12 @@ public sealed class BrowserWatcher : IDisposable
                 }
             }
 
-            // Tab closing and address-bar redirecting disabled: BrowserWatcher runs strictly
-            // read-only for URL/title telemetry while URLBlocklist/hosts handle site blocking.
+            // Close already-open tabs matching a newly blocked rule (CLOSE-TAB ONLY,
+            // never address-bar redirect). Skip completely when no tab rules are active.
+            if (!_tabRules.IsEmpty)
+            {
+                await EnforceTabRulesAcrossWindowsAsync().ConfigureAwait(true);
+            }
         }
         catch (Exception)
         {
@@ -312,12 +316,10 @@ public sealed class BrowserWatcher : IDisposable
 
     /// <summary>Real-time blocked-site enforcement across ALL tracked browser windows:
     /// a window whose active URL matches the blocked-site rules has THAT tab closed via
-    /// UIA (no keystrokes, no focus change, background windows included). One close
-    /// attempt per URL per scan; the guard resets when the URL leaves the scan or the
-    /// tab set changes, so reopened/twin tabs are enforced again. Title-only fallback
-    /// snapshots never enforce (ActiveUrl must be a real UIA URL or contain a dot);
-    /// UIA capture walks run off the UI thread with a 3s timeout each and never block
-    /// the dispatcher continuation.</summary>
+    /// UIA (CLOSE-TAB ONLY — never address-bar redirect, never Enter). Strict 5s
+    /// per-(hwnd, normalizedUrl) cooldown prevents looping or flickering. Title-only
+    /// fallback and internal browser pages (chrome://, brave://, edge://, about:, empty)
+    /// are never closed.</summary>
     private async Task EnforceTabRulesAcrossWindowsAsync()
     {
         if (_tabRules.IsEmpty) return;
@@ -376,7 +378,6 @@ public sealed class BrowserWatcher : IDisposable
 
         if (windows.Count == 0) return;
 
-        var seenUrls = new HashSet<string>(StringComparer.Ordinal);
         foreach (var hwnd in windows)
         {
             // OFF the UI thread with a 3s timeout each: the UIA capture walk
@@ -402,9 +403,8 @@ public sealed class BrowserWatcher : IDisposable
                 continue;
             }
 
-            // Gate title-only fallback snapshots OUT of enforcement: only act
-            // when ActiveUrl is a real URL (UIA omnibox read, or at least a
-            // dotted host rather than a bare page title).
+            // Gate title-only fallback and internal browser pages OUT of enforcement:
+            // only act on real http/https (or dotted-host) URLs that match a rule.
             if (snapshot is null || !IsEnforceableUrl(snapshot)) continue;
             var url = snapshot.ActiveUrl!;
             if (_blockPagePort > 0
@@ -412,63 +412,36 @@ public sealed class BrowserWatcher : IDisposable
             {
                 continue;
             }
-            seenUrls.Add(url);
+            var normalizedUrl = NormalizeUrlForGuard(url);
 
             var match = _tabRules.Match(url);
             if (match is null) continue;
 
-            // Active URL change detection: track tab-count + active URL per window;
-            // only clear the close-attempt guard when the active URL changes (do not
-            // re-trigger just because an unrelated tab opened/closed).
-            var tabCount = snapshot.TabCount;
+            // Strict per-(hwnd, normalizedUrl) 5s cooldown so a tab can never loop or flicker.
+            var nowMs = Environment.TickCount64;
             lock (_guardGate)
             {
-                var urlChanged = !_lastTabState.TryGetValue(hwnd, out var prev)
-                    || !string.Equals(prev.ActiveUrl, url, StringComparison.Ordinal);
-                _lastTabState[hwnd] = (tabCount, url);
-                if (urlChanged) _closeAttempted.Remove((hwnd, url));
-            }
-
-            lock (_guardGate)
-            {
-                if (_closeAttempted.Contains((hwnd, url)))
+                _lastTabState[hwnd] = (snapshot.TabCount, normalizedUrl);
+                if (_closeAttempted.TryGetValue((hwnd, normalizedUrl), out var lastAttemptMs)
+                    && nowMs - lastAttemptMs < CloseAttemptCooldownMs)
                 {
-                    continue; // close already dispatched for this window+URL
+                    continue;
                 }
 
-                _closeAttempted.Add((hwnd, url));
+                _closeAttempted[(hwnd, normalizedUrl)] = nowMs;
             }
 
             var capturedUrl = url;
-            var capturedMatch = match;
-            var blockPagePort = _blockPagePort;
             _ = Task.Run(() =>
             {
                 try
                 {
-                    bool enforced;
-                    if (blockPagePort > 0)
-                    {
-                        var normalizedUrl = capturedUrl.Contains("://", StringComparison.Ordinal)
-                            ? capturedUrl
-                            : $"https://{capturedUrl}";
-                        var redirectUrl = $"http://127.0.0.1:{blockPagePort}/blocked?url={Uri.EscapeDataString(normalizedUrl)}&rule={Uri.EscapeDataString(capturedMatch)}";
 #pragma warning disable CS0618 // Legacy UIA fallback until GuardPulse.NativeHost is installed
-                        enforced = TabEnforcer.RedirectSelectedTab(hwnd, redirectUrl);
+                    var enforced = TabEnforcer.CloseSelectedTab(hwnd);
 #pragma warning restore CS0618
-                    }
-                    else
-                    {
-#pragma warning disable CS0618 // Legacy UIA fallback until GuardPulse.NativeHost is installed
-                        enforced = TabEnforcer.CloseSelectedTab(hwnd);
-#pragma warning restore CS0618
-                    }
 
                     if (!enforced)
                     {
-                        // Enforcement skipped/failed (e.g. background window or localized strip):
-                        // clear the guard so the next scan/focus retries cleanly.
-                        lock (_guardGate) _closeAttempted.Remove((hwnd, capturedUrl));
                         return;
                     }
 
@@ -477,33 +450,57 @@ public sealed class BrowserWatcher : IDisposable
                 }
                 catch
                 {
-                    lock (_guardGate) _closeAttempted.Remove((hwnd, capturedUrl));
+                    // Cooldown remains active for CloseAttemptCooldownMs to avoid tight retry loops.
                 }
             });
         }
 
-        // Drop guards for windows that are gone entirely, and for URLs no longer
-        // present anywhere (tab closed or navigated away) so the same URL
-        // enforces again if it reopens.
+        // Drop state for windows that are gone and prune cooldown entries once expired
+        // so live (hwnd, normalizedUrl) pairs always honor the full 5s cooldown.
+        var pruneNowMs = Environment.TickCount64;
         lock (_guardGate)
         {
-            var gone = _lastTabState.Keys.Where(h => !windows.Contains(h)).ToList();
+            var liveWindows = windows.ToHashSet();
+            var gone = _lastTabState.Keys.Where(h => !liveWindows.Contains(h)).ToList();
             foreach (var h in gone) _lastTabState.Remove(h);
 
-            var liveUrls = seenUrls;
-            _closeAttempted.RemoveWhere(k => !liveUrls.Contains(k.url));
-            var liveWindows = windows.ToHashSet();
-            _closeAttempted.RemoveWhere(k => !liveWindows.Contains(k.hwnd));
+            var staleKeys = _closeAttempted
+                .Where(kvp => !liveWindows.Contains(kvp.Key.hwnd)
+                    || pruneNowMs - kvp.Value >= CloseAttemptCooldownMs)
+                .Select(kvp => kvp.Key)
+                .ToList();
+            foreach (var key in staleKeys) _closeAttempted.Remove(key);
         }
     }
 
-    /// <summary>True only when the snapshot carries a real URL: a UIA omnibox
-    /// read, or at least a dotted host (never a bare title-only guess).</summary>
+    private static string NormalizeUrlForGuard(string url) =>
+        url.Trim().TrimEnd('/').ToLowerInvariant();
+
+    private static readonly string[] NonEnforceableSchemes =
+    {
+        "about:", "chrome://", "chrome-extension://", "edge://", "brave://",
+        "opera://", "vivaldi://", "firefox://", "moz-extension://", "devtools://",
+        "file://", "data:", "blob:", "javascript:", "view-source:chrome://",
+        "view-source:edge://", "view-source:brave://", "view-source:about:",
+    };
+
+    /// <summary>True only when the snapshot carries a real enforceable web URL: never
+    /// empty, never an internal browser/new-tab page (chrome://, brave://, edge://,
+    /// about:, etc.), and either a UIA omnibox read or a dotted host.</summary>
     private static bool IsEnforceableUrl(BrowserSnapshot snapshot)
     {
         if (string.IsNullOrWhiteSpace(snapshot.ActiveUrl)) return false;
+        var trimmed = snapshot.ActiveUrl.Trim();
+        foreach (var scheme in NonEnforceableSchemes)
+        {
+            if (trimmed.StartsWith(scheme, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
         if (string.Equals(snapshot.UrlSource, "uia", StringComparison.OrdinalIgnoreCase)) return true;
-        return snapshot.ActiveUrl.Contains('.', StringComparison.Ordinal);
+        return trimmed.Contains('.', StringComparison.Ordinal);
     }
 
     /// <summary>Best-effort URL from a window title ("Site - Browser" → "site").</summary>

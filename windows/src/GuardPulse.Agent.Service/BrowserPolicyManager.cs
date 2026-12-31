@@ -660,7 +660,7 @@ public static class BrowserPolicyManager
     /// LEADING DOT sets match_subdomains=false (exact host only).
     /// </summary>
     public static IReadOnlyList<string> ToBrowserPatterns(string raw) =>
-        ToBrowserPatterns(raw, exactHost: false);
+        ToBrowserPatterns(raw, exactHost: true);
 
     public static IReadOnlyList<string> ToBrowserPatterns(string raw, bool exactHost)
     {
@@ -692,7 +692,7 @@ public static class BrowserPolicyManager
     /// exact-host emits <c>*://host/*</c> and <c>*://www.host/*</c>.
     /// </summary>
     public static IReadOnlyList<string> ToFirefoxPatterns(string raw) =>
-        ToFirefoxPatterns(raw, exactHost: false);
+        ToFirefoxPatterns(raw, exactHost: true);
 
     public static IReadOnlyList<string> ToFirefoxPatterns(string raw, bool exactHost)
     {

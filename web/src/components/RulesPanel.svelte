@@ -48,7 +48,7 @@
   let srStart = $state('');
   let srEnd = $state('');
   let srBlocked = $state(false);
-  let srExactHost = $state(false);
+  let srExactHost = $state(true);
 
   let pomodoroDraft = $state('0');
   let newDomain = $state('');
@@ -304,7 +304,7 @@
     await savePatch({ siteRules: { [packageKeyEncode(domain)]: payload } }, 'siteRules', domain);
     srDomain = '';
     srLimit = '';
-    srExactHost = false;
+    srExactHost = true;
   }
 
   async function toggleSiteRuleExactHost(rule: SiteRule, exactHost: boolean): Promise<void> {
@@ -575,10 +575,6 @@
         ['safeSearch', 'SafeSearch & YouTube Restricted'],
         ['blockPortableApps', 'Block Portable Apps'],
         ['blockUsbExecution', 'Block USB Execution'],
-        ['strictBrowserGuard', 'Strict Browser Guard (Extension)'],
-        ['websiteAllowlistOnly', 'Allow-Only Mode — block everything except approved sites'],
-        ['blockOtherExtensions', 'Block Other Extensions / VPN add-ons'],
-        ['blockUnsupportedBrowsers', 'Block Unsupported / Portable Browsers'],
       ] as const as [flag, label]}
         <div class="status-row">
           <span class="label">{label}</span>
@@ -759,27 +755,12 @@
               <span>
                 <span class="mono small">{r.domain}</span>
                 {#if r.blocked}<span class="pill bad" style="margin-left: 6px;">Blocked</span>{/if}
-                {#if r.exactHost}
-                  <span class="pill info" style="margin-left: 6px;">Exact host</span>
-                {:else}
-                  <span class="faint small"> · whole site + subdomains</span>
-                {/if}
                 {#if r.dailyLimitMinutes != null}<span class="muted small"> · {r.dailyLimitMinutes} min/day</span>{/if}
                 {#if r.startMinute != null && r.endMinute != null}
                   <span class="muted small"> · {minuteToHHMM(r.startMinute)}–{minuteToHHMM(r.endMinute)}</span>
                 {/if}
               </span>
               <span class="value" style="gap: 10px;">
-                <label class="switch" title="Exact host only (OFF = whole site + subdomains)">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(r.exactHost)}
-                    disabled={disabled}
-                    onchange={(e) => toggleSiteRuleExactHost(r, (e.currentTarget as HTMLInputElement).checked)}
-                  />
-                  <span class="track"><span class="knob"></span></span>
-                  <span class="small muted">Exact host only</span>
-                </label>
                 <button class="mini ghost danger" onclick={() => removeSiteRule(r.domain)} disabled={disabled}>Remove</button>
               </span>
             </div>
@@ -793,9 +774,6 @@
         <input type="time" bind:value={srEnd} />
         <label class="small" style="display: inline-flex; align-items: center; gap: 4px;">
           <input type="checkbox" bind:checked={srBlocked} /> Blocked
-        </label>
-        <label class="small" style="display: inline-flex; align-items: center; gap: 4px;" title="OFF matches whole site + subdomains">
-          <input type="checkbox" bind:checked={srExactHost} /> Exact host only
         </label>
         <button class="mini" onclick={saveSiteRule} disabled={disabled}>Save rule</button>
       </div>
