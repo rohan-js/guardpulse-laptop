@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GuardPulse Browser Guard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkEcEzTx9df4kPUOVV1/gleaiFMagtozh1SJL9dgm6pTnsjXQ3v3ybzz3h3q120b4gGX/8lmUxF5vcB1Lg+3MjszW/aSmZnPhrbSoLoS2sW9LJDtVhrlrcfLsvPxPdF3WCIS2VATjTW11VODlXcO8GzgA+/92z0tlLLdtFEfaKkPU13JTtJmAO+bZMAylfdeOFmqM6GPilBy3xwXadVdkKkaWZEVu6dwQcuSRh+wf7DcpnGyWLgcgAJl9GnAqOWEhphRv6IseSeSbaXcnjWzQbxrsFaPqFuU9b0N6WMsdQsvuma/Mkg0lVT/aXjfbvS/gLVAPxNUDQBK6WmGPgQJNuQIDAQAB",
   "description": "Unified Manifest V3 browser enforcement and per-site budget guard for GuardPulse Laptop.",
   "minimum_chrome_version": "114",
@@ -12,7 +12,8 @@
     "tabs",
     "storage",
     "alarms",
-    "webNavigation"
+    "webNavigation",
+    "browsingData"
   ],
   "host_permissions": [
     "<all_urls>"

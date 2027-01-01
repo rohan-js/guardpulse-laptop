@@ -5,13 +5,11 @@
 // as newline-delimited JSON.
 
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace GuardPulse.NativeHost;
 
@@ -145,13 +143,8 @@ internal static class Program
         await stdout.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private const uint TokenQuery = 0x0008;
-
     private const uint SeKernelObject = 1;
     private const uint OwnerSecurityInformation = 1;
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetNamedPipeServerProcessId(SafeHandle pipe, out uint serverProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeServerSessionId(SafeHandle pipe, out uint serverSessionId);
@@ -170,9 +163,6 @@ internal static class Program
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr LocalFree(IntPtr hMem);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out SafeAccessTokenHandle tokenHandle);
-
     private static bool VerifyPipeServerIsTrustedService(NamedPipeClientStream pipe)
     {
         if (!OperatingSystem.IsWindows())
@@ -182,55 +172,17 @@ internal static class Program
 
         try
         {
-            // Non-elevated browser users cannot open a hardened LocalSystem process handle
-            // (OpenProcess returns ERROR_ACCESS_DENIED). Verify the pipe server directly:
+            // Non-elevated browser children cannot open hardened LocalSystem process handles.
+            // Verify the pipe server directly:
             //   1. Session 0 (services session — never a user-space process)
-            //   2. Pipe object owner SID == LocalSystem (S-1-5-18) or BUILTIN\Administrators (S-1-5-32-544)
-            //   3. If process handle IS accessible (elevated/SYSTEM caller), also verify exact exe path.
+            //   2. Pipe object owner SID == LocalSystem (S-1-5-18), with BUILTIN\Administrators
+            //      (S-1-5-32-544) accepted only as a fallback.
             if (!GetNamedPipeServerSessionId(pipe.SafePipeHandle, out var sessionId) || sessionId != 0)
             {
                 return false;
             }
 
-            if (!IsPipeOwnedByLocalSystem(pipe.SafePipeHandle))
-            {
-                return false;
-            }
-
-            if (GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) && pid != 0)
-            {
-                try
-                {
-                    using var proc = Process.GetProcessById((int)pid);
-                    var exePath = proc.MainModule?.FileName;
-                    if (!string.IsNullOrWhiteSpace(exePath))
-                    {
-                        var expectedPath = Path.Combine(AppContext.BaseDirectory, "GuardPulse.Agent.Service.exe");
-                        if (!string.Equals(Path.GetFullPath(exePath), Path.GetFullPath(expectedPath), StringComparison.OrdinalIgnoreCase))
-                        {
-                            return false;
-                        }
-                    }
-
-                    if (!OpenProcessToken(proc.Handle, TokenQuery, out var tokenHandle))
-                    {
-                        return false;
-                    }
-
-                    using (tokenHandle)
-                    using (var serverIdentity = new WindowsIdentity(tokenHandle.DangerousGetHandle()))
-                    {
-                        return serverIdentity.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
-                    }
-                }
-                catch (System.ComponentModel.Win32Exception)
-                {
-                    // Expected for non-elevated callers against hardened LocalSystem service;
-                    // Session 0 + LocalSystem pipe owner already verified above.
-                }
-            }
-
-            return true;
+            return IsPipeOwnedByLocalSystem(pipe.SafePipeHandle);
         }
         catch
         {

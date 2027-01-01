@@ -135,6 +135,39 @@
       }
     },
     {
+      "name": "trailing_dot_https_url",
+      "input": "https://youtube.com./",
+      "expected": {
+        "valid": true,
+        "type": "domain",
+        "host": "youtube.com",
+        "path": null,
+        "canonicalKey": "youtube.com"
+      }
+    },
+    {
+      "name": "punycode_idn_equivalent",
+      "input": "https://xn--bcher-kva.example/Straße",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "xn--bcher-kva.example",
+        "path": "/Straße",
+        "canonicalKey": "xn--bcher-kva.example/Straße"
+      }
+    },
+    {
+      "name": "uppercase_host_mixed_case_shorts_path",
+      "input": "https://YOUTUBE.COM/Shorts",
+      "expected": {
+        "valid": true,
+        "type": "path",
+        "host": "youtube.com",
+        "path": "/Shorts",
+        "canonicalKey": "youtube.com/Shorts"
+      }
+    },
+    {
       "name": "reject_wildcard_subdomain",
       "input": "*.facebook.com",
       "expected": { "valid": false }
@@ -550,6 +583,94 @@
       "websiteAllowlistOnly": true,
       "rules": [],
       "url": "chrome://settings/privacy",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "exact_host_blocks_trailing_dot_url",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://youtube.com./",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "exact:youtube.com"
+    },
+    {
+      "name": "exact_host_trailing_dot_allows_music_subdomain",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "exact_host", "action": "block" }
+      ],
+      "url": "https://music.youtube.com./",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "whole_site_idn_matches_punycode_rule",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "xn--bcher-kva.example", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://bücher.example/",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:xn--bcher-kva.example"
+    },
+    {
+      "name": "whole_site_punycode_matches_punycode_rule",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "xn--bcher-kva.example", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://xn--bcher-kva.example/",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "host:xn--bcher-kva.example"
+    },
+    {
+      "name": "path_uppercase_host_mixed_case_matches_exact_path",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/Shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://YOUTUBE.COM/Shorts",
+      "expectedMatched": true,
+      "expectedAction": "block",
+      "expectedReason": "path:youtube.com/Shorts"
+    },
+    {
+      "name": "path_uppercase_host_mixed_case_rejects_lowercase_rule",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "path", "host": "youtube.com", "path": "/shorts", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://YOUTUBE.COM/Shorts",
+      "expectedMatched": false,
+      "expectedAction": null,
+      "expectedReason": null
+    },
+    {
+      "name": "allow_only_permits_https_ipv6_loopback_8080",
+      "websiteAllowlistOnly": true,
+      "rules": [
+        { "type": "domain", "host": "khanacademy.org", "scope": "whole_site", "action": "allow" }
+      ],
+      "url": "https://[::1]:8080/test",
+      "expectedMatched": false,
+      "expectedAction": "allow",
+      "expectedReason": "allowlist:loopback"
+    },
+    {
+      "name": "normal_mode_ignores_https_ipv6_loopback_8080",
+      "websiteAllowlistOnly": false,
+      "rules": [
+        { "type": "domain", "host": "youtube.com", "scope": "whole_site", "action": "block" }
+      ],
+      "url": "https://[::1]:8080/test",
       "expectedMatched": false,
       "expectedAction": null,
       "expectedReason": null

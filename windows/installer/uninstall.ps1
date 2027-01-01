@@ -169,24 +169,59 @@ Remove-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" 
 # Hidden installer dirs (mirror installer.iss HideUninstaller cleanup).
 Remove-Item -Path (Join-Path $env:ProgramData "GuardPulse\Laptop\sys") -Recurse -Force -ErrorAction SilentlyContinue
 
+# Capture installed Chromium extension ID from the Native Messaging manifest before deleting keys.
+$InstalledChromiumExtId = ""
+$chromeNmKey = "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host"
+if (Test-Path $chromeNmKey) {
+    $manifestPath = (Get-ItemProperty -Path $chromeNmKey -ErrorAction SilentlyContinue).'(default)'
+    if ($manifestPath -and (Test-Path $manifestPath)) {
+        $manifestRaw = Get-Content $manifestPath -Raw -ErrorAction SilentlyContinue
+        if ($manifestRaw -match 'chrome-extension://([a-p]{32})/?') {
+            $InstalledChromiumExtId = $Matches[1].ToLowerInvariant()
+        }
+    }
+}
+
 # Remove Native Messaging host registrations from both 64-bit and 32-bit registry views.
 foreach ($nmRoot in @(
     "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\Opera Software\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\WOW6432Node\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\WOW6432Node\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\WOW6432Node\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "HKLM:\SOFTWARE\WOW6432Node\Opera Software\NativeMessagingHosts\com.guardpulse.laptop.host",
     "HKLM:\SOFTWARE\WOW6432Node\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host"
 )) {
     Remove-Item -Path $nmRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Scrub any rogue per-user HKCU/HKU NativeMessagingHosts entries.
+$nmSubPaths = @(
+    "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "SOFTWARE\Vivaldi\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "SOFTWARE\Opera Software\NativeMessagingHosts\com.guardpulse.laptop.host",
+    "SOFTWARE\Mozilla\NativeMessagingHosts\com.guardpulse.laptop.host"
+)
+foreach ($nmSub in $nmSubPaths) {
+    Remove-Item -Path (Join-Path "HKCU:\" $nmSub) -Recurse -Force -ErrorAction SilentlyContinue
+}
+Get-ChildItem -Path "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.PSChildName -notlike "*_Classes") {
+        foreach ($nmSub in $nmSubPaths) {
+            Remove-Item -Path (Join-Path $_.PSPath $nmSub) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 # Browser policy keys the agent writes while running. Without this the
-# URL blocklist, hardening policies, and forced DoH-off survive uninstall.
+# URL blocklist, hardening/anti-escape policies, and legacy DoH/QUIC survive uninstall.
 # Only owned values/subkeys are removed (the parent policy keys are shared with real admin tooling).
 foreach ($browserPolicy in @(
     "HKLM:\SOFTWARE\Policies\Google\Chrome",
@@ -198,18 +233,47 @@ foreach ($browserPolicy in @(
     if (Test-Path $browserPolicy) {
         Remove-Item -Path (Join-Path $browserPolicy "URLBlocklist") -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -Path (Join-Path $browserPolicy "NativeMessagingAllowlist") -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path (Join-Path $browserPolicy "ExtensionInstallForcelist") -Recurse -Force -ErrorAction SilentlyContinue
+
+        $forceListPath = Join-Path $browserPolicy "ExtensionInstallForcelist"
+        if (Test-Path $forceListPath) {
+            $props = Get-ItemProperty -Path $forceListPath -ErrorAction SilentlyContinue
+            if ($props) {
+                foreach ($prop in $props.PSObject.Properties) {
+                    if ($prop.Name -like "PS*") { continue }
+                    $val = [string]$prop.Value
+                    $lower = $val.ToLowerInvariant()
+                    $isMatch = $lower.Contains("aicnmgfclmnfpjfbefmbcfjbgeandfjl") -or
+                               $lower.Contains("127.0.0.1:37846") -or
+                               $lower.Contains("guardpulse") -or
+                               ($InstalledChromiumExtId -and $lower.Contains($InstalledChromiumExtId))
+                    if ($isMatch) {
+                        Remove-ItemProperty -Path $forceListPath -Name $prop.Name -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+            $remaining = Get-Item -Path $forceListPath -ErrorAction SilentlyContinue
+            if ($remaining -and $remaining.ValueCount -eq 0 -and $remaining.SubKeyCount -eq 0) {
+                Remove-Item -Path $forceListPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+
         foreach ($valName in @(
             "DnsOverHttpsMode",
             "DnsOverHttpsTemplates",
             "ForceGoogleSafeSearch",
             "ForceYouTubeRestrict",
+            "QuicAllowed",
+            "ExtensionDeveloperModeSettings",
+            "DeveloperToolsAvailability",
+            "NativeHostsExecutablesLaunchDirectly",
             "IncognitoModeAvailability",
             "InPrivateModeAvailability",
             "BrowserGuestModeEnabled",
-            "DeveloperToolsAvailability",
+            "BrowserAddPersonEnabled",
+            "BrowserAddProfileEnabled",
+            "TorDisabled",
             "BraveVPNDisabled",
-            "QuicAllowed"
+            "IPProtectionAvailable"
         )) {
             Remove-ItemProperty -Path $browserPolicy -Name $valName -ErrorAction SilentlyContinue
         }
@@ -217,9 +281,19 @@ foreach ($browserPolicy in @(
 }
 $ffPolicy = "HKLM:\SOFTWARE\Policies\Mozilla\Firefox"
 if (Test-Path $ffPolicy) {
+    Remove-Item -Path (Join-Path $ffPolicy "WebsiteFilter\Allow") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $ffPolicy "WebsiteFilter\Exceptions") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $ffPolicy "WebsiteFilter") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $ffPolicy "DNSOverHTTPS") -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path $ffPolicy -Name "DNSOverHTTPS" -ErrorAction SilentlyContinue
+    foreach ($ffVal in @(
+        "DNSOverHTTPS",
+        "DisableSafeMode",
+        "BlockAboutConfig",
+        "BlockAboutProfiles",
+        "IPProtectionAvailable"
+    )) {
+        Remove-ItemProperty -Path $ffPolicy -Name $ffVal -ErrorAction SilentlyContinue
+    }
 }
 foreach ($ffPoliciesJson in @(
     (Join-Path $env:ProgramFiles "Mozilla Firefox\distribution\policies.json"),
@@ -248,15 +322,21 @@ Get-ChildItem -Path "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEa
 $HostsPath = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
 if (Test-Path $HostsPath) {
     $content = Get-Content $HostsPath -Raw -ErrorAction SilentlyContinue
-    if ($content -match "BEGIN GUARDPULSE") {
-        $begin = $content.IndexOf("# BEGIN GUARDPULSE")
+    if ($null -ne $content) {
+        $beginMarker = "# BEGIN GUARDPULSE CONTENT FILTER"
         $endMarker = "# END GUARDPULSE CONTENT FILTER"
-        $end = $content.IndexOf($endMarker, $begin)
-        if ($begin -ge 0 -and $end -ge 0) {
-            $cleaned = $content.Remove($begin, ($end + $endMarker.Length) - $begin)
-            [IO.File]::WriteAllText($HostsPath, $cleaned, [Text.UTF8Encoding]::new($false))
-            & ipconfig.exe /flushdns | Out-Null
-            Write-Host "Removed GuardPulse hosts block."
+        $b = $content.IndexOf($beginMarker)
+        if ($b -lt 0) {
+            $b = $content.IndexOf("# BEGIN GUARDPULSE")
+        }
+        if ($b -ge 0) {
+            $e = $content.IndexOf($endMarker, $b)
+            if (($b -ge 0) -and ($e -ge $b)) {
+                $cleaned = $content.Remove($b, ($e + $endMarker.Length) - $b)
+                [IO.File]::WriteAllText($HostsPath, $cleaned, [Text.UTF8Encoding]::new($false))
+                & ipconfig.exe /flushdns | Out-Null
+                Write-Host "Removed GuardPulse hosts block."
+            }
         }
     }
 }

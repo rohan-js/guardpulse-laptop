@@ -3,6 +3,7 @@ import {
   ALL_STATIC_RULESETS,
   buildDynamicDnrRules,
   canonicalWwwHost,
+  diffNewlyBlockedOrigins,
   getLocalDateKey,
   matchUrl,
   normalizePolicy,
@@ -14,6 +15,7 @@ const DYNAMIC_RULE_ID_MIN = 10000;
 const DWELL_TICK_MS = 5_000;
 const DWELL_ALARM_NAME = "guardpulse-dwell-tick";
 const LAST_URLS_SESSION_KEY = "gp_last_url_by_tab";
+const MAX_SW_PURGE_ORIGINS = 100;
 
 let policy = createEmptyPolicy();
 let usageState = { dateKey: getLocalDateKey(), byHost: {} };
@@ -190,22 +192,36 @@ async function applyDnrPolicy(nextPolicy) {
   lastSyncAt = Date.now();
 }
 
+async function purgeServiceWorkersForNewlyBlocked(prevPolicy, nextPolicy) {
+  if (!ext?.browsingData?.remove) return;
+  const origins = diffNewlyBlockedOrigins(prevPolicy, nextPolicy, MAX_SW_PURGE_ORIGINS);
+  if (origins.length === 0) return;
+  try {
+    await ext.browsingData.remove({ origins }, { serviceWorkers: true });
+  } catch (err) {
+    console.warn("[guardpulse] serviceWorker purge failed:", err);
+  }
+}
+
 async function handleNativeMessage(message) {
   if (!message || typeof message !== "object") return;
   const msgType = message.t ?? message.type;
   switch (msgType) {
     case "policy": {
+      const prevPolicy = policy;
       const nextPolicy = normalizePolicy(message.policy ?? message);
       policy = nextPolicy;
       await nativeClient.saveCachedPolicy(nextPolicy);
       try {
         await applyDnrPolicy(nextPolicy);
       } catch (err) {
+        policy = prevPolicy;
         const errorMessage = String(err?.message ?? err);
         console.error("[guardpulse] applyDnrPolicy failed:", errorMessage);
         nativeClient.sendAck(nextPolicy.revisionId, Date.now(), false, errorMessage);
         break;
       }
+      await purgeServiceWorkersForNewlyBlocked(prevPolicy, nextPolicy);
       await recheckAllTabs();
       broadcastPolicyUpdated();
       nativeClient.sendAck(nextPolicy.revisionId, Date.now(), true);
@@ -310,7 +326,7 @@ async function recheckAllTabs() {
     ensureCurrentDateUsage();
     const tabs = await ext.tabs.query({});
     for (const tab of tabs) {
-      if (!tab?.id || !tab?.url) continue;
+      if (tab?.id == null || !tab?.url) continue;
 
       if (isBlockedPageUrl(tab.url)) {
         const originalUrl = extractBlockedOriginalUrl(tab.url, tab.id);
@@ -376,7 +392,10 @@ function init() {
     await recheckAllTabs();
 
     if (ext.alarms) {
-      ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
+      const existingAlarm = ext.alarms.get ? await ext.alarms.get(DWELL_ALARM_NAME) : null;
+      if (!existingAlarm) {
+        ext.alarms.create(DWELL_ALARM_NAME, { periodInMinutes: 0.5 });
+      }
     }
     if (!dwellTimer) {
       dwellTimer = setInterval(() => {
@@ -463,8 +482,17 @@ if (ext.tabs) {
 if (ext.webNavigation) {
   const onNav = async (details) => {
     if (details.frameId !== 0 || !details.url) return;
-    if (isExtensionUrl(details.url)) return;
+    if (isExtensionUrl(details.url) || !isHttpUrl(details.url)) return;
     rememberTabUrl(details.tabId, details.url);
+
+    // Fast-path block for SPA transitions (e.g. clicking YouTube Shorts) without awaiting tabs.get.
+    ensureCurrentDateUsage();
+    const fastMatch = matchUrl(details.url, policy, usageState.byHost);
+    if (fastMatch.blocked) {
+      if (activeSession?.tabId === details.tabId) activeSession = null;
+      await redirectTabToBlocked(details.tabId, details.url, fastMatch);
+      return;
+    }
 
     let isActive = false;
     try {

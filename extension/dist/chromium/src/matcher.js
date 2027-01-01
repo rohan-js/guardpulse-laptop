@@ -7,6 +7,26 @@ const MAX_DECODE_PASSES = 3;
 
 export const ALL_STATIC_RULESETS = ["adult", "gambling", "gaming", "social"];
 export const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+export const SAFETY_ALLOWLIST_PRIORITY = 1000;
+export const SAFETY_ALLOWLIST_DOMAINS = [
+  "clients2.google.com",
+  "edge.microsoft.com",
+  "addons.mozilla.org",
+  "firebaseio.com",
+  "firebasedatabase.app",
+];
+const SAFETY_ALLOW_RESOURCE_TYPES = [
+  "xmlhttprequest",
+  "script",
+  "stylesheet",
+  "image",
+  "font",
+  "media",
+  "object",
+  "ping",
+  "websocket",
+  "other",
+];
 
 export function normalizeHost(rawHost) {
   let host = String(rawHost ?? "").trim().toLowerCase();
@@ -27,6 +47,10 @@ export function normalizeHost(rawHost) {
 
 export function isLoopbackHost(rawHost) {
   return LOOPBACK_HOSTS.has(normalizeHost(rawHost));
+}
+
+export function isSafetyAllowlistedHost(rawHost) {
+  return Boolean(matchesSuffixDomain(rawHost, SAFETY_ALLOWLIST_DOMAINS));
 }
 
 export function canonicalWwwHost(rawHost) {
@@ -125,7 +149,7 @@ export function normalizeWebsiteRule(rawInput) {
   // Convert IDN hostname to ASCII punycode and lowercase hostname only.
   let host = "";
   try {
-    host = new URL(`https://${rawHost}`).hostname.toLowerCase();
+    host = new URL(`https://${rawHost}`).hostname.toLowerCase().replace(/\.+$/, "");
   } catch {
     return { valid: false };
   }
@@ -253,7 +277,7 @@ export function matchesSuffixDomain(hostname, domains = []) {
 function parsePathRule(rawRule) {
   const trimmed = String(rawRule ?? "").trim();
   if (!trimmed) return null;
-  const cleaned = trimmed.replace(/^https?:\/\//i, "");
+  const cleaned = trimmed.replace(/^\|\|/, "").replace(/^https?:\/\//i, "");
   const slashIdx = cleaned.indexOf("/");
   if (slashIdx <= 0) return null;
   const host = canonicalWwwHost(cleaned.slice(0, slashIdx));
@@ -261,7 +285,7 @@ function parsePathRule(rawRule) {
   const qIdx = rawTail.indexOf("?");
   const rawPath = qIdx >= 0 ? rawTail.slice(0, qIdx) : rawTail;
   const rawQuery = qIdx >= 0 ? rawTail.slice(qIdx) : "";
-  const path = decodePathSafe(rawPath).replace(/\/+$/, "");
+  const path = decodePathSafe(rawPath).replace(/\^+$/, "").replace(/\/+$/, "");
   if (!host || (!rawQuery && (!path || path === "/"))) return null;
   const fullPath = `${path || "/"}${rawQuery}`;
   return { host, path: path || "/", query: rawQuery, fullPath, rule: `${host}${fullPath}` };
@@ -626,6 +650,10 @@ export function matchUrl(rawUrl, policy = {}, usageMsByHost = {}, extraInfo = {}
     return { blocked: false, reason: null, rule: null, category: null, budget: null, youtube: null };
   }
 
+  if (isSafetyAllowlistedHost(host)) {
+    return { blocked: false, reason: null, rule: null, category: null, budget: null, youtube: null };
+  }
+
   const exactMatch = matchesExactDomain(host, policy.exactDomains);
   if (exactMatch) {
     return { blocked: true, reason: "exactDomain", rule: exactMatch, category: null, budget: null, youtube: null };
@@ -708,6 +736,26 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
   const rules = [];
   let nextId = startId;
 
+  // Priority 1000 safety allowlist so user rules can never brick extension updates or control-plane sync.
+  rules.push({
+    id: nextId++,
+    priority: SAFETY_ALLOWLIST_PRIORITY,
+    action: { type: "allowAllRequests" },
+    condition: {
+      requestDomains: [...SAFETY_ALLOWLIST_DOMAINS],
+      resourceTypes: ["main_frame", "sub_frame"],
+    },
+  });
+  rules.push({
+    id: nextId++,
+    priority: SAFETY_ALLOWLIST_PRIORITY,
+    action: { type: "allow" },
+    condition: {
+      requestDomains: [...SAFETY_ALLOWLIST_DOMAINS],
+      resourceTypes: [...SAFETY_ALLOW_RESOURCE_TYPES],
+    },
+  });
+
   if (policy.websiteAllowlistOnly) {
     rules.push({
       id: nextId++,
@@ -760,7 +808,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     const canon = canonicalWwwHost(rawHost);
     if (!canon || exactSeen.has(canon)) continue;
     exactSeen.add(canon);
-    const regexFilter = `^https?://(www\\.)?${escapeRegex(canon)}(:\\d+)?(/|$)`;
+    const regexFilter = `^https?://(www\\.)?${escapeRegex(canon)}\\.?(:\\d+)?(/|$)`;
     rules.push({
       id: nextId++,
       priority: 4,
@@ -804,7 +852,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
     const parsedRule = parsePathRule(rawPathRule);
     if (!parsedRule || pathSeen.has(parsedRule.rule)) continue;
     pathSeen.add(parsedRule.rule);
-    const regexFilter = `^https?://([^/]+\\.)?${escapeRegex(parsedRule.host)}(:\\d+)?${escapeRegex(parsedRule.path)}(/|\\?|#|$)`;
+    const regexFilter = `^https?://([^/]+\\.)?${escapeRegex(parsedRule.host)}\\.?(:\\d+)?${escapeRegex(parsedRule.path)}(/|\\?|#|$)`;
     rules.push({
       id: nextId++,
       priority: 4,
@@ -833,7 +881,7 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
         },
       },
       condition: {
-        regexFilter: "^https?://([^/]+\\.)?youtube\\.com(:\\d+)?/shorts(/|\\?|#|$)",
+        regexFilter: "^https?://([^/]+\\.)?youtube\\.com\\.?(:\\d+)?/shorts(/|\\?|#|$)",
         isUrlFilterCaseSensitive: false,
         resourceTypes: ["main_frame"],
       },
@@ -862,6 +910,39 @@ export function buildDynamicDnrRules(policy = {}, blockedPagePath = "/src/blocke
   }
 
   return rules;
+}
+
+export function extractBlockedHosts(policy = {}) {
+  const hosts = new Set();
+  if (!policy || typeof policy !== "object") return hosts;
+  const addHost = (rawHost) => {
+    const canon = canonicalWwwHost(rawHost);
+    if (!canon || LOOPBACK_HOSTS.has(canon) || isSafetyAllowlistedHost(canon)) return;
+    hosts.add(canon);
+  };
+  for (const h of policy.exactDomains ?? []) addHost(h);
+  for (const h of policy.domains ?? []) addHost(h);
+  for (const [rawHost, rule] of Object.entries(policy.siteRules ?? {})) {
+    if (rule && rule.blocked === true) addHost(rawHost);
+  }
+  return hosts;
+}
+
+export function diffNewlyBlockedOrigins(prevPolicy = {}, nextPolicy = {}, maxOrigins = 100) {
+  const prevHosts = extractBlockedHosts(prevPolicy);
+  const nextHosts = extractBlockedHosts(nextPolicy);
+  const origins = [];
+  const seen = new Set();
+  for (const host of nextHosts) {
+    if (prevHosts.has(host)) continue;
+    for (const origin of [`https://${host}`, `https://www.${host}`]) {
+      if (seen.has(origin)) continue;
+      seen.add(origin);
+      origins.push(origin);
+      if (origins.length >= maxOrigins) return origins;
+    }
+  }
+  return origins;
 }
 
 export function getLocalDateKey(date = new Date()) {

@@ -3,11 +3,15 @@ import test from "node:test";
 
 import { buildCategoryRules, parseBlocklistText } from "../scripts/build-rulesets.mjs";
 import {
+  SAFETY_ALLOWLIST_DOMAINS,
+  SAFETY_ALLOWLIST_PRIORITY,
   buildDynamicDnrRules,
   decodePathSafe,
+  diffNewlyBlockedOrigins,
   evaluateSiteBudget,
   extractYouTubeInfo,
   isLoopbackHost,
+  isSafetyAllowlistedHost,
   matchUrl,
   matchesExactDomain,
   matchesPathRule,
@@ -16,6 +20,7 @@ import {
   normalizeHost,
   normalizePolicy,
   normalizeUrl,
+  normalizeWebsiteRule,
 } from "../src/matcher.js";
 
 test("exact domain matching canonicalizes www and never leaks subdomains", () => {
@@ -139,14 +144,14 @@ test("buildDynamicDnrRules emits strict exact-domain regex without subdomain lea
     siteRules: { "twitch.tv": { blocked: true } },
   });
 
-  const exactRule = rules.find((r) => r.action.redirect.extensionPath.includes("reason=exactDomain"));
+  const exactRule = rules.find((r) => r.action.redirect?.extensionPath?.includes("reason=exactDomain"));
   assert.ok(exactRule);
   const exactRe = new RegExp(exactRule.condition.regexFilter, "i");
   assert.equal(exactRe.test("https://youtube.com/"), true);
   assert.equal(exactRe.test("https://www.youtube.com/watch?v=1"), true);
   assert.equal(exactRe.test("https://music.youtube.com/"), false);
 
-  const pathRule = rules.find((r) => r.action.redirect.extensionPath.includes("reason=path"));
+  const pathRule = rules.find((r) => r.action.redirect?.extensionPath?.includes("reason=path"));
   assert.ok(pathRule);
   const pathRe = new RegExp(pathRule.condition.regexFilter, "i");
   assert.equal(pathRe.test("https://www.instagram.com/reels/123"), true);
@@ -252,11 +257,117 @@ test("allow-only mode blocks unapproved sites and allows approved + loopback + e
   assert.ok(catchAll);
   assert.equal(catchAll.priority, 1);
 
-  const allowRules = dnr.filter((r) => r.action.type === "allow");
+  const allowRules = dnr.filter((r) => r.action.type === "allow" && r.priority !== SAFETY_ALLOWLIST_PRIORITY);
   assert.ok(allowRules.length >= 3);
   assert.ok(allowRules.every((r) => r.priority === 2));
 
   const exactBlock = dnr.find((r) => r.action.type === "redirect" && r.action.redirect.extensionPath.includes("reason=exactDomain"));
   assert.ok(exactBlock);
   assert.ok(exactBlock.priority > 2);
+});
+
+test("priority 1000 safety allowlist protects extension-update and control-plane domains", () => {
+  const expectedDomains = [
+    "clients2.google.com",
+    "edge.microsoft.com",
+    "addons.mozilla.org",
+    "firebaseio.com",
+    "firebasedatabase.app",
+  ];
+  assert.deepEqual(SAFETY_ALLOWLIST_DOMAINS, expectedDomains);
+  assert.equal(SAFETY_ALLOWLIST_PRIORITY, 1000);
+
+  const policy = normalizePolicy({
+    websiteAllowlistOnly: true,
+    domains: [...expectedDomains],
+    exactDomains: [...expectedDomains],
+  });
+
+  const dnr = buildDynamicDnrRules(policy);
+  const frameAllow = dnr.find(
+    (r) => r.priority === 1000 && r.action.type === "allowAllRequests",
+  );
+  const resourceAllow = dnr.find(
+    (r) => r.priority === 1000 && r.action.type === "allow",
+  );
+  assert.ok(frameAllow, "expected Priority 1000 allowAllRequests rule");
+  assert.ok(resourceAllow, "expected Priority 1000 allow rule for other resources");
+  assert.deepEqual(frameAllow.condition.requestDomains, expectedDomains);
+  assert.deepEqual(frameAllow.condition.resourceTypes, ["main_frame", "sub_frame"]);
+  assert.deepEqual(resourceAllow.condition.requestDomains, expectedDomains);
+  assert.ok(Array.isArray(resourceAllow.condition.resourceTypes) && resourceAllow.condition.resourceTypes.length > 0);
+  assert.ok(!resourceAllow.condition.resourceTypes.includes("main_frame"));
+  assert.ok(!resourceAllow.condition.resourceTypes.includes("sub_frame"));
+
+  for (const host of [
+    "clients2.google.com",
+    "edge.microsoft.com",
+    "addons.mozilla.org",
+    "guardpulse-laptop-sg-default-rtdb.firebaseio.com",
+    "guardpulse-laptop-sg-default-rtdb.asia-southeast1.firebasedatabase.app",
+  ]) {
+    assert.equal(isSafetyAllowlistedHost(host), true, `expected ${host} to be safelisted`);
+    assert.equal(matchUrl(`https://${host}/path`, policy, {}).blocked, false);
+  }
+});
+
+test("trailing-dot host stripping and ||...^ path-segment boundary matching", () => {
+  assert.equal(normalizeHost("YouTube.COM..."), "youtube.com");
+  assert.equal(normalizeWebsiteRule("YouTube.COM./Shorts").host, "youtube.com");
+  assert.equal(matchesExactDomain("youtube.com.", ["youtube.com."]), "youtube.com");
+  assert.equal(matchesExactDomain("music.youtube.com.", ["youtube.com."]), null);
+  assert.equal(matchesSuffixDomain("old.reddit.com.", ["reddit.com."]), "reddit.com");
+
+  const adblockPathRules = ["||youtube.com/shorts^"];
+  assert.equal(matchesPathRule("https://youtube.com/shorts", adblockPathRules), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts/", adblockPathRules), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts/abc", adblockPathRules), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shorts?x=1", adblockPathRules), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com./shorts/abc", adblockPathRules), "youtube.com/shorts");
+  assert.equal(matchesPathRule("https://youtube.com/shortsExtra", adblockPathRules), null);
+
+  const dnr = buildDynamicDnrRules({
+    exactDomains: ["youtube.com."],
+    paths: ["||youtube.com/shorts^"],
+  });
+  const exactRule = dnr.find((r) => r.action.redirect?.extensionPath?.includes("reason=exactDomain"));
+  assert.ok(exactRule);
+  const exactRe = new RegExp(exactRule.condition.regexFilter, "i");
+  assert.equal(exactRe.test("https://youtube.com./"), true);
+  assert.equal(exactRe.test("https://music.youtube.com./"), false);
+
+  const pathRule = dnr.find((r) => r.action.redirect?.extensionPath?.includes("reason=path"));
+  assert.ok(pathRule);
+  const pathRe = new RegExp(pathRule.condition.regexFilter, "i");
+  assert.equal(pathRe.test("https://youtube.com/shorts"), true);
+  assert.equal(pathRe.test("https://youtube.com/shorts/"), true);
+  assert.equal(pathRe.test("https://youtube.com/shorts/abc"), true);
+  assert.equal(pathRe.test("https://youtube.com/shorts?x=1"), true);
+  assert.equal(pathRe.test("https://youtube.com./shorts/abc"), true);
+  assert.equal(pathRe.test("https://youtube.com/shortsExtra"), false);
+});
+
+test("diffNewlyBlockedOrigins returns only newly blocked non-safelisted origins and caps batch size", () => {
+  const prev = normalizePolicy({
+    domains: ["facebook.com"],
+    exactDomains: ["youtube.com"],
+    siteRules: { "twitch.tv": { blocked: true } },
+  });
+  const next = normalizePolicy({
+    domains: ["facebook.com", "reddit.com", "firebaseio.com", "localhost"],
+    exactDomains: ["youtube.com", "x.com."],
+    siteRules: { "twitch.tv": { blocked: true }, "tiktok.com": { blocked: true } },
+  });
+  const origins = diffNewlyBlockedOrigins(prev, next);
+  assert.deepEqual(origins, [
+    "https://x.com",
+    "https://www.x.com",
+    "https://reddit.com",
+    "https://www.reddit.com",
+    "https://tiktok.com",
+    "https://www.tiktok.com",
+  ]);
+
+  const capped = diffNewlyBlockedOrigins({}, next, 3);
+  assert.equal(capped.length, 3);
 });

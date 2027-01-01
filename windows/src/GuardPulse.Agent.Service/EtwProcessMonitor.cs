@@ -8,7 +8,7 @@ using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
 
 [SupportedOSPlatform("windows")]
-internal sealed unsafe class EtwProcessMonitor : IDisposable
+public sealed unsafe class EtwProcessMonitor : IDisposable
 {
     // Microsoft-Windows-Kernel-Process provider GUID: {22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}
     private static readonly Guid KernelProcessProviderGuid = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
@@ -46,6 +46,185 @@ internal sealed unsafe class EtwProcessMonitor : IDisposable
     {
         _logger = logger;
     }
+
+    private static readonly HashSet<string> ManagedBrowserExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "firefox.exe",
+    };
+
+    private static readonly string[] CommonTamperFlags =
+    [
+        "--disable-extensions",
+        "--disable-extensions-except",
+        "--load-extension",
+        "--remote-debugging-port",
+        "--proxy-server",
+    ];
+
+    private static readonly string[] FirefoxTamperFlags =
+    [
+        "-safe-mode",
+        "--safe-mode",
+    ];
+
+    private const int ProcessCommandLineInformationClass = 60;
+
+    /// <summary>
+    /// Returns true if <paramref name="exePath"/> is a managed browser launched with
+    /// command-line flags that attempt to bypass extensions, debugging restrictions, or proxy rules.
+    /// Fails open (returns false) when <paramref name="commandLine"/> is null or empty.
+    /// </summary>
+    public static bool IsManagedBrowserTamperLaunch(string? exePath, string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || string.IsNullOrWhiteSpace(commandLine))
+        {
+            return false;
+        }
+
+        var exeName = Path.GetFileName(exePath.Trim());
+        if (string.IsNullOrEmpty(exeName) || !ManagedBrowserExes.Contains(exeName))
+        {
+            return false;
+        }
+
+        foreach (var flag in CommonTamperFlags)
+        {
+            if (ContainsCliFlag(commandLine, flag))
+            {
+                return true;
+            }
+        }
+
+        if (string.Equals(exeName, "firefox.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var flag in FirefoxTamperFlags)
+            {
+                if (ContainsCliFlag(commandLine, flag))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsCliFlag(string commandLine, string flag)
+    {
+        var searchStart = 0;
+        while (searchStart < commandLine.Length)
+        {
+            var idx = commandLine.IndexOf(flag, searchStart, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            var beforeOk = idx == 0 || char.IsWhiteSpace(commandLine[idx - 1]) || commandLine[idx - 1] is '"' or '\'';
+            var end = idx + flag.Length;
+            var afterOk = end >= commandLine.Length
+                || char.IsWhiteSpace(commandLine[end])
+                || commandLine[end] is '=' or ':' or '"' or '\'';
+
+            if (beforeOk && afterOk)
+            {
+                return true;
+            }
+
+            searchStart = idx + 1;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// WMI-free process command-line lookup via <c>NtQueryInformationProcess(ProcessCommandLineInformation)</c>.
+    /// Fails open (returns null) on any access error or unsupported payload so normal launches are never killed.
+    /// </summary>
+    public static string? TryReadProcessCommandLine(int pid)
+    {
+        if (pid <= 0)
+        {
+            return null;
+        }
+
+        var handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var status = NtQueryInformationProcessCmdLine(
+                handle,
+                ProcessCommandLineInformationClass,
+                IntPtr.Zero,
+                0,
+                out var requiredBytes);
+
+            if (requiredBytes < (uint)sizeof(UNICODE_STRING) || requiredBytes > 128 * 1024)
+            {
+                return null;
+            }
+
+            var buffer = Marshal.AllocHGlobal((int)requiredBytes);
+            try
+            {
+                status = NtQueryInformationProcessCmdLine(
+                    handle,
+                    ProcessCommandLineInformationClass,
+                    buffer,
+                    requiredBytes,
+                    out _);
+                if (status != 0)
+                {
+                    return null;
+                }
+
+                var us = (UNICODE_STRING*)buffer;
+                if (us->Buffer == IntPtr.Zero || us->Length == 0)
+                {
+                    return null;
+                }
+
+                var charCount = us->Length / sizeof(char);
+                return Marshal.PtrToStringUni(us->Buffer, charCount);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(handle);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UNICODE_STRING
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [DllImport("ntdll.dll", EntryPoint = "NtQueryInformationProcess")]
+    private static extern int NtQueryInformationProcessCmdLine(
+        IntPtr processHandle,
+        int processInformationClass,
+        IntPtr processInformation,
+        uint processInformationLength,
+        out uint returnLength);
 
     public bool IsSessionAlive() => _etwActive && _etwThread is { IsAlive: true };
 

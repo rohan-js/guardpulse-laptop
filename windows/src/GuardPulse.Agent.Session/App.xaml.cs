@@ -380,8 +380,8 @@ public partial class App : Application
                 break;
             case "tabRules":
             {
-                var (rules, blockPagePort) = ParseTabRulesPayload(message);
-                _browserWatcher?.SetTabRules(rules, blockPagePort);
+                var (rules, blockPagePort, extensionConnected) = ParseTabRulesPayload(message);
+                _browserWatcher?.SetTabRules(rules, blockPagePort, extensionConnected);
                 break;
             }
             case "showMessage":
@@ -412,8 +412,8 @@ public partial class App : Application
             var reply = await _pipe.SendRequestAsync("tabRulesGet", TimeSpan.FromSeconds(4));
             if (reply is not System.Text.Json.JsonElement wrapped
                 || !wrapped.TryGetProperty("payload", out var payload)) return;
-            var (rules, blockPagePort) = ParseTabRulesPayload(payload);
-            Dispatcher.Invoke(() => _browserWatcher?.SetTabRules(rules, blockPagePort));
+            var (rules, blockPagePort, extensionConnected) = ParseTabRulesPayload(payload);
+            Dispatcher.Invoke(() => _browserWatcher?.SetTabRules(rules, blockPagePort, extensionConnected));
         }
         catch
         {
@@ -421,12 +421,13 @@ public partial class App : Application
         }
     }
 
-    private static (TabRules Rules, int BlockPagePort) ParseTabRulesPayload(System.Text.Json.JsonElement element)
+    private static (TabRules Rules, int BlockPagePort, bool ExtensionConnected) ParseTabRulesPayload(System.Text.Json.JsonElement element)
     {
         var exactDomains = new List<string>();
         var domains = new List<string>();
         var paths = new List<string>();
         var blockPagePort = 0;
+        var extensionConnected = false;
 
         if (element.ValueKind == System.Text.Json.JsonValueKind.Object)
         {
@@ -461,9 +462,15 @@ public partial class App : Application
             {
                 blockPagePort = port;
             }
+
+            if (element.TryGetProperty("extensionConnected", out var ec)
+                && ec.ValueKind == System.Text.Json.JsonValueKind.True)
+            {
+                extensionConnected = true;
+            }
         }
 
-        return (new TabRules { ExactDomains = exactDomains, Domains = domains, Paths = paths }, blockPagePort);
+        return (new TabRules { ExactDomains = exactDomains, Domains = domains, Paths = paths }, blockPagePort, extensionConnected);
     }
 
 

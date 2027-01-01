@@ -66,7 +66,7 @@ public class BrowserPolicyManagerTests
     }
 
     [Fact]
-    public void WriteFirefoxWebsiteFilter_UsesNumberedSubKeys_DeletesLegacyMultiSz_AndCapsAt1000()
+    public void WriteFirefoxWebsiteFilter_UsesExceptionsSubKey_DeletesLegacyMultiSzAndAllow_AndCapsAt1000()
     {
         var keyPath = $@"Software\GuardPulseTests_{Guid.NewGuid():N}";
         try
@@ -76,6 +76,8 @@ public class BrowserPolicyManagerTests
             {
                 legacyFilter.SetValue("Block", new[] { "*://legacy.example/*" }, RegistryValueKind.MultiString);
                 legacyFilter.SetValue("Allow", new[] { "*://legacy-allow.example/*" }, RegistryValueKind.MultiString);
+                using var staleAllowSub = legacyFilter.CreateSubKey("Allow");
+                staleAllowSub.SetValue("1", "*://stale.example/*", RegistryValueKind.String);
             }
 
             var blockEntries = Enumerable.Range(1, 1_050).Select(i => $"*://site{i}.example/*").ToList();
@@ -88,6 +90,8 @@ public class BrowserPolicyManagerTests
             Assert.NotNull(filter);
             Assert.Null(filter!.GetValue("Block"));
             Assert.Null(filter.GetValue("Allow"));
+            Assert.Null(filter.GetValue("Exceptions"));
+            Assert.Null(filter.OpenSubKey("Allow", writable: false));
 
             using var blockSub = filter.OpenSubKey("Block", writable: false);
             Assert.NotNull(blockSub);
@@ -96,11 +100,11 @@ public class BrowserPolicyManagerTests
             Assert.Equal("*://site1.example/*", blockSub.GetValue("1") as string);
             Assert.Equal("*://site1000.example/*", blockSub.GetValue("1000") as string);
 
-            using var allowSub = filter.OpenSubKey("Allow", writable: false);
-            Assert.NotNull(allowSub);
-            Assert.Equal(1, allowSub!.ValueCount);
-            Assert.Equal(RegistryValueKind.String, allowSub.GetValueKind("1"));
-            Assert.Equal("*://allowed.example/*", allowSub.GetValue("1") as string);
+            using var exceptionsSub = filter.OpenSubKey("Exceptions", writable: false);
+            Assert.NotNull(exceptionsSub);
+            Assert.Equal(1, exceptionsSub!.ValueCount);
+            Assert.Equal(RegistryValueKind.String, exceptionsSub.GetValueKind("1"));
+            Assert.Equal("*://allowed.example/*", exceptionsSub.GetValue("1") as string);
         }
         finally
         {
@@ -208,7 +212,7 @@ public class BrowserPolicyManagerTests
     }
 
     [Fact]
-    public void ApplyUrlBlocklistDetailed_AllowlistOnly_LoopholeLockdown_And_Restore()
+    public void ApplyUrlBlocklistDetailed_AllowlistOnly_AntiEscapeLocks_NoDohQuic_And_Restore()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"gp-bpm-{Guid.NewGuid():N}");
         var rootSubKey = $@"Software\GuardPulseTests_{Guid.NewGuid():N}";
@@ -218,10 +222,24 @@ public class BrowserPolicyManagerTests
             using var testRoot = Registry.CurrentUser.CreateSubKey(rootSubKey);
             var store = new PolicyOwnershipStore(Path.Combine(tempDir, "ownership.json"));
 
-            // Seed a pre-existing enterprise policy on Chrome
+            // Seed a pre-existing admin DoH policy on Chrome (must remain untouched)
+            // and legacy GuardPulse overrides on Edge (must be removed) + Firefox (must be removed).
             using (var chromePre = testRoot.CreateSubKey(@"SOFTWARE\Policies\Google\Chrome"))
             {
                 chromePre.SetValue("DnsOverHttpsMode", "secure", RegistryValueKind.String);
+            }
+            using (var edgeLegacy = testRoot.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Edge"))
+            {
+                edgeLegacy.SetValue("DnsOverHttpsMode", "off", RegistryValueKind.String);
+                edgeLegacy.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
+            }
+            using (var ffLegacy = testRoot.CreateSubKey(@"SOFTWARE\Policies\Mozilla\Firefox"))
+            {
+                using var legacyDoh = ffLegacy.CreateSubKey("DNSOverHTTPS");
+                legacyDoh.SetValue("Enabled", 0, RegistryValueKind.DWord);
+                legacyDoh.SetValue("Locked", 1, RegistryValueKind.DWord);
+                using var legacyAllow = ffLegacy.CreateSubKey(@"WebsiteFilter\Allow");
+                legacyAllow.SetValue("1", "*://old.example/*", RegistryValueKind.String);
             }
 
             var validExtId = "abcdefghijklmnopabcdefghijklmnop";
@@ -242,16 +260,26 @@ public class BrowserPolicyManagerTests
             using (var chrome = testRoot.OpenSubKey(@"SOFTWARE\Policies\Google\Chrome", writable: false))
             {
                 Assert.NotNull(chrome);
-                Assert.Equal("off", chrome!.GetValue("DnsOverHttpsMode") as string);
-                Assert.Equal(0, chrome.GetValue("QuicAllowed"));
+                // Admin DoH value preserved; QuicAllowed never written.
+                Assert.Equal("secure", chrome!.GetValue("DnsOverHttpsMode") as string);
+                Assert.Null(chrome.GetValue("QuicAllowed"));
                 Assert.Equal(1, chrome.GetValue("IncognitoModeAvailability"));
+                Assert.Equal(0, chrome.GetValue("BrowserAddPersonEnabled"));
                 Assert.Equal(0, chrome.GetValue("BrowserGuestModeEnabled"));
+                Assert.Equal(1, chrome.GetValue("ExtensionDeveloperModeSettings"));
+                Assert.Equal(0, chrome.GetValue("DeveloperToolsAvailability"));
+                Assert.Equal(1, chrome.GetValue("NativeHostsExecutablesLaunchDirectly"));
 
                 using var block = chrome.OpenSubKey("URLBlocklist", writable: false);
                 Assert.Equal("*", block?.GetValue("1") as string);
 
                 using var allow = chrome.OpenSubKey("URLAllowlist", writable: false);
-                Assert.Equal("khanacademy.org", allow?.GetValue("1") as string);
+                Assert.NotNull(allow);
+                var allowValues = allow!.GetValueNames().Select(n => allow.GetValue(n) as string).ToList();
+                Assert.Equal("khanacademy.org", allow.GetValue("1") as string);
+                Assert.Contains("clients2.google.com", allowValues);
+                Assert.Contains("edge.microsoft.com", allowValues);
+                Assert.Contains("addons.mozilla.org", allowValues);
 
                 using var extBlock = chrome.OpenSubKey("ExtensionInstallBlocklist", writable: false);
                 Assert.Equal("*", extBlock?.GetValue("1") as string);
@@ -262,26 +290,50 @@ public class BrowserPolicyManagerTests
 
             using (var edge = testRoot.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Edge", writable: false))
             {
-                Assert.Equal(1, edge?.GetValue("InPrivateModeAvailability"));
+                Assert.NotNull(edge);
+                Assert.Null(edge!.GetValue("DnsOverHttpsMode"));
+                Assert.Null(edge.GetValue("QuicAllowed"));
+                Assert.Null(edge.GetValue("IncognitoModeAvailability"));
+                Assert.Equal(1, edge.GetValue("InPrivateModeAvailability"));
+                Assert.Equal(0, edge.GetValue("BrowserAddProfileEnabled"));
+                Assert.Equal(0, edge.GetValue("BrowserGuestModeEnabled"));
+                Assert.Equal(1, edge.GetValue("ExtensionDeveloperModeSettings"));
+                Assert.Equal(0, edge.GetValue("DeveloperToolsAvailability"));
+                Assert.Equal(1, edge.GetValue("NativeHostsExecutablesLaunchDirectly"));
             }
 
             using (var brave = testRoot.OpenSubKey(@"SOFTWARE\Policies\BraveSoftware\Brave", writable: false))
             {
-                Assert.Equal(1, brave?.GetValue("TorDisabled"));
+                Assert.NotNull(brave);
+                Assert.Equal(1, brave!.GetValue("IncognitoModeAvailability"));
+                Assert.Equal(0, brave.GetValue("BrowserAddPersonEnabled"));
+                Assert.Equal(1, brave.GetValue("TorDisabled"));
+                Assert.Equal(1, brave.GetValue("BraveVPNDisabled"));
             }
 
             using (var ff = testRoot.OpenSubKey(@"SOFTWARE\Policies\Mozilla\Firefox", writable: false))
             {
                 Assert.NotNull(ff);
-                Assert.Equal(1, ff!.GetValue("DisablePrivateBrowsing"));
+                Assert.Null(ff!.OpenSubKey("DNSOverHTTPS", writable: false));
+                Assert.Null(ff.GetValue("DNSOverHTTPS"));
+                Assert.Equal(1, ff.GetValue("DisablePrivateBrowsing"));
+                Assert.Equal(1, ff.GetValue("DisableSafeMode"));
+                Assert.Equal(1, ff.GetValue("BlockAboutConfig"));
+                Assert.Equal(1, ff.GetValue("BlockAboutProfiles"));
+                Assert.Equal(0, ff.GetValue("IPProtectionAvailable"));
+                Assert.Null(ff.OpenSubKey(@"WebsiteFilter\Allow", writable: false));
                 using var ffBlock = ff.OpenSubKey(@"WebsiteFilter\Block", writable: false);
                 Assert.Equal("*://*/*", ffBlock?.GetValue("1") as string);
-                using var ffAllow = ff.OpenSubKey(@"WebsiteFilter\Allow", writable: false);
-                Assert.Equal("*://*.khanacademy.org/*", ffAllow?.GetValue("1") as string);
-                Assert.Equal("*://khanacademy.org/*", ffAllow?.GetValue("2") as string);
+                using var ffExceptions = ff.OpenSubKey(@"WebsiteFilter\Exceptions", writable: false);
+                Assert.NotNull(ffExceptions);
+                var ffExceptionValues = ffExceptions!.GetValueNames().Select(n => ffExceptions.GetValue(n) as string).ToList();
+                Assert.Equal("*://*.khanacademy.org/*", ffExceptions.GetValue("1") as string);
+                Assert.Equal("*://khanacademy.org/*", ffExceptions.GetValue("2") as string);
+                Assert.Contains("*://*.addons.mozilla.org/*", ffExceptionValues);
+                Assert.Contains("*://addons.mozilla.org/*", ffExceptionValues);
             }
 
-            // Disable filtering: pre-existing Chrome DnsOverHttpsMode must be restored, GuardPulse keys cleared.
+            // Disable filtering: pre-existing Chrome DnsOverHttpsMode preserved, GuardPulse keys cleared.
             var disableRes = BrowserPolicyManager.ApplyUrlBlocklistDetailed(
                 rules: Array.Empty<BrowserPolicyManager.BrowserSiteRulePattern>(),
                 options: new BrowserPolicyManager.BrowserPolicyOptions(
@@ -299,9 +351,24 @@ public class BrowserPolicyManagerTests
                 Assert.Equal("secure", chromeAfter?.GetValue("DnsOverHttpsMode") as string);
                 Assert.Null(chromeAfter?.GetValue("QuicAllowed"));
                 Assert.Null(chromeAfter?.GetValue("IncognitoModeAvailability"));
+                Assert.Null(chromeAfter?.GetValue("BrowserAddPersonEnabled"));
+                Assert.Null(chromeAfter?.GetValue("BrowserGuestModeEnabled"));
+                Assert.Null(chromeAfter?.GetValue("ExtensionDeveloperModeSettings"));
+                Assert.Null(chromeAfter?.GetValue("DeveloperToolsAvailability"));
+                Assert.Null(chromeAfter?.GetValue("NativeHostsExecutablesLaunchDirectly"));
                 Assert.Null(chromeAfter?.OpenSubKey("URLBlocklist", writable: false));
                 Assert.Null(chromeAfter?.OpenSubKey("URLAllowlist", writable: false));
                 Assert.Null(chromeAfter?.OpenSubKey("ExtensionInstallBlocklist", writable: false));
+            }
+
+            using (var ffAfter = testRoot.OpenSubKey(@"SOFTWARE\Policies\Mozilla\Firefox", writable: false))
+            {
+                Assert.Null(ffAfter?.GetValue("DisablePrivateBrowsing"));
+                Assert.Null(ffAfter?.GetValue("DisableSafeMode"));
+                Assert.Null(ffAfter?.GetValue("BlockAboutConfig"));
+                Assert.Null(ffAfter?.GetValue("BlockAboutProfiles"));
+                Assert.Null(ffAfter?.GetValue("IPProtectionAvailable"));
+                Assert.Null(ffAfter?.OpenSubKey("WebsiteFilter", writable: false));
             }
         }
         finally
@@ -309,5 +376,77 @@ public class BrowserPolicyManagerTests
             Registry.CurrentUser.DeleteSubKeyTree(rootSubKey, throwOnMissingSubKey: false);
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void WriteFirefoxExtensionSettingsValue_DeletesSubKeyBeforeWritingSingleLineJson()
+    {
+        var keyPath = $@"Software\GuardPulseTests_{Guid.NewGuid():N}";
+        try
+        {
+            using var ffBase = Registry.CurrentUser.CreateSubKey(keyPath);
+            using (var conflictingSub = ffBase.CreateSubKey("ExtensionSettings"))
+            {
+                conflictingSub.SetValue("dummy", "value", RegistryValueKind.String);
+            }
+
+            var changed = BrowserPolicyManager.WriteFirefoxExtensionSettingsValue(
+                ffBase,
+                "guardpulse@example.org",
+                "https://addons.mozilla.org/firefox/downloads/latest/guardpulse/latest.xpi");
+
+            Assert.True(changed);
+            Assert.Null(ffBase.OpenSubKey("ExtensionSettings", writable: false));
+            Assert.Equal(RegistryValueKind.String, ffBase.GetValueKind("ExtensionSettings"));
+            var json = ffBase.GetValue("ExtensionSettings") as string;
+            Assert.NotNull(json);
+            Assert.DoesNotContain("\n", json!);
+            Assert.Contains("force_installed", json!);
+            Assert.Contains("guardpulse@example.org", json!);
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(keyPath, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Fact]
+    public void ScrubUserLevelNativeHostHijacks_DeletesRogueEntries()
+    {
+        var rootSubKey = $@"Software\GuardPulseTests_{Guid.NewGuid():N}";
+        try
+        {
+            using var userRoot = Registry.CurrentUser.CreateSubKey(rootSubKey);
+            userRoot.CreateSubKey($@"SOFTWARE\Google\Chrome\NativeMessagingHosts\{BrowserPolicyManager.NativeMessagingHostName}")?.Dispose();
+            userRoot.CreateSubKey($@"SOFTWARE\Mozilla\NativeMessagingHosts\{BrowserPolicyManager.NativeMessagingHostName}")?.Dispose();
+            userRoot.CreateSubKey(@"SOFTWARE\Google\Chrome\NativeMessagingHosts\com.unrelated.host")?.Dispose();
+
+            var count = BrowserPolicyManager.ScrubUserLevelNativeHostHijacks(userRoot);
+            Assert.Equal(2, count);
+            Assert.Null(userRoot.OpenSubKey($@"SOFTWARE\Google\Chrome\NativeMessagingHosts\{BrowserPolicyManager.NativeMessagingHostName}"));
+            Assert.Null(userRoot.OpenSubKey($@"SOFTWARE\Mozilla\NativeMessagingHosts\{BrowserPolicyManager.NativeMessagingHostName}"));
+            Assert.NotNull(userRoot.OpenSubKey(@"SOFTWARE\Google\Chrome\NativeMessagingHosts\com.unrelated.host"));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(rootSubKey, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Theory]
+    [InlineData("chrome.exe", "\"C:\\Program Files\\Google\\Chrome\\chrome.exe\" --disable-extensions", true)]
+    [InlineData("msedge.exe", "msedge.exe --disable-extensions-except=C:\\foo", true)]
+    [InlineData("brave.exe", "brave.exe --load-extension=C:\\evil", true)]
+    [InlineData("vivaldi.exe", "vivaldi.exe --remote-debugging-port=9222", true)]
+    [InlineData("chrome.exe", "chrome.exe --proxy-server=http://127.0.0.1:8080", true)]
+    [InlineData("firefox.exe", "firefox.exe -safe-mode", true)]
+    [InlineData("firefox.exe", "firefox.exe --safe-mode", true)]
+    [InlineData("chrome.exe", "chrome.exe https://example.com/?q=disable-extensions", false)]
+    [InlineData("chrome.exe", null, false)]
+    [InlineData("ZCode.exe", "ZCode.exe --remote-debugging-port=9222", false)]
+    [InlineData("chrome.exe", "chrome.exe --profile-directory=Default", false)]
+    public void EtwProcessMonitor_IsManagedBrowserTamperLaunch_ClassifiesCorrectly(string exe, string? cmdLine, bool expected)
+    {
+        Assert.Equal(expected, EtwProcessMonitor.IsManagedBrowserTamperLaunch(exe, cmdLine));
     }
 }

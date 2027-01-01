@@ -117,6 +117,25 @@ internal sealed class AgentPipeHost : IDisposable
         get { lock (_gate) return _nativeHostClients.Count(c => c.IsConnected); }
     }
 
+    public bool HasAnyConnectedNativeHost => ConnectedNativeHosts > 0;
+
+    public bool IsBrowserExtensionConnected(string browserName)
+    {
+        if (string.IsNullOrWhiteSpace(browserName))
+        {
+            return false;
+        }
+
+        var normalized = NormalizeBrowserName(browserName);
+        lock (_gate)
+        {
+            return _nativeHostClients.Any(c =>
+                c.IsConnected
+                && c.ParentBrowserVerified
+                && string.Equals(c.BrowserName, normalized, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
     public IReadOnlySet<string> ConnectedExtensionBrowsers
     {
         get
@@ -271,18 +290,7 @@ internal sealed class AgentPipeHost : IDisposable
             NamedPipeServerStream server;
             try
             {
-                var security = new PipeSecurity();
-                // FullControl for the creator: creating additional instances of an
-                // existing pipe is checked against the first instance's DACL, and
-                // ReadWrite alone does not include the CreatePipeInstance right.
-                security.AddAccessRule(new PipeAccessRule(
-                    WindowsIdentity.GetCurrent().User!,
-                    PipeAccessRights.FullControl,
-                    AccessControlType.Allow));
-                security.AddAccessRule(new PipeAccessRule(
-                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-                    PipeAccessRights.ReadWrite,
-                    AccessControlType.Allow));
+                var security = CreateHardenedClientPipeSecurity(setLocalSystemOwner: false);
                 var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
                 server = NamedPipeServerStreamAcl.Create(
                     PipeName, PipeDirection.InOut, 32,
@@ -394,18 +402,7 @@ internal sealed class AgentPipeHost : IDisposable
             NamedPipeServerStream server;
             try
             {
-                var security = new PipeSecurity();
-                // Explicitly set owner to LocalSystemSid so non-elevated NativeHost clients
-                // can reliably verify the pipe server owner as S-1-5-18.
-                security.SetOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null));
-                security.AddAccessRule(new PipeAccessRule(
-                    WindowsIdentity.GetCurrent().User!,
-                    PipeAccessRights.FullControl,
-                    AccessControlType.Allow));
-                security.AddAccessRule(new PipeAccessRule(
-                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-                    PipeAccessRights.ReadWrite,
-                    AccessControlType.Allow));
+                var security = CreateHardenedClientPipeSecurity(setLocalSystemOwner: true);
                 var options = PipeOptions.Asynchronous | (firstInstance ? PipeOptions.FirstPipeInstance : PipeOptions.None);
                 server = NamedPipeServerStreamAcl.Create(
                     NativeHostPipeName, PipeDirection.InOut, 16,
@@ -1007,6 +1004,55 @@ internal sealed class AgentPipeHost : IDisposable
         }
     }
 
+    private static PipeSecurity CreateHardenedClientPipeSecurity(bool setLocalSystemOwner)
+    {
+        var security = new PipeSecurity();
+        var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        var authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+        var networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
+
+        // Explicitly set owner to LocalSystemSid so non-elevated NativeHost clients
+        // can reliably verify the pipe server owner as S-1-5-18 with zero OpenProcess calls.
+        if (setLocalSystemOwner)
+        {
+            security.SetOwner(systemSid);
+        }
+
+        // Deny network logons outright, allow SYSTEM and Administrators full control,
+        // and grant authenticated local users ReadWrite | ReadPermissions WITHOUT CreateNewInstance.
+        security.AddAccessRule(new PipeAccessRule(
+            networkSid,
+            PipeAccessRights.FullControl,
+            AccessControlType.Deny));
+        security.AddAccessRule(new PipeAccessRule(
+            systemSid,
+            PipeAccessRights.FullControl,
+            AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(
+            adminsSid,
+            PipeAccessRights.FullControl,
+            AccessControlType.Allow));
+
+        var currentUser = WindowsIdentity.GetCurrent().User;
+        if (currentUser is not null && !currentUser.Equals(systemSid))
+        {
+            security.AddAccessRule(new PipeAccessRule(
+                currentUser,
+                PipeAccessRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        const PipeAccessRights authenticatedClientRights =
+            (PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions) & ~PipeAccessRights.CreateNewInstance;
+        security.AddAccessRule(new PipeAccessRule(
+            authUsersSid,
+            authenticatedClientRights,
+            AccessControlType.Allow));
+
+        return security;
+    }
+
     private static string ErrorResponse(string req, string error, string t = "controlResult") =>
         JsonSerializer.Serialize(new ErrorReply(t, req, false, error), ServiceJsonContext.Relaxed.ErrorReply);
 
@@ -1268,13 +1314,14 @@ internal sealed class AgentPipeHost : IDisposable
     public void BroadcastWarningToast(string title, string message) =>
         BroadcastJson(JsonSerializer.Serialize(new WarningToastBroadcast("warningToast", title, message), ServiceJsonContext.Relaxed.WarningToastBroadcast));
 
-    /// <summary>Pushes the per-tab blocked-site rules and loopback block-page port to the session agent.</summary>
+    /// <summary>Pushes the per-tab blocked-site rules, loopback block-page port, and extension status to the session agent.</summary>
     public void BroadcastTabRules(
         IReadOnlyList<string> exactDomains,
         IReadOnlyList<string> domains,
         IReadOnlyList<string> paths,
-        int blockPagePort = 0) =>
-        BroadcastJson(JsonSerializer.Serialize(new TabRulesBroadcast("tabRules", domains, exactDomains, paths, blockPagePort), ServiceJsonContext.Relaxed.TabRulesBroadcast));
+        int blockPagePort = 0,
+        bool extensionConnected = false) =>
+        BroadcastJson(JsonSerializer.Serialize(new TabRulesBroadcast("tabRules", domains, exactDomains, paths, blockPagePort, extensionConnected), ServiceJsonContext.Relaxed.TabRulesBroadcast));
 
     /// <summary>Broadcasts canonical MV3 policy payload to all connected NativeHost clients.</summary>
     public void BroadcastPolicyToNativeHosts(ExtensionPolicyPayload payload)

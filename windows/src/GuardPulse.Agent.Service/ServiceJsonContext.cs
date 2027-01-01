@@ -77,13 +77,15 @@ internal sealed record TabRulesBroadcast(
     IReadOnlyList<string> Domains,
     IReadOnlyList<string> ExactDomains,
     IReadOnlyList<string> Paths,
-    int BlockPagePort);
+    int BlockPagePort,
+    bool ExtensionConnected = false);
 
 internal sealed record BlockRulesFile(
     IReadOnlyList<string> ExactDomains,
     IReadOnlyList<string> Domains,
     IReadOnlyList<string> Paths,
-    int BlockPagePort);
+    int BlockPagePort,
+    bool ExtensionConnected = false);
 
 internal sealed record LockBroadcast(string T, string AppKey, string AppLabel, string Reason);
 

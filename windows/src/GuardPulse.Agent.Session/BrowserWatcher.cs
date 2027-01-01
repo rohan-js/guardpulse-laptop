@@ -71,6 +71,7 @@ public sealed class BrowserWatcher : IDisposable
     private nint _lastBrowserHwnd;
     private TabRules _tabRules = new();
     private int _blockPagePort;
+    private volatile bool _extensionConnected;
     // Strict per-(window, normalizedUrl) cooldown so a tab can never loop or flicker.
     private readonly Dictionary<(nint hwnd, string url), long> _closeAttempted = new();
     // Guard-reset tracking: the single-URL _lastClosedUrl guard must reset when
@@ -193,11 +194,22 @@ public sealed class BrowserWatcher : IDisposable
 
     // Named handlers (not `_ =>` lambdas): a lambda parameter named `_` would turn
     // the `_ = Task` discard into an assignment to that parameter.
+    /// <summary>
+    /// When true, the MV3 browser extension is connected and enforces website rules directly.
+    /// UIA tab-closing fallback is automatically disabled to avoid unnecessary UIA walks.
+    /// </summary>
+    public bool ExtensionConnected
+    {
+        get => _extensionConnected;
+        set => _extensionConnected = value;
+    }
+
     /// <summary>Replaces the blocked-site rule set (service pushes on every policy apply).</summary>
-    public void SetTabRules(TabRules rules, int blockPagePort = 0)
+    public void SetTabRules(TabRules rules, int blockPagePort = 0, bool extensionConnected = false)
     {
         _tabRules = rules ?? new TabRules();
         _blockPagePort = blockPagePort;
+        _extensionConnected = extensionConnected;
     }
 
     private void OnTick() => _ = ScanAsync(immediate: false);
@@ -291,8 +303,9 @@ public sealed class BrowserWatcher : IDisposable
             }
 
             // Close already-open tabs matching a newly blocked rule (CLOSE-TAB ONLY,
-            // never address-bar redirect). Skip completely when no tab rules are active.
-            if (!_tabRules.IsEmpty)
+            // never address-bar redirect). Skip completely when the MV3 extension is
+            // connected (zero UIA tab walking/closing) or when no tab rules are active.
+            if (!_extensionConnected && !_tabRules.IsEmpty)
             {
                 await EnforceTabRulesAcrossWindowsAsync().ConfigureAwait(true);
             }
@@ -322,7 +335,7 @@ public sealed class BrowserWatcher : IDisposable
     /// are never closed.</summary>
     private async Task EnforceTabRulesAcrossWindowsAsync()
     {
-        if (_tabRules.IsEmpty) return;
+        if (_extensionConnected || _tabRules.IsEmpty) return;
 
         List<nint> windows;
         nint foregroundHwnd = nint.Zero;
@@ -380,6 +393,8 @@ public sealed class BrowserWatcher : IDisposable
 
         foreach (var hwnd in windows)
         {
+            if (_extensionConnected) return;
+
             // OFF the UI thread with a 3s timeout each: the UIA capture walk
             // runs on a ThreadPool thread (awaited, never blocking the
             // dispatcher continuation), and a hung renderer only skips this

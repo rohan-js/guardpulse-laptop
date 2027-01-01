@@ -273,4 +273,38 @@ public sealed class WebsiteRuleEngineTests
         Assert.True(outside.Matched);
         Assert.Equal(WebsiteRuleAction.Limit, outside.Action);
     }
+
+    [Fact]
+    public void BuildCompiledPolicy_StripsTrailingDotAndNormalizesIdnToPunycode()
+    {
+        var policy = WebsiteRuleEngine.BuildCompiledPolicy(new[]
+        {
+            new CanonicalWebsiteRule(WebsiteRuleType.Domain, "https://youtube.com./", Scope: WebsiteRuleScope.ExactHost),
+            new CanonicalWebsiteRule(WebsiteRuleType.Domain, "bücher.example", Scope: WebsiteRuleScope.WholeSite),
+        });
+
+        Assert.Contains(".youtube.com", policy.ChromiumBlocklist);
+        Assert.Contains(".www.youtube.com", policy.ChromiumBlocklist);
+        Assert.Contains("xn--bcher-kva.example", policy.ChromiumBlocklist);
+        Assert.DoesNotContain(policy.ChromiumBlocklist, p => p.EndsWith('.'));
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://youtube.com./").Matched);
+        Assert.False(WebsiteRuleEngine.Matches(policy, "https://music.youtube.com./").Matched);
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://xn--bcher-kva.example/").Matched);
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://bücher.example/").Matched);
+    }
+
+    [Fact]
+    public void Matches_PathSegmentBoundaries_Strict()
+    {
+        var policy = WebsiteRuleEngine.BuildCompiledPolicy(new[]
+        {
+            new CanonicalWebsiteRule(WebsiteRuleType.Path, "youtube.com", "/shorts", WebsiteRuleScope.WholeSite),
+        });
+
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://youtube.com/shorts").Matched);
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://youtube.com/shorts/").Matched);
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://youtube.com/shorts/abc").Matched);
+        Assert.True(WebsiteRuleEngine.Matches(policy, "https://youtube.com/shorts?x=1").Matched);
+        Assert.False(WebsiteRuleEngine.Matches(policy, "https://youtube.com/shortsExtra").Matched);
+    }
 }

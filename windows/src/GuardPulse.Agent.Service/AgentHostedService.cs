@@ -154,8 +154,15 @@ public sealed partial class AgentHostedService(
     private string _currentOverlay = "none";
     private long _currentStartedAtMs;
 
-    // Diff-gating state for background OS/registry/hosts apply so unrelated app toggles
-    // never rewrite hosts, registry, or call RefreshPolicyEx.
+    private bool _legacyHostsCleaned;
+    private bool _extensionWatchdogArmed;
+    private IReadOnlyList<string> _lastTabExactDomains = Array.Empty<string>();
+    private IReadOnlyList<string> _lastTabDomains = Array.Empty<string>();
+    private IReadOnlyList<string> _lastTabPaths = Array.Empty<string>();
+    private int _lastTabBlockPagePort;
+
+    // Diff-gating state for background OS/registry apply so unrelated app toggles
+    // never rewrite registry policies unnecessarily.
     private string? _lastAppliedContentHash;
     private ContentFilterApplyResult _lastContentFilterResult = new(false, false, false, false, "not applied yet");
     private long _nextContentFilterRetryAtMs;
@@ -222,6 +229,13 @@ public sealed partial class AgentHostedService(
 
             BrowserPolicyManager.Logger = _logger;
             BrowserPolicyManager.RemoveOrphanedExtensionForcelist();
+            BrowserPolicyManager.ScrubUserLevelNativeHostHijacks();
+            CleanupLegacyHostsBlockOnce();
+            // Permanently disable WFP encrypted-DNS blocking — browser-native policies never touch DNS/DoH/QUIC.
+            if (_wfp.IsInitialized)
+            {
+                _ = _wfp.SetEncryptedDnsBlocked(false);
+            }
             var configuredChromeExtId = BrowserPolicyManager.TryReadInstalledChromiumExtensionId();
             if (!string.IsNullOrEmpty(configuredChromeExtId))
             {
@@ -230,14 +244,18 @@ public sealed partial class AgentHostedService(
                     edgeExtensionId: configuredChromeExtId,
                     firefoxExtensionId: null);
             }
+            _extensionWatchdogArmed = BrowserPolicyManager.IsExtensionForceInstallActive();
+            if (_extensionWatchdogArmed)
+            {
+                _logger.LogInformation("Extension-heartbeat watchdog: ARMED (force-installed store extension detected)");
+            }
+            else
+            {
+                _logger.LogInformation("Extension-heartbeat watchdog: SAFE STANDBY (no force-installed store extension configured; browsers will not be auto-closed)");
+            }
 
-            // Force a clean rewrite of the hosts block on startup: an older build may have
-            // left an over-broad whole-domain entry (e.g. "0.0.0.0 youtube.com") that blocks
-            // the entire domain even though only a PATH-based rule (e.g. "youtube.com/shorts")
-            // should be browser-blocked. The SyncEngine restores LastValidSnapshot from the
-            // encrypted local store in its constructor, so re-applying it now strips any stale
-            // entries. Safe to call before listeners attach; a null snapshot (fresh device) is
-            // a no-op.
+            // Re-apply baseline browser policies from the restored snapshot on startup.
+            // Safe to call before listeners attach; a null snapshot (fresh device) is a no-op.
             if (_syncEngine.LastValidSnapshot != null)
             {
                 RebuildFastBlockedAppSet(_syncEngine.LastValidSnapshot);
@@ -1163,11 +1181,66 @@ public sealed partial class AgentHostedService(
     }
 
     /// <summary>
-    /// Rewrites the GuardPulse block in the hosts file (including exact custom blocked domains),
-    /// applies permanent OS baseline browser policies (Chromium URLBlocklist/URLAllowlist +
-    /// Firefox WebsiteFilter numbered REG_SZ subkeys + loophole lockdown), updates WFP encrypted-DNS
-    /// blocking, and broadcasts canonical rules to Session/NativeHost. Returns per-layer results so
-    /// failed layers are retried independently of Firebase instead of advancing the applied hash.
+    /// One-time cleanup removing any legacy <c># BEGIN GUARDPULSE CONTENT FILTER</c> block
+    /// left in the Windows hosts file by v0.5.x builds. Never writes websites to hosts.
+    /// </summary>
+    private void CleanupLegacyHostsBlockOnce()
+    {
+        if (_legacyHostsCleaned)
+        {
+            return;
+        }
+
+        _legacyHostsCleaned = true;
+        try
+        {
+            var hostsPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "drivers", "etc", "hosts");
+            if (!File.Exists(hostsPath))
+            {
+                return;
+            }
+
+            var current = File.ReadAllText(hostsPath);
+            var cleaned = HostsFileRewriter.ApplyBlock(current, null);
+            if (!string.Equals(cleaned, current, StringComparison.Ordinal))
+            {
+                AtomicFile.WriteAllText(hostsPath, cleaned);
+                _ = FlushDnsAsync();
+                _logger.LogInformation("Removed legacy GuardPulse content-filter block from Windows hosts file");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "One-time legacy hosts file cleanup failed");
+        }
+    }
+
+    private static bool IsWebsiteFilteringActive(ControlSnapshotV2? snapshot)
+    {
+        if (snapshot is null) return false;
+        if (snapshot.ContentFilter is { } cf && (cf.Social || cf.Gambling || cf.Adult || cf.Gaming))
+        {
+            return true;
+        }
+        if (snapshot.CustomBlockedDomains?.Domains is { Count: > 0 })
+        {
+            return true;
+        }
+        if (snapshot.SiteRules is { Count: > 0 })
+        {
+            return true;
+        }
+        return snapshot.GuardFlags?.WebsiteAllowlistOnly == true
+            || snapshot.GuardFlags?.SafeSearch == true;
+    }
+
+    /// <summary>
+    /// Applies permanent OS baseline browser policies (Chromium URLBlocklist/URLAllowlist +
+    /// Firefox WebsiteFilter\Block &amp; Exceptions numbered REG_SZ subkeys + anti-escape lockdown),
+    /// scrubs rogue user-level NativeMessagingHosts hijacks, keeps hosts/WFP DNS untouched,
+    /// and broadcasts canonical rules + extensionConnected state to Session/NativeHost.
     /// </summary>
     private ContentFilterApplyResult ApplyContentFilterHosts(ControlSnapshotV2 snapshot)
     {
@@ -1178,6 +1251,9 @@ public sealed partial class AgentHostedService(
             var firefoxPolicyOk = true;
             var wfpOk = true;
             var errors = new List<string>();
+
+            CleanupLegacyHostsBlockOnce();
+            BrowserPolicyManager.ScrubUserLevelNativeHostHijacks();
 
             var blocklistDir = Path.Combine(AppContext.BaseDirectory, "content-blocklists");
             var filter = snapshot.ContentFilter;
@@ -1258,39 +1334,8 @@ public sealed partial class AgentHostedService(
                 _logger.LogDebug(ex, "BlockPageServer update failed");
             }
 
-            // Hosts file fallback: include categories, custom blocked domains (apex + www,
-            // excluding paths and NeverBlockDomains), and SafeSearch VIPs.
-            try
-            {
-                var hostsPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    "drivers", "etc", "hosts");
-                IReadOnlyList<string> customDomainsForHosts = websiteAllowlistOnly
-                    ? Array.Empty<string>()
-                    : policyEntries
-                        .Select(e => e.Raw.Trim())
-                        .Where(r => !string.IsNullOrEmpty(r) && !r.Contains('/'))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                var block = (categories.Count > 0 || customDomainsForHosts.Count > 0 || includeSafeSearch)
-                    ? HostsFileRewriter.BuildBlock(categories, customDomainsForHosts, includeSafeSearch)
-                    : null;
-                var current = File.Exists(hostsPath) ? File.ReadAllText(hostsPath) : "";
-                var rewritten = HostsFileRewriter.ApplyBlock(current, block);
-                if (rewritten != current)
-                {
-                    AtomicFile.WriteAllText(hostsPath, rewritten);
-                    _ = FlushDnsAsync();
-                    _logger.LogInformation("Content filter hosts block updated ({Count} categories, {Custom} custom hosts)",
-                        categories.Count, customDomainsForHosts.Count);
-                }
-            }
-            catch (Exception ex)
-            {
-                hostsOk = false;
-                errors.Add($"hosts: {ex.Message}");
-                _logger.LogWarning(ex, "Content filter hosts update failed");
-            }
+            // Hosts file writing removed in v0.6.0 (pure browser-native enforcement).
+            // One-time legacy cleanup is handled by CleanupLegacyHostsBlockOnce().
 
             // Permanent OS baseline browser policies: NEVER cleared when NativeHost connects.
             try
@@ -1324,40 +1369,31 @@ public sealed partial class AgentHostedService(
                 _logger.LogWarning(ex, "Browser policy apply failed");
             }
 
-            // WFP encrypted-DNS blocking
+            // WFP encrypted-DNS blocking is permanently disabled in v0.6.0 (never touch DNS/DoH/QUIC).
             try
             {
-                var wantDnsBlock = snapshot.GuardFlags?.DnsProxy == true;
-                if (wantDnsBlock)
+                if (_wfp.IsInitialized)
                 {
-                    wfpOk = _wfp.SetEncryptedDnsBlocked(true);
-                    if (!wfpOk)
-                    {
-                        errors.Add("wfp: encrypted DNS block failed");
-                    }
-                }
-                else if (_wfp.IsInitialized)
-                {
-                    if (!_wfp.SetEncryptedDnsBlocked(false))
-                    {
-                        wfpOk = false;
-                        errors.Add("wfp: encrypted DNS clear failed");
-                    }
+                    _ = _wfp.SetEncryptedDnsBlocked(false);
                 }
             }
             catch (Exception ex)
             {
-                wfpOk = false;
-                errors.Add($"wfp: {ex.Message}");
-                _logger.LogWarning(ex, "WFP encrypted DNS apply failed");
+                _logger.LogDebug(ex, "WFP encrypted DNS clear failed");
             }
 
-            // Real-time layer: push per-tab rules to the session agent (UIA tab close)
+            // Real-time layer: push per-tab rules + extensionConnected state to the session agent
+            // (so UIA tab-close automatically pauses while the MV3 extension is connected)
             // AND canonical policy payload to every connected MV3 NativeHost client.
             try
             {
                 var blockPagePort = _blockPageServer?.IsRunning == true ? _blockPageServer.Port : 0;
-                _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort);
+                var extensionConnected = _pipeHost.HasAnyConnectedNativeHost;
+                _lastTabExactDomains = tabExactDomains;
+                _lastTabDomains = tabDomains;
+                _lastTabPaths = tabPaths;
+                _lastTabBlockPagePort = blockPagePort;
+                _pipeHost.BroadcastTabRules(tabExactDomains, tabDomains, tabPaths, blockPagePort, extensionConnected);
                 var extPayload = BuildExtensionPolicyPayload();
                 if (extPayload is not null)
                 {
@@ -1365,7 +1401,7 @@ public sealed partial class AgentHostedService(
                 }
                 TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
                     JsonSerializer.Serialize(
-                        new BlockRulesFile(tabExactDomains, tabDomains, tabPaths, blockPagePort),
+                        new BlockRulesFile(tabExactDomains, tabDomains, tabPaths, blockPagePort, extensionConnected),
                         ServiceJsonContext.Relaxed.BlockRulesFile));
             }
             catch (Exception ex)
@@ -4674,6 +4710,7 @@ public sealed partial class AgentHostedService(
 
     private async Task UploadHardeningAsync()
     {
+        BrowserPolicyManager.ScrubUserLevelNativeHostHijacks();
         var standardAccount = !(_sessionIsAdmin.TryGetValue(_activeSessionId, out var isAdmin) && isAdmin);
         var report = HardeningInspector.Inspect(standardAccount);
         var adaptersArray = new JsonArray();
@@ -4890,6 +4927,42 @@ public sealed partial class AgentHostedService(
             return;
         }
 
+        var snap = _syncEngine.LastValidSnapshot;
+
+        // Browser tamper-flag enforcement: kill managed browsers launched with
+        // bypass flags (--disable-extensions, --remote-debugging-port, --proxy-server,
+        // Firefox -safe-mode, etc.) while website filtering is active. Never touches ZCode.exe.
+        if (IsWebsiteFilteringActive(snap))
+        {
+            var exeName = Path.GetFileName(imageName);
+            if (!string.Equals(exeName, "ZCode.exe", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(exeName, "chrome.exe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exeName, "msedge.exe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exeName, "brave.exe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exeName, "vivaldi.exe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(exeName, "firefox.exe", StringComparison.OrdinalIgnoreCase)))
+            {
+                var cmdLine = EtwProcessMonitor.TryReadProcessCommandLine(pid);
+                if (EtwProcessMonitor.IsManagedBrowserTamperLaunch(exeName, cmdLine))
+                {
+                    try
+                    {
+                        using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        proc.Kill(entireProcessTree: false);
+                        _logger.LogWarning("Terminated tampered browser launch pid {Pid} ({Exe})", pid, exeName);
+                        _ = RunSafeAsync("browser-tamper-flag", () =>
+                            PushTamperEventAsync("browserTamperFlag",
+                                $"Blocked {exeName} launched with bypass command-line flags."));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Could not terminate tampered browser pid {Pid} ({Exe})", pid, exeName);
+                    }
+                    return;
+                }
+            }
+        }
+
         var blocked = _fastBlockedAppKeys;
         if (blocked.Count == 0)
         {
@@ -4915,7 +4988,6 @@ public sealed partial class AgentHostedService(
             return;
         }
 
-        var snap = _syncEngine.LastValidSnapshot;
         if (snap?.ExemptAdmins?.Enabled == true
             && _sessionIsAdmin.TryGetValue(sessionId, out var isAdmin)
             && isAdmin)
@@ -5103,6 +5175,33 @@ public sealed partial class AgentHostedService(
             WebsiteAllowlistOnly: snapshot.GuardFlags?.WebsiteAllowlistOnly == true);
     }
 
+    private void BroadcastCurrentTabRulesWithExtensionState()
+    {
+        try
+        {
+            var extensionConnected = _pipeHost.HasAnyConnectedNativeHost;
+            _pipeHost.BroadcastTabRules(
+                _lastTabExactDomains,
+                _lastTabDomains,
+                _lastTabPaths,
+                _lastTabBlockPagePort,
+                extensionConnected);
+            TryWriteText(Path.Combine(_stateDir, "block-rules.json"),
+                JsonSerializer.Serialize(
+                    new BlockRulesFile(
+                        _lastTabExactDomains,
+                        _lastTabDomains,
+                        _lastTabPaths,
+                        _lastTabBlockPagePort,
+                        extensionConnected),
+                    ServiceJsonContext.Relaxed.BlockRulesFile));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "TabRules extensionConnected rebroadcast failed");
+        }
+    }
+
     private void OnNativeHostConnected(string browser)
     {
         if (_nativeHostDisconnectTimers.TryRemove(browser, out var pendingCts))
@@ -5112,7 +5211,8 @@ public sealed partial class AgentHostedService(
         }
 
         // Permanent OS baseline: NEVER clear URLBlocklist / WebsiteFilter when NativeHost connects.
-        _logger.LogInformation("Verified browser MV3 extension connected for {Browser}; keeping OS baseline policies active", browser);
+        _logger.LogInformation("Verified browser MV3 extension connected for {Browser}; keeping OS baseline policies active and notifying session agent", browser);
+        BroadcastCurrentTabRulesWithExtensionState();
         _ = RunSingleFlightAsync("security-runtime", _securityRuntimeGate, UploadSecurityRuntimeAsync);
     }
 
@@ -5124,6 +5224,8 @@ public sealed partial class AgentHostedService(
 
     private void OnNativeHostDisconnected(string browser)
     {
+        BroadcastCurrentTabRulesWithExtensionState();
+
         var graceCts = CancellationTokenSource.CreateLinkedTokenSource(_ct);
         if (_nativeHostDisconnectTimers.TryRemove(browser, out var oldCts))
         {
@@ -5188,6 +5290,15 @@ public sealed partial class AgentHostedService(
             _ = RunSafeAsync("extension-tamper", () =>
                 PushTamperEventAsync("extensionTamper",
                     $"Browser extension disconnected unexpectedly in {browser}; OS fallback re-applied."));
+
+            // Safety gate: aggressive browser suspend/close on missing extension heartbeat
+            // is ONLY armed when a real store extension is force-installed. Before CWS/Edge
+            // publishing, stay in safe standby so users are never locked out of browsers.
+            if (!_extensionWatchdogArmed && !BrowserPolicyManager.IsExtensionForceInstallActive())
+            {
+                _logger.LogDebug("Browser MV3 extension disconnected for {Browser}, but extension-heartbeat watchdog is in safe standby; keeping OS baseline policies active", browser);
+                return;
+            }
 
             if (snap.GuardFlags?.StrictBrowserGuard == true)
             {

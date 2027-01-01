@@ -795,9 +795,26 @@ public static class WebsiteRuleEngine
             return false;
         }
 
-        var hostValue = uri.HostNameType == UriHostNameType.IPv6
-            ? uri.Host.ToLowerInvariant()
-            : uri.IdnHost.ToLowerInvariant().TrimEnd('.');
+        string hostValue;
+        if (uri.HostNameType == UriHostNameType.IPv6)
+        {
+            hostValue = uri.Host.ToLowerInvariant();
+        }
+        else
+        {
+            hostValue = uri.IdnHost.ToLowerInvariant().TrimEnd('.');
+            if (uri.HostNameType == UriHostNameType.Dns && hostValue.Length > 0)
+            {
+                try
+                {
+                    hostValue = Idn.GetAscii(hostValue).ToLowerInvariant().TrimEnd('.');
+                }
+                catch (ArgumentException)
+                {
+                    // Keep lowercased hostValue with trailing dots stripped.
+                }
+            }
+        }
 
         if (hostValue.Length == 0)
         {
